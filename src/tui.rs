@@ -262,13 +262,14 @@ struct App {
 }
 
 /// `targets` as an event for `App::on_event`. A broken collie.toml (`bad_config`) mustn't keep the pane shut: the
-/// event then carries no targets and the error, and the next one (after a reconnect) picks a fixed file up.
+/// event then carries no targets and the error, and the next one (on a change `run` polls for, or a reconnect) picks a
+/// fixed file up.
 /// `start` as in `request_with`.
 fn targets_event(start: bool) -> Value {
     match request_with("targets", json!({}), start) {
         Ok(v) => json!({"event": "targets", "data": v["targets"], "msg": ""}),
         Err(e) => {
-            let fix = if e.downcast_ref::<Coded>().is_some_and(|c| c.0 == "bad_config") { " (fix it, then reopen the pane or restart the daemon)" } else { "" };
+            let fix = if e.downcast_ref::<Coded>().is_some_and(|c| c.0 == "bad_config") { " (fix it; the pane picks it up)" } else { "" };
             json!({"event": "targets", "data": [], "msg": format!("{e:#}{fix}").replace('\n', " ")})
         }
     }
@@ -286,7 +287,34 @@ pub fn run() -> Result<()> {
     let targets = targets_event(true);
     let (tx, rx) = mpsc::channel();
     let app_tx = tx.clone();
+    let poll_tx = tx.clone();
     let events = send_with("subscribe", json!({}), true)?;
+    // Targets come and go without the daemon hearing of it: an Xcode project has none until its workspace exists (a
+    // new worktree, before `tuist generate`), a scheme is added, collie.toml is fixed or broken.
+    std::thread::spawn(move || {
+        let mut last = None;
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            // Without `sims`, which would rerun simctl on every ask.
+            let now = match request_with("targets", json!({"sims": false}), false) {
+                Ok(v) => Some(v["targets"].clone()),
+                Err(e) if e.downcast_ref::<Coded>().is_some() => Some(format!("{e:#}").into()),
+                Err(_) => None,
+            };
+            // A daemon from before `sims` ignores it and runs simctl on each ask, so it's asked only once a minute
+            // until it's restarted.
+            if now.as_ref().and_then(Value::as_array).is_some_and(|ts| ts.iter().any(|t| t.get("sim").is_some())) {
+                std::thread::sleep(Duration::from_secs(58));
+                continue;
+            }
+            if now.is_some() && now != last {
+                last = now;
+                if poll_tx.send(targets_event(false)).is_err() {
+                    return;
+                }
+            }
+        }
+    });
     std::thread::spawn(move || {
         let mut events = Some(events);
         loop {

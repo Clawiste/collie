@@ -167,7 +167,14 @@ pub fn detect_all(dir: &Path) -> Result<Vec<Target>> {
             // The user's own file: they must see it's broken, not get targets with its overrides quietly missing.
             Err(x) if x.downcast_ref::<crate::daemon::Coded>().is_some_and(|c| c.0 == "bad_config") => return Err(x),
             Err(x) => {
-                eprintln!("warn: {} detect in {}: {x:#}", e.id(), dir.display());
+                // Once per distinct warning: a pane polls `targets` every 2 s, which would fill daemon.log.
+                static WARNED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+                let line = format!("warn: {} detect in {}: {x:#}", e.id(), dir.display());
+                let mut warned = WARNED.lock().unwrap();
+                if !warned.contains(&line) {
+                    eprintln!("{line}");
+                    warned.push(line);
+                }
                 err = Some(x);
             }
         }

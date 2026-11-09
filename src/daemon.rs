@@ -2983,6 +2983,7 @@ async fn call(d: &D, method: &str, p: &Value) -> Result<Value> {
         "targets" => {
             let ts = detect(&cwd).await?;
             let path = d.dir.join("sims.json");
+            let sims = p["sims"] != false;
             let ts = tokio::task::spawn_blocking(move || {
                 // Each platform's lists, read once.
                 let (mut rts, mut phys) = (HashMap::new(), HashMap::new());
@@ -2992,7 +2993,7 @@ async fn call(d: &D, method: &str, p: &Value) -> Result<Value> {
                         let e = eco::get(&t.ecosystem);
                         let needs = e.needs(t);
                         let mut v = json!(t);
-                        if let (true, Some(pf)) = (needs.contains(&Resource::Simulator), e.platform()) {
+                        if let (true, true, Some(pf)) = (sims, needs.contains(&Resource::Simulator), e.platform()) {
                             let choice = stored(&path, t).1;
                             v["sim"] = sim_json(pf, rts.entry(pf.id()).or_insert_with(|| pf.runtimes(None)), &choice);
                             if let Some(u) = choice["physical"].as_str() {
