@@ -1,0 +1,31 @@
+[graph]
+all-features = true
+
+[advisories]
+unmaintained = "all"
+yanked = "deny"
+ignore = []
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+
+[[bans.skip]]
+crate = "syn@2"
+reason = "ratatui's derive_more-impl and strum_macros are still on syn 2; the rest are on syn 3"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+[licenses]
+# What the tree's crates pick from their license expressions; nothing copyleft.
+allow = ["Apache-2.0", "MIT", "Unicode-3.0", "Zlib"]
+confidence-threshold = 0.93
+unused-allowed-license = "deny"
+
+[licenses.private]
+# collie itself: `publish = false`, with no license chosen yet.
+ignore = true

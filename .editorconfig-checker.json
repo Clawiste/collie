@@ -1,0 +1,6 @@
+{
+  "Exclude": ["^\\.tmp/", "^tests/fixtures/"],
+  "Disable": {
+    "IndentSize": true
+  }
+}

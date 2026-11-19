@@ -1,0 +1,5 @@
+[{{"id":1,"holder":"w1:p1","agent":null,"resource":"simulator",{},"acquired_at":0,"expires_at":9,"run":true}},
+                {{"id":2,"holder":"w1:p2","agent":null,"resource":"simulator",{},"acquired_at":0,"expires_at":9}},
+                {{"id":3,"holder":"w1:p3","agent":null,"resource":"port","port":3000,"acquired_at":0,"expires_at":9,"run":true}},
+                {{"id":4,"holder":"w1:p4","agent":null,"resource":"port","port":3001,"acquired_at":0,"expires_at":9}},
+                {{"id":5,"holder":"w1:p5","agent":null,"resource":"simulator",{},"acquired_at":0,"expires_at":9,"run":true}}]

@@ -1,0 +1,9 @@
+[tools]
+node = "22.22.0"
+"github:EmbarkStudios/cargo-deny" = "0.21.0"
+"github:crate-ci/typos" = "1.52.2"
+"github:editorconfig-checker/editorconfig-checker" = "4.0.2"
+"github:koalaman/shellcheck" = "0.11.0"
+"github:mvdan/sh" = "3.14.1"
+"github:tamasfe/taplo" = "0.10.0"
+"npm:markdownlint-cli2" = "0.24.1"

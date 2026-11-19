@@ -1,0 +1,14 @@
+include = ["*.toml", ".*.toml"]
+
+[formatting]
+column_width = 100
+indent_string = "  "
+array_trailing_comma = true
+array_auto_expand = true
+array_auto_collapse = true
+compact_arrays = true
+compact_inline_tables = false
+reorder_keys = false
+allowed_blank_lines = 1
+trailing_newline = true
+crlf = false

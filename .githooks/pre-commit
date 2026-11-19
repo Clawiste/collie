@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Blocks a commit unless `fmt` and `lint` (scripts/checks.sh) pass on the working tree, not just
+# what is staged. Through collie's `fmt` and `lint` tasks when collie is installed, so the build is
+# the shared one in the Collie pane; else the script directly. cargo-deny uses its cached advisory
+# database here; `collie run lint` fetches it.
+set -uo pipefail
+cd "$(git rev-parse --show-toplevel)" || exit 1
+
+failed=0
+finish() {
+  if [ "$failed" -ne 0 ]; then
+    echo "pre-commit: fix what fmt or lint reported (\`$1\` applies the formatting)" >&2
+  fi
+  exit "$failed"
+}
+
+if ! command -v collie >/dev/null 2>&1; then
+  scripts/checks.sh fmt || failed=1
+  scripts/checks.sh lint --no-fetch || failed=1
+  finish "scripts/checks.sh format"
+fi
+
+for task in fmt lint; do
+  args=()
+  if [ "$task" = lint ]; then
+    args=(-- --no-fetch)
+  fi
+  # The `+` form: macOS's bash 3.2 calls an empty array unbound under `set -u`.
+  if ! collie run "$task" ${args[@]+"${args[@]}"} >/dev/null; then
+    failed=1
+    continue
+  fi
+  # `wait` exits 0 for any end; the task's own exit is its `code`.
+  waited="$(collie wait --until exited "$task")"
+  if ! grep -qx 'code: 0' <<<"$waited"; then
+    collie logs "$task" --all
+    failed=1
+  fi
+done
+finish "collie run format"

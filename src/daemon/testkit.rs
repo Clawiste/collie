@@ -1,0 +1,115 @@
+use super::leases::{Lease, Leases, TTL_MS};
+use super::{Proc, Scope, St, Stage, State};
+use crate::builds::Slots;
+use crate::eco::{Sim, SimKind, Target};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+/// A fresh, empty dir under `target/tmp`, so a test daemon's history and logs never touch the real
+/// ones.
+pub(super) fn scratch() -> PathBuf {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
+    let dir = tmp.join(format!("scratch-{}-{n}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Above the scratch dir rather than in it, which some tests list: what runs under it never sees
+    // the repo's tasks.
+    std::fs::write(tmp.join("collie.toml"), "").unwrap();
+    dir
+}
+
+pub(super) fn ci_dib(id: u64, pid: u32, started: &str, acquired_at: u64) -> Lease {
+    let at = Some(started.into());
+    Lease {
+        id,
+        holder: "ci".into(),
+        resource: "build".into(),
+        pid: Some(pid),
+        pid_started: at,
+        acquired_at,
+        expires_at: acquired_at + TTL_MS,
+        ..Default::default()
+    }
+}
+
+pub(super) fn phone() -> Sim {
+    Sim {
+        udid: "00000000-0000000000000001".into(),
+        name: "Test iPhone".into(),
+        device: "iPhone 13 Pro".into(),
+        runtime: "iOS 27.0".into(),
+        slim: None,
+        platform: "ios".into(),
+    }
+}
+
+pub(super) fn state(leases: Leases) -> State {
+    State {
+        procs: vec![],
+        leases,
+        stopping: false,
+        writing: HashSet::new(),
+        pruned_at: 0,
+        slots: Slots::default(),
+    }
+}
+
+pub(super) fn kind(device: &str) -> SimKind {
+    SimKind {
+        device: String::new(),
+        device_name: device.into(),
+        runtime: String::new(),
+        runtime_name: "iOS 27.0".into(),
+    }
+}
+
+/// A `MyApp` process held by `w1:p1` on `sim`'s device.
+pub(super) fn my_app(id: &str, leases: Vec<u64>, sim: &Lease, launched: bool) -> Proc {
+    let t = Target {
+        name: "MyApp".into(),
+        ecosystem: "xcode".into(),
+        dir: "/r".into(),
+        kind: "app".into(),
+        package: None,
+        needs_port: false,
+        port: None,
+        cargo_target_dir: None,
+        offload: None,
+    };
+    Proc {
+        id: id.into(),
+        target: t.name.clone(),
+        kind: t.kind.clone(),
+        dir: t.dir.clone(),
+        state: St::Running,
+        code: None,
+        signal: None,
+        pid: None,
+        holder: "w1:p1".into(),
+        agent: None,
+        leases,
+        port: None,
+        simulator: sim.simulator.clone(),
+        device: sim.device.clone(),
+        since: 0,
+        ended_at: None,
+        stage: if launched { Stage::Launched } else { Stage::Built },
+        blocked: false,
+        tests: None,
+        scope: Scope::Full,
+        progress: None,
+        steps: None,
+        branch: None,
+        worktree: t.dir.clone(),
+        output_at: None,
+        problems: None,
+        usage: None,
+        awaits_slot: false,
+        remote: None,
+        ending: None,
+        forward: None,
+        t,
+    }
+}

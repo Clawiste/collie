@@ -1,0 +1,7 @@
+[files]
+extend-exclude = [".tmp"]
+
+[default.extend-words]
+# Apple's Unique Device Identifier.
+udid = "udid"
+ratatui = "ratatui"

@@ -1,0 +1,36 @@
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+indent_style = space
+# The formatters own indentation (rustfmt, taplo, shfmt, markdownlint), so
+# .editorconfig-checker.json disables its IndentSize check: rustfmt aligns continuation lines to
+# columns, not to steps of indent_size.
+indent_size = 4
+insert_final_newline = true
+trim_trailing_whitespace = true
+
+[*.{md,toml,json,jsonc}]
+indent_size = 2
+
+# editorconfig-checker enforces these; rustfmt.toml `max_width` and .taplo.toml `column_width`
+# match them. .editorconfig-checker.json excludes `.tmp/` (build scratch) and `tests/fixtures/`
+# (fixtures kept byte-exact to the tools' output).
+[*.{rs,toml}]
+max_line_length = 100
+
+# markdownlint's MD013 checks Markdown at 100, with tables exempt.
+[*.md]
+max_line_length = off
+
+# shfmt reads these too.
+[*.sh]
+indent_size = 2
+switch_case_indent = true
+max_line_length = 100
+
+[.githooks/*]
+indent_size = 2
+switch_case_indent = true
+max_line_length = 100

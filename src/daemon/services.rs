@@ -1,0 +1,269 @@
+use super::leases::{Lease, POSTGRES_PORTS, REDIS_PORTS, Service};
+use super::{D, coded, now_ms};
+use anyhow::{Context as _, Result, bail, ensure};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use tokio::time::sleep;
+
+/// `docker <args>`'s trimmed stdout; an error with its stderr when it fails.
+pub(super) fn docker(args: &[&str]) -> Result<String> {
+    let out = std::process::Command::new("docker")
+        .args(args)
+        .output()
+        .map_err(|e| coded("no_docker", format!("docker: {e}; install Docker Desktop")))?;
+    ensure!(
+        out.status.success(),
+        "docker {}: {}",
+        args.first().unwrap_or(&""),
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(String::from_utf8_lossy(&out.stdout).trim().into())
+}
+
+/// Err unless Docker runs and has `image`, which it pulls when missing; `limit` bounds the pull.
+async fn ensure_image(image: &str, limit: Duration) -> Result<()> {
+    if tokio::task::spawn_blocking(|| docker(&["info", "--format", "{{.ServerVersion}}"]))
+        .await?
+        .is_err()
+    {
+        bail!(coded(
+            "no_docker",
+            "Docker isn't running: ask the user to start Docker Desktop (collie never starts it)"
+        ));
+    }
+    let img = image.to_owned();
+    if tokio::task::spawn_blocking(move || {
+        docker(&["image", "inspect", "--format", "{{.Id}}", &img])
+    })
+    .await?
+    .is_err()
+    {
+        let pulled_img = image.to_owned();
+        let pull = tokio::task::spawn_blocking(move || docker(&["pull", "--quiet", &pulled_img]));
+        match tokio::time::timeout(limit, pull).await {
+            Err(_) => bail!(coded(
+                "timeout",
+                format!(
+                    "still pulling {image} after {} ms; the pull goes on, so acquire again in a \
+                     while",
+                    limit.as_millis()
+                )
+            )),
+            Ok(pulled) => drop(pulled?.with_context(|| format!("pulling {image}"))?),
+        }
+    }
+    Ok(())
+}
+
+/// Waits until `container` (of `image`, a `kind`) answers its `ready` probe, at most `limit`; Err
+/// once it exited.
+async fn await_ready(
+    container: &str,
+    image: &str,
+    kind: &str,
+    ready: &'static [&'static str],
+    limit: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + limit;
+    loop {
+        let c = container.to_owned();
+        let probe =
+            tokio::task::spawn_blocking(move || docker(&[&["exec", c.as_str()], ready].concat()))
+                .await?;
+        if probe.is_ok_and(|out| kind != "redis" || out == "PONG") {
+            return Ok(());
+        }
+        let inspected = container.to_owned();
+        // `--rm` removes it once it exits, so a crash while starting shows as a missing container.
+        if tokio::task::spawn_blocking(move || {
+            docker(&[
+                "container",
+                "inspect",
+                "--format",
+                "{{.State.Status}}",
+                &inspected,
+            ])
+        })
+        .await?
+        .is_err()
+        {
+            bail!("{container} ({image}) exited while starting; check the image");
+        }
+        if Instant::now() >= deadline {
+            bail!(coded(
+                "timeout",
+                format!("{container} ({image}) not ready within {} ms", limit.as_millis())
+            ));
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Starts a throwaway `kind` (`postgres` or `redis`) container of `image` (default `postgres:17`,
+/// `redis:7`) and leases its host port to `holder` once it accepts connections. `limit` bounds a
+/// pull, then the wait until it is ready.
+pub(super) async fn new_service(
+    d: &D,
+    holder: &str,
+    agent: Option<String>,
+    kind: &str,
+    image: Option<&str>,
+    limit: Duration,
+) -> Result<Lease> {
+    // `-h 127.0.0.1`: postgres' init server listens on its Unix socket only, so this waits for the
+    // real one.
+    let (inner, ports, default, ready): (u16, _, &str, &'static [&'static str]) = match kind {
+        "postgres" => (
+            5432,
+            POSTGRES_PORTS,
+            "postgres:17",
+            &[
+                "pg_isready",
+                "-h",
+                "127.0.0.1",
+                "-U",
+                "collie",
+                "-d",
+                "collie",
+            ],
+        ),
+        _ => (6379, REDIS_PORTS, "redis:7", &["redis-cli", "ping"]),
+    };
+    let image = image.unwrap_or(default).to_owned();
+    ensure_image(&image, limit).await?;
+    // The id and port are taken under the lock and granted under it; docker runs outside it.
+    let (id, port) = {
+        let mut st = d.lock();
+        let port = st.leases.pick(ports.clone(), None, false).ok_or_else(|| {
+            coded("unavailable", format!("no free port in {}-{}", ports.start(), ports.end()))
+        })?;
+        st.leases.binding.push(port);
+        (st.leases.reserve(), port)
+    };
+    // Lease ids repeat across daemons; the start time keeps a killed daemon's orphan (swept at the
+    // next start, maybe after this one runs) from sharing this name.
+    let container = format!("collie-{id}-{}", now_ms());
+    let started: Result<()> = async {
+        let mut args = vec!["run", "-d", "--rm", "--name", &container]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>();
+        args.extend([
+            "--label".into(),
+            format!("collie={}", d.dir.display()),
+            "-p".into(),
+            format!("127.0.0.1:{port}:{inner}"),
+        ]);
+        if kind == "postgres" {
+            args.extend(
+                ["POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_DB"]
+                    .iter()
+                    .flat_map(|k| ["-e".into(), format!("{k}=collie")]),
+            );
+        }
+        args.push(image.clone());
+        tokio::task::spawn_blocking(move || {
+            docker(&args.iter().map(String::as_str).collect::<Vec<_>>())
+        })
+        .await??;
+        await_ready(&container, &image, kind, ready, limit).await
+    }
+    .await;
+    d.lock().leases.binding.retain(|p| *p != port);
+    if let Err(e) = started {
+        let c = container.clone();
+        drop(tokio::task::spawn_blocking(move || docker(&["rm", "-f", &c])).await);
+        return Err(e);
+    }
+    let url = match kind {
+        "postgres" => format!("postgres://collie:collie@127.0.0.1:{port}/collie"),
+        _ => format!("redis://127.0.0.1:{port}"),
+    };
+    let l = {
+        let mut st = d.lock();
+        st.leases.grant(Lease {
+            id,
+            holder: holder.into(),
+            agent,
+            port: Some(port),
+            acquired_at: now_ms(),
+            ..Default::default()
+        });
+        let l = st.leases.held.iter_mut().find(|l| l.id == id).context("lease just granted")?;
+        (l.resource, l.service) = (kind.into(), Some(Service { image, container, url }));
+        let l = l.clone();
+        st.leases.save();
+        l
+    };
+    d.changed();
+    Ok(l)
+}
+
+/// Removes the containers of released service leases.
+pub(super) async fn remove_containers(d: D, mut rx: mpsc::UnboundedReceiver<String>) {
+    while let Some(c) = rx.recv().await {
+        let name = c.clone();
+        match tokio::task::spawn_blocking(move || docker(&["rm", "-f", &name])).await {
+            Ok(Err(e)) if !format!("{e:#}").contains("No such container") => {
+                elog!("warn: {c}: {e:#}");
+            }
+            _ => {}
+        }
+        let mut st = d.lock();
+        st.leases.removing = st.leases.removing.saturating_sub(1);
+    }
+}
+
+/// The containers in `names` (`docker ps -a` names of this daemon's label, one per line) that no
+/// lease holds: left by a daemon killed while starting or releasing one.
+pub(super) fn orphans(names: &str, leases: &[Lease]) -> Vec<String> {
+    let held =
+        |n: &str| leases.iter().any(|l| l.service.as_ref().is_some_and(|s| s.container == n));
+    names
+        .lines()
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && !held(n))
+        .map(Into::into)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::leases::{Ask, Leases};
+
+    #[test]
+    fn a_service_lease_round_trips_and_its_release_removes_the_container() {
+        let pg = concat!(
+            r#"{"id":4,"holder":"w1:p1","agent":null,"resource":"postgres","port":3001,"#,
+            r#""service":{"image":"postgres:17","container":"collie-4-1793225844000","#,
+            r#""url":"postgres://collie:collie@127.0.0.1:3001/collie"},"#,
+            r#""acquired_at":1,"expires_at":2}"#
+        );
+        let l: Lease = serde_json::from_str(pg).unwrap();
+        assert_eq!(serde_json::to_string(&l).unwrap(), pg);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut ls = Leases {
+            remove_containers: Some(tx),
+            held: vec![l],
+            ..Default::default()
+        };
+        ls.acquire(Ask { holder: "w1:p2", ..Default::default() }, false, 0).unwrap();
+        assert!(!ls.retiring());
+        ls.release(4, 0);
+        assert_eq!(rx.try_recv().unwrap(), "collie-4-1793225844000");
+        assert!(ls.retiring(), "a graceful stop waits for the removal");
+        assert!(rx.try_recv().is_err(), "a port lease has no container");
+        // `docker ps -a --filter label=collie=<state dir> --format '{{.Names}}'`, as Docker 29
+        // prints it. A killed daemon's orphan with the same lease id as a live dib differs in its
+        // start time, so only it goes.
+        let held: Lease =
+            serde_json::from_str(&pg.replace("collie-4-1793225844000", "collie-7-1793229000000"))
+                .unwrap();
+        assert_eq!(
+            orphans("collie-7-1793225000000\ncollie-7-1793229000000\n", &[held]),
+            ["collie-7-1793225000000"]
+        );
+        assert_eq!(orphans("", &[]), Vec::<String>::new());
+    }
+}

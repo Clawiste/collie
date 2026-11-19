@@ -1,0 +1,319 @@
+use super::fmt::{clock, level_style, text_form, wrap};
+use super::{Act, App, Col, Expanded, Focus, Input};
+use crate::eco::{Level, Source};
+use crate::logs::{Filter, Record};
+use ratatui::prelude::*;
+use ratatui::widgets::Block;
+use serde_json::json;
+use std::fmt::Write as _;
+
+impl App {
+    /// The log pane's width inside its border, as `draw_logs` last laid it out.
+    pub(super) fn logs_width(&self) -> usize {
+        usize::from(self.logs_area.width.saturating_sub(2))
+    }
+
+    pub(super) fn keeps(&self, r: &Record, text_filter: &Filter, needle: &str) -> bool {
+        text_filter.keep(r)
+            && self.level.is_none_or(|l| r.level >= l)
+            && self.source.is_none_or(|s| r.source == s)
+            && r.line.to_lowercase().contains(needle)
+    }
+
+    /// The stream as display rows, each tagged with the view entry it came from.
+    pub(super) fn rows(&self, width: usize) -> Vec<(Line<'static>, usize)> {
+        let (filter, needle) = self.parsed_filter();
+        let mut rows = vec![];
+        for (i, entry) in self.view.iter().enumerate() {
+            match entry {
+                None => rows.push((Line::from("─".repeat(width)).cyan(), i)),
+                Some(r) if self.keeps(r, &filter, &needle) => {
+                    rows.extend(self.record_rows(i, r, width).into_iter().map(|l| (l, i)));
+                }
+                Some(_) => {}
+            }
+        }
+        rows
+    }
+
+    /// One record's rows, wrapped to `width`. Multi-line records (compiler errors) collapse to
+    /// their first line unless expanded.
+    pub(super) fn record_rows(&self, i: usize, r: &Record, width: usize) -> Vec<Line<'static>> {
+        let style = level_style(r.level);
+        let line = text_form(&r.line);
+        let mut lines = line.lines();
+        let first = lines.next().unwrap_or_default().to_owned();
+        let rest: Vec<String> = lines.map(String::from).collect();
+        let open = match &self.expanded {
+            Expanded::Rows(rows) => rows.contains(&i),
+            Expanded::All => true,
+        };
+        let mut out = if rest.is_empty() {
+            vec![Line::styled(first, style)]
+        } else if open {
+            let mut v = vec![Line::from(vec![Span::styled(first, style), " ▾".dim()])];
+            v.extend(rest.into_iter().map(|l| Line::styled(l, style)));
+            v
+        } else {
+            vec![Line::from(vec![
+                Span::styled(first, style),
+                format!(" ▸ +{} lines", rest.len()).dim(),
+            ])]
+        };
+        for l in &mut out {
+            if self.is_hit(l) {
+                *l = l.clone().reversed();
+            }
+        }
+        let mut rows: Vec<Line<'static>> = out.into_iter().flat_map(|l| wrap(l, width)).collect();
+        rows.extend(self.meta_line(r));
+        rows
+    }
+
+    /// The enabled metadata columns for `r` as one dim line to go under it (`  10:35:28.001 · E ·
+    /// err · pid 4123`); None with none enabled.
+    fn meta_line(&self, r: &Record) -> Option<Line<'static>> {
+        let shown = Col::ALL.into_iter().filter(|c| self.meta.shown.contains(c));
+        let cols: Vec<Span<'static>> = shown
+            .map(|col| match col {
+                Col::Time => clock(r.ts, self.utc_offset).into(),
+                Col::Level => {
+                    let (c, style) = match r.level {
+                        Level::Error => ("E", Style::new().red().bold()),
+                        Level::Warn => ("W", Style::new().yellow().bold()),
+                        Level::Info => ("I", Style::new().blue()),
+                        Level::Debug => ("D", Style::new().dark_gray()),
+                    };
+                    Span::styled(c, style)
+                }
+                Col::Source => match r.source {
+                    Source::Build => "build",
+                    Source::Stdout => "out",
+                    Source::Stderr => "err",
+                }
+                .into(),
+                Col::Pid => {
+                    format!("pid {}", self.pid.map_or_else(|| "-".into(), |p| p.to_string())).into()
+                }
+            })
+            .collect();
+        if cols.is_empty() {
+            return None;
+        }
+        let mut spans = vec![Span::raw("  ")];
+        for (k, c) in cols.into_iter().enumerate() {
+            if k > 0 {
+                spans.push(" · ".into());
+            }
+            spans.push(c);
+        }
+        Some(Line::from(spans).dim())
+    }
+
+    /// `level=warn source=build some text`: level/source tokens, the rest a case-insensitive
+    /// substring.
+    pub(super) fn parsed_filter(&self) -> (Filter, String) {
+        let (mut f, mut words) = (Filter::default(), vec![]);
+        for tok in self.filter.split_whitespace() {
+            match tok.split_once('=') {
+                Some(("level", v)) => f.level = serde_json::from_value(json!(v)).ok(),
+                Some(("source", v)) => f.source = serde_json::from_value(json!(v)).ok(),
+                _ => words.push(tok),
+            }
+        }
+        (f, words.join(" ").to_lowercase())
+    }
+
+    pub(super) fn draw_logs(&mut self, f: &mut Frame<'_>, area: Rect) {
+        let mut title = self.current().map_or_else(|| "logs".into(), |i| i.name);
+        let focused = self.focus == Focus::Logs;
+        let block = Block::bordered().border_style(if focused {
+            Style::new().cyan()
+        } else {
+            Style::new()
+        });
+        let inner = block.inner(area);
+        let rows = self.rows(usize::from(inner.width));
+        self.page = usize::from(inner.height);
+        self.scroll = self.scroll.min(rows.len().saturating_sub(self.page));
+        // The cursor follows the window when g/G or paging move it.
+        let shown = rows.len().min(self.scroll + self.page);
+        self.cursor = self.cursor.clamp(self.scroll, shown.saturating_sub(1).max(self.scroll));
+        if self.scroll > 0 {
+            let _ = write!(title, " ↑{} (G to follow)", self.scroll);
+        }
+        f.render_widget(block.title(title), area);
+        let end = rows.len() - self.scroll;
+        let start = end.saturating_sub(self.page);
+        let cur = rows
+            .len()
+            .checked_sub(self.cursor + 1)
+            .and_then(|j| rows.get(j))
+            .map(|(_, i)| *i);
+        for (k, (line, i)) in rows[start..end].iter().enumerate() {
+            let row =
+                Rect::new(inner.x, inner.y + u16::try_from(k).unwrap_or(u16::MAX), inner.width, 1);
+            let from_bottom = rows.len() - 1 - (start + k);
+            let line = if focused && cur == Some(*i) {
+                line.clone().on_dark_gray()
+            } else {
+                line.clone()
+            };
+            f.render_widget(line, row);
+            self.hits.push((row, Act::Cursor(from_bottom)));
+            if self.view[*i].as_ref().is_some_and(|r| r.line.contains('\n')) {
+                self.hits.push((row, Act::Toggle(*i)));
+            }
+        }
+    }
+
+    /// The metadata toggles, as a popup under the `meta` chip. Drawn last, like `draw_list`.
+    pub(super) fn draw_meta(&mut self, f: &mut Frame<'_>, bottom_y: u16) {
+        if self.input != Some(Input::Meta) {
+            return;
+        }
+        let Some(anchor) = self
+            .hits
+            .iter()
+            .find(|(_, a)| matches!(a, Act::Edit(Input::Meta)))
+            .map(|(r, _)| *r)
+        else {
+            self.input = None;
+            return;
+        };
+        let screen = f.area();
+        let (w, h) = (
+            16_u16.min(screen.width),
+            u16::try_from(Col::ALL.len())
+                .unwrap_or(u16::MAX)
+                .saturating_add(2)
+                .min(bottom_y.saturating_sub(anchor.y + 1)),
+        );
+        if h < 3 {
+            self.input = None;
+            self.msg = "pane too short for the metadata list".into();
+            return;
+        }
+        let area = Rect::new(anchor.x.min(screen.right().saturating_sub(w)), anchor.y + 1, w, h);
+        f.render_widget(ratatui::widgets::Clear, area);
+        let block = Block::bordered().title(" metadata ");
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        self.hits.push((screen, Act::Cancel));
+        for (i, col) in Col::ALL.into_iter().enumerate().take(usize::from(inner.height)) {
+            let row =
+                Rect::new(inner.x, inner.y + u16::try_from(i).unwrap_or(u16::MAX), inner.width, 1);
+            let line = Line::from(format!(
+                " [{}] {:<width$}",
+                if self.meta.shown.contains(&col) { "✓" } else { " " },
+                col.label(),
+                width = usize::from(inner.width)
+            ));
+            f.render_widget(if i == self.pick { line.reversed() } else { line }, row);
+            self.hits.push((row, Act::Meta(i)));
+        }
+    }
+}
+
+/// The first and last of the log rows (top down) that show the same entry as row `at`; `entries`
+/// holds each row's view entry, as `rows()` tags them.
+pub(super) fn record_span(entries: &[usize], at: usize) -> (usize, usize) {
+    let same = |k: &usize| entries[*k] == entries[at];
+    let first = (0..=at).rev().take_while(same).last().unwrap_or(at);
+    let last = (at..entries.len()).take_while(same).last().unwrap_or(at);
+    (first, last)
+}
+
+/// The log scroll (rows from the bottom) that brings a record's first row into a window of `page`
+/// rows, and the whole record when it fits, scrolling no further than it needs; `top` and `bottom`
+/// are its first and last rows, from the bottom too.
+pub(super) const fn reveal(scroll: usize, page: usize, top: usize, bottom: usize) -> usize {
+    let fits = top - bottom < page;
+    if top >= scroll + page || (top < scroll && !fits) {
+        top + 1 - page
+    } else if bottom < scroll && fits {
+        bottom
+    } else {
+        scroll
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::Meta;
+    use crate::tui::fmt::line_text;
+    use std::collections::BTreeSet;
+    use std::path::Path;
+    use std::sync::mpsc;
+
+    #[test]
+    fn the_log_cursor_moves_and_shows_whole_records() {
+        // Rows top down, by view entry: a (3 rows: wrapped, expanded, metadata), a mark (1), b (2).
+        let entries = [0, 0, 0, 1, 2, 2];
+        assert_eq!(record_span(&entries, 1), (0, 2));
+        assert_eq!(record_span(&entries, 3), (3, 3), "a mark is an entry of its own");
+        assert_eq!(record_span(&entries, 5), (4, 5));
+        // From the bottom: a's rows are 5..=3, the mark 2, b 1..=0. A 2-row window.
+        assert_eq!(reveal(0, 2, 2, 2), 1, "the mark, just above the window");
+        assert_eq!(reveal(0, 3, 5, 3), 3, "a fits: all of it, at the bottom of the window");
+        assert_eq!(reveal(0, 2, 5, 3), 4, "a doesn't fit: its first row on top");
+        assert_eq!(reveal(4, 2, 5, 3), 4, "its first row already shows: no move");
+        assert_eq!(reveal(4, 2, 1, 0), 0, "b, below the window");
+        assert_eq!(reveal(0, 2, 1, 0), 0, "in view already");
+    }
+
+    #[test]
+    fn metadata_goes_on_one_line_under_the_record() {
+        let mut app = App::new(mpsc::channel().0, "/w".into());
+        app.utc_offset = 0;
+        app.meta = Meta {
+            shown: [Col::Time, Col::Level, Col::Source].into(),
+        };
+        // 2026-10-29 09:35:27.012 UTC
+        let r = Record {
+            ts: 1_793_266_527_012,
+            source: Source::Stderr,
+            level: Level::Error,
+            line: "abcdef".into(),
+        };
+        let rows = app.record_rows(0, &r, 4);
+        assert_eq!(
+            rows.iter().map(line_text).collect::<Vec<_>>(),
+            ["abcd", "ef", "  09:35:27.012 · E · err"],
+            "the text at full width"
+        );
+        assert_eq!(rows[2].spans[3].style.fg, Some(Color::Red), "the level keeps its colour");
+        app.meta = Meta { shown: BTreeSet::new() };
+        assert_eq!(app.record_rows(0, &r, 4).len(), 2, "no line without columns");
+    }
+
+    #[test]
+    fn a_grouped_diagnostic_shows_as_its_header_until_opened() {
+        let text = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/swiftc-diagnostic.txt"),
+        )
+        .unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let block = crate::daemon::group(&lines, |h, l| {
+            crate::eco::Ecosystem::continues(&crate::eco::Xcode, h, l)
+        })
+        .remove(0);
+        let mut app = App::new(mpsc::channel().0, "/w".into());
+        app.meta = Meta { shown: [Col::Level].into() };
+        let r = Record {
+            ts: 0,
+            source: Source::Build,
+            level: Level::Warn,
+            line: block,
+        };
+        let rows: Vec<String> = app.record_rows(0, &r, 400).iter().map(line_text).collect();
+        assert_eq!(
+            rows.len(),
+            2,
+            "the header row, then the metadata under the whole record: {rows:#?}"
+        );
+        assert!(rows[0].ends_with("nonisolated autoclosure ▸ +14 lines"), "{}", rows[0]);
+        assert_eq!(rows[1].trim(), "W");
+    }
+}

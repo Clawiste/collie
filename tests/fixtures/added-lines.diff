@@ -1,0 +1,13 @@
+diff --git a/a.rs b/a.rs
+--- a/a.rs
++++ b/a.rs
+@@ -1,0 +2,2 @@
++x
++y
+@@ -9 +11 @@
+-old
++new
+@@ -20,3 +21,0 @@
+--- a/gone.rs
++++ /dev/null
+@@ -1 +0,0 @@

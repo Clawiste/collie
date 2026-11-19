@@ -1,0 +1,13 @@
+# The repo's checks, in scripts/checks.sh. Kept here: their tools are pinned through this machine's
+# mise, which a remote may not have.
+[tasks.fmt]
+cmd = "scripts/checks.sh fmt"
+offload = false
+
+[tasks.format]
+cmd = "scripts/checks.sh format"
+offload = false
+
+[tasks.lint]
+cmd = "scripts/checks.sh lint"
+offload = false

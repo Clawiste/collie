@@ -1,0 +1,3 @@
+[prepare]
+cmd = "echo gen >> generated.txt && printf '{\"scripts\":{\"hi\":\"cat generated.txt\"}}' > package.json"
+watch = ["src"]

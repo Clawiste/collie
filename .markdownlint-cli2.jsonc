@@ -1,0 +1,10 @@
+{
+  "config": {
+    "default": true,
+    "MD013": {
+      "line_length": 100,
+      "tables": false
+    }
+  },
+  "globs": ["README.md", "CLAUDE.md", "src/skill.md"]
+}

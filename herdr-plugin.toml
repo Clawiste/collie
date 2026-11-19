@@ -1,14 +1,17 @@
 id = "collie"
 name = "Collie"
 version = "0.1.0"
-description = "Project cockpit for you and your agents: run, watch logs, test and stop, and call dibs on ports, simulators and devices."
+description = """\
+  Project cockpit for you and your agents: run, watch logs, test and stop, and call dibs on \
+  ports, simulators and devices."""
 min_herdr_version = "0.9.0"
 platforms = ["macos", "linux"]
 
 [[build]]
 command = ["cargo", "build", "--release"]
 
-# `collie daemon` detaches and returns, so this stays a one-shot hook; the daemon outlives it on purpose.
+# `collie daemon` detaches and returns, so this stays a one-shot hook; the daemon outlives it on
+# purpose.
 [[startup]]
 command = ["bash", "-c", "exec \"$HERDR_PLUGIN_ROOT/target/release/collie\" daemon"]
 

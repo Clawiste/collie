@@ -1,0 +1,172 @@
+use crate::eco::Level;
+use ratatui::prelude::*;
+use serde_json::Value;
+
+pub(super) fn text(v: &Value) -> &str {
+    v.as_str().unwrap_or_default()
+}
+
+pub(crate) fn ago(ms: u64) -> String {
+    match ms / 1000 {
+        s if s < 60 => format!("{s}s"),
+        s if s < 3600 => format!("{}m", s / 60),
+        s => format!("{}h{}m", s / 3600, s / 60 % 60),
+    }
+}
+
+/// `path` in at most `max` chars, its middle elided: `Sources/…/FeedParser.swift`.
+pub(super) fn elide(path: &str, max: usize) -> String {
+    let n = path.chars().count();
+    if n <= max || max < 5 {
+        return path.into();
+    }
+    let head: String = path.chars().take((max - 1) / 3).collect();
+    let tail: String = path.chars().skip(n - (max - 1 - head.chars().count())).collect();
+    format!("{head}…{tail}")
+}
+
+/// A test's duration: `12ms`, `1.2s`.
+pub(super) fn secs(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else {
+        format!("{:.1}s", f64::from(u32::try_from(ms).unwrap_or(u32::MAX)) / 1000.0)
+    }
+}
+
+/// The local zone's offset from `date +%z` (`+0100`), 0 when that fails.
+// ponytail: read once, so a DST switch mid-session shifts times by an hour until the pane reopens;
+// a tz crate would fix it.
+pub(super) fn utc_offset() -> i64 {
+    let out = std::process::Command::new("date")
+        .arg("+%z")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
+    let Ok(z) = out else { return 0 };
+    let (sign, digits) =
+        z.strip_prefix('-').map_or_else(|| (1, z.trim_start_matches('+')), |d| (-1, d));
+    match (
+        digits.get(..2).and_then(|h| h.parse::<i64>().ok()),
+        digits.get(2..4).and_then(|m| m.parse::<i64>().ok()),
+    ) {
+        (Some(h), Some(m)) => sign * (h * 3600 + m * 60),
+        _ => 0,
+    }
+}
+
+/// `ms` (Unix milliseconds) as local `HH:MM:SS.mmm`.
+pub(super) fn clock(ms: u64, offset: i64) -> String {
+    let day_ms = (ms.cast_signed() + offset * 1000).rem_euclid(86_400_000);
+    format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        day_ms / 3_600_000,
+        day_ms / 60_000 % 60,
+        day_ms / 1000 % 60,
+        day_ms % 1000
+    )
+}
+
+pub(super) const fn level_style(l: Level) -> Style {
+    match l {
+        Level::Error => Style::new().red(),
+        Level::Warn => Style::new().yellow(),
+        Level::Debug => Style::new().dark_gray(),
+        Level::Info => Style::new(),
+    }
+}
+
+pub(super) fn line_text(l: &Line<'_>) -> String {
+    l.spans.iter().map(|s| s.content.as_ref()).collect()
+}
+
+/// `s` without U+FE0F (emoji presentation), so `ℹ️` shows as its one-cell text form `ℹ`. Terminal
+/// layers disagree on that sequence's width; under herdr in Ghostty the rest of the row drew one
+/// cell right of where ratatui put it, leaving its last character in the border.
+pub(super) fn text_form(s: &str) -> String {
+    s.replace('\u{fe0f}', "")
+}
+
+/// Splits `line` into rows at most `width` cells wide, keeping each span's style; a wide glyph that
+/// doesn't fit starts the next row.
+pub(super) fn wrap(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
+    if width == 0 || line.width() <= width {
+        return vec![line];
+    }
+    let mut out = vec![Line::default().style(line.style)];
+    let mut used = 0;
+    for span in line.spans {
+        let mut chunk = String::new();
+        for c in span.content.chars() {
+            let w = Span::raw(&*c.encode_utf8(&mut [0; 4])).width();
+            if used > 0 && used + w > width {
+                out.last_mut()
+                    .expect("starts with a row")
+                    .spans
+                    .push(Span::styled(std::mem::take(&mut chunk), span.style));
+                out.push(Line::default().style(line.style));
+                used = 0;
+            }
+            chunk.push(c);
+            used += w;
+        }
+        out.last_mut()
+            .expect("starts with a row")
+            .spans
+            .push(Span::styled(chunk, span.style));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eco::Source;
+    use crate::logs::Record;
+    use crate::tui::{App, Meta};
+    use std::collections::BTreeSet;
+    use std::sync::mpsc;
+
+    #[test]
+    fn clock_is_local_time_of_day() {
+        // 2026-10-29 09:35:27.012 UTC
+        let ms = 1_793_266_527_012;
+        assert_eq!(clock(ms, 0), "09:35:27.012");
+        assert_eq!(clock(ms, 3600), "10:35:27.012");
+        assert_eq!(clock(ms, -10 * 3600), "23:35:27.012");
+    }
+
+    #[test]
+    fn wrap_splits_long_lines_and_keeps_span_styles() {
+        let line = Line::from(vec![Span::styled("abcde", Style::new().red()), "fgh".dim()]);
+        let rows = wrap(line, 3);
+        assert_eq!(rows.iter().map(line_text).collect::<Vec<_>>(), ["abc", "def", "gh"]);
+        assert_eq!(rows[1].spans[0].style, Style::new().red());
+        assert_eq!(rows[1].spans[1].style, Style::new().dim());
+        assert_eq!(wrap(Line::from("ab"), 3).len(), 1);
+        // By display width: `✅` is one char but two cells, so it doesn't fit after `ab` in 3.
+        let wide = wrap(Line::from("ab✅cd"), 3);
+        assert_eq!(wide.iter().map(line_text).collect::<Vec<_>>(), ["ab", "✅c", "d"]);
+    }
+
+    #[test]
+    fn an_emoji_presentation_glyph_logs_in_its_one_cell_form() {
+        let mut app = App::new(mpsc::channel().0, "/w".into());
+        app.meta = Meta { shown: BTreeSet::new() };
+        let line = "2026-10-29 16:04:10.946737+0100 Demo_Dev[41709:12037739] [system] ℹ\u{fe0f} \
+                    INFO: [nav-check] syncToolbar ✅ done";
+        let r = Record {
+            ts: 0,
+            source: Source::Stdout,
+            level: Level::Info,
+            line: line.into(),
+        };
+        for width in [20, 33, 47, 60] {
+            let rows = app.record_rows(0, &r, width);
+            assert!(
+                rows.iter().all(|l| l.width() <= width && !line_text(l).contains('\u{fe0f}')),
+                "{width}: {rows:?}"
+            );
+            assert!(rows.iter().map(line_text).collect::<String>().contains("ℹ INFO"));
+        }
+    }
+}

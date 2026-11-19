@@ -1,0 +1,2 @@
+# Empty on purpose: collie reads the nearest collie.toml at or above where it runs, so this one keeps the
+# fixtures from picking up the repo's own tasks (fmt, format, lint) in ../../collie.toml.

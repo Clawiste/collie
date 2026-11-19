@@ -29,18 +29,26 @@ herdr is optional. Your identity (the "holder") depends on where you run:
 
 The installed binary is the authority. Start with `collie --help`, then `collie <verb> --help`.
 Every verb takes `--json`; streams print NDJSON. Errors print
-`{"error":{"code":..,"message":..}}` on stderr and exit 1.
+`{"error":{"code":..,"message":..}}` on stderr and exit 1. `run/exec --wait` exits 124 instead
+when the process still runs (see "Exec and tasks").
 
 A `{"warning":..}` line on stderr saying the daemon runs an older build means features in this
-skill may be missing from it. Tell the user; never run `collie daemon stop` yourself: it stops
-every process the daemon runs, other agents' and the user's included.
+skill may be missing from it. It shows once per daemon build and holder, so remember it for the
+session. Tell the user; never run `collie daemon stop` yourself: it stops every process the daemon
+runs, other agents' and the user's included.
 
 ```bash
 collie targets --json            # what can run here, and what each needs (e.g. a port)
 collie run <target> --json       # call dibs, build, launch; prints process id, `leases`, port
+collie status                    # this worktree's processes, your dibs, the build slots
+collie status --all              # every worktree's, and everyone's dibs
 collie status --json             # every process and dibs, and who holds it
-collie stop [<target>]           # default: everything you hold
+collie stop [<target>…]          # default: everything you hold
 ```
+
+`stop`, `wait` and `logs` take target names or process ids: a name finds this worktree's
+processes, an id any worktree's. When nothing here has that name, `not_found` says where it looked
+and lists up to 3 processes of that name elsewhere, with their ids.
 
 ## Read logs without re-reading
 
@@ -54,7 +62,8 @@ collie logs --since "$cursor" --level warn      # only warnings and errors
 ```
 
 Always `logs --mark` before a step and `logs --since` after it. Carry the returned cursor
-forward to the next `--since`.
+forward to the next `--since`: in text it is the last line, `cursor: <cursor>`, printed only after
+`--since <cursor>`; with `--json` it is always the `{"cursor":..}` line.
 
 A cursor belongs to one run. If the target has been restarted since you took it, `logs --since`
 still returns that old run's records, and warns on stderr:
@@ -62,14 +71,37 @@ still returns that old run's records, and warns on stderr:
 `{"warning": …}` line. Take a new `--mark` after a restart. A malformed cursor fails with
 `bad_request`.
 
-`logs` reads a target's latest run: its last 200 records. `--all` reads every record of the run.
-Earlier runs stay readable for up to 7 days (the oldest go sooner once all logs pass 500 MB; each
-target's latest run is always kept):
+`logs` reads a target's latest run: its last 200 records (`--tail N` for N). `--all` reads every
+record of the run. Search instead of paging:
 
 ```bash
-collie logs --all --level warn <target>   # the whole latest run, warnings and errors
-collie history [<target>] --json          # ended runs in this worktree, newest first; --all for every worktree
-collie logs --run <id> --level error      # an earlier run's log, by the id `history` lists
+# records matching a regex (Rust syntax, case-sensitive; `(?i)` ignores case), from the whole run
+collie logs --grep 'panicked|FAILED' <target>
+# the last 20 that pass the filters
+collie logs --tail 20 --level warn <target>
+# every record of the last 10 minutes (also 30s, 2h, 1d); with --run, of that run
+collie logs --since 10m <target>
+```
+
+A bad `--grep` pattern fails with `bad_request`. `--since` with `@` in it is a cursor, anything
+else a duration; a cursor already names its run, so it doesn't go with `--run`.
+
+When the target isn't running (stopped, or replaced), `logs <target>` reads its last ended run in
+this worktree, and says so on stderr: `note: <target> isn't running; showing its last run <id>
+(stopped, ended 3m ago)`, a `{"warning": …}` line with `--json`. `logs <id>` reads any run by its
+id. `logs --follow` reads live runs only: on an ended one it fails with `not_found`, naming the
+last run's id.
+
+Earlier runs stay readable for up to 7 days (the oldest go sooner once all logs pass 500 MB; each
+target's latest run in a dir that still exists is always kept):
+
+```bash
+# the whole latest run, warnings and errors
+collie logs --all --level warn <target>
+# ended runs in this worktree, newest first; --all for every worktree
+collie history [<target>] --json
+# an earlier run's log, by the id `history` lists
+collie logs --run <id> --level error
 ```
 
 A Swift compiler diagnostic is one record with its source excerpt and notes, so `logs --level warn`
@@ -80,8 +112,10 @@ returns each warning with its context.
 ```bash
 collie wait --until built     --timeout 300000 <target>
 collie wait --until port-open --timeout 60000  <target>   # server accepts connections
-collie wait --until exited    --timeout 540000 <target>
+collie wait --timeout 540000 <target>                     # until it ends (`--until exited`)
 ```
+
+`run` and `exec` can wait themselves: `--wait` (see "Exec and tasks").
 
 `wait` fails fast with code `ended` if the process exits before reaching the state; read
 the logs then.
@@ -93,60 +127,71 @@ timing out never stops the process. This replaces `sleep` and `grep` loops over 
 
 On a timeout `wait` exits 1 and also prints one line to stdout saying where the process is:
 `<id> still running (4m elapsed, last: <its last log line>); it keeps running: wait again`
-(`{"still": …}` with `--json`). To wait for several processes, chain them:
-`collie wait --until exited --timeout 540000 a && collie wait --until exited --timeout 540000 b`.
+(`{"still": …}` with `--json`). To wait for several processes, name them all:
+`collie wait --timeout 540000 a b` waits for each in turn, within one `--timeout`, prints each
+result (an NDJSON line each with `--json`), and stops at the first that fails.
 
 Two different timeouts — don't mix them up:
 
 | | what it limits | when it runs out |
-|---|---|---|
+| --- | --- | --- |
 | `collie wait --timeout MS` | how long *you* wait | `wait` fails with code `timeout`; the process keeps running |
 | `collie run/exec --timeout MS` | how long the *process's run phase* may run (not its build) | collie **kills** it; it ends `timed-out` |
 
-The kill limit is off by default, except for test targets: 30 minutes. `--timeout 0` turns it off.
-A `timed-out` process is not `crashed` (`wait --until crashed` doesn't match it; `--until exited`
-does), its last log record says it was killed, and a simulator it ran on is deleted, so the next
-run gets a fresh one. Use a kill limit for anything that can hang, e.g. `collie exec --timeout 600000 …`.
+The kill limit is off by default, except for test targets: 30 minutes. `--timeout 0` turns it off. A
+`timed-out` process is not `crashed` (`wait --until crashed` doesn't match it; `--until exited`
+does), its last log record says it was killed, and a simulator it ran on is deleted, so the next run
+gets a fresh one. Use a kill limit for anything that can hang, e.g.
+`collie exec --timeout 600000 …`.
 
-Every process result (`run`, `exec`, `wait`, `status --json`) carries `since` and `ended_at`
-(Unix ms; `ended_at` is null while it runs), so a duration is `ended_at - since`. A process killed
-by a signal ends `crashed` with `code` null and `signal` set (e.g. 9); a timed-out one usually has
-`signal` 15 (collie's TERM; 9 if it ignored that for 3 s). A run ended by `stop`, a takeover or a
-rerun is recorded in `history` as `crashed` with `signal` 15.
+Every process result (`run`, `exec`, `wait`, `status --json`) carries `since` and `ended_at` (Unix
+ms; `ended_at` is null while it runs), so a duration is `ended_at - since`. A process killed by a
+signal ends `crashed` with `code` null and `signal` set (e.g. 9); a timed-out one usually has
+`signal` 15 (collie's TERM; 9 if it ignored that for 3 s). A run ended by collie (`stop`, a
+takeover, a rerun, its dibs let go, `daemon stop`) ends `stopped` with `code` null and `signal` 15;
+like `timed-out`, it is not `crashed` (`wait --until exited` matches it, `--until crashed` doesn't).
 
 ## Build slots
 
-collie runs only so many builds at once: a target's build step, an `exec` command and a test run each take a
-build slot, an app's or server's run phase doesn't. With every slot taken, a process shows state `queued` with
-`"awaits_slot": true` and starts when one frees up, in arrival order. `wait` waits through it; its timeout line says
+collie runs only so many builds at once: a target's build step, an `exec` command and a test run
+each take a build slot, an app's or server's run phase doesn't. With every slot taken, a process
+shows state `queued` with `"awaits_slot": true` and starts when one frees up, in arrival order.
+`wait` waits through it; its timeout line says
 `still queued for a build slot (2 of 2 build slots busy: <targets>…)`.
 
-- CI jobs on this machine hold build slots too, as build dibs (`resource: "build"`, holder `ci`, with `pid` and
-  `name`; in `builds.running` as `dibs:<id>`). They queue ahead of your builds and never preempt a running one.
-  Don't call `dibs acquire build` yourself: collie takes the slot for everything it runs.
-- A build dib ends when its `pid` exits or it is released, not with the 2h TTL (its `expires_at` isn't enforced).
-- The cap drops (never below 1) while the slot holders' processes use too much CPU or memory, and climbs back once
-  they don't. While it's lowered, every build but one runs at background priority: slower, never stopped. The one at
-  full speed is the oldest CI job, else the oldest build.
-- Don't work around a queue (running the build in your own shell, or stopping someone's build). Wait for it.
-- `collie status --json` shows `builds` (`cap`, `running`, `queued`, `usage`, `slowed`, `knobs`), and each process's
-  `usage` (`cpu` in percent of one core, summed over its process tree; `mem` in bytes).
+- CI jobs on this machine hold build slots too, as build dibs (`resource: "build"`, holder `ci`,
+  with `pid` and `name`; in `builds.running` as `dibs:<id>`). They queue ahead of your builds and
+  never preempt a running one. Don't call `dibs acquire build` yourself: collie takes the slot for
+  everything it runs.
+- A build dib ends when its `pid` exits or it is released, not with the 2h TTL (its `expires_at`
+  isn't enforced).
+- The cap drops (never below 1) while the slot holders' processes use too much CPU or memory, and
+  climbs back once they don't. While it's lowered, every build but one runs at background priority:
+  slower, never stopped. The one at full speed is the oldest CI job, else the oldest build.
+- Don't work around a queue (running the build in your own shell, or stopping someone's build). Wait
+  for it.
+- `collie status --json` shows `builds` (`cap`, `running`, `queued`, `usage`, `slowed`, `knobs`),
+  and each process's `usage` (`cpu` in percent of one core, summed over its process tree; `mem` in
+  bytes).
 - The limits are the user's, in `~/.config/collie/config.toml`; never edit it unless asked.
 
 ### On another Mac
 
-The user may have a second Mac collie hands slot work to when no slot here is free: test targets, Xcode framework
-builds, and tasks or `exec --name` commands named `test`, `lint`, `typecheck` (or `test-…`, `lint-…`, `typecheck-…`).
-Such a process shows `"remote": {"name": "<host>", "id": "<its id there>"}` (`id` null while a queued one moves
-there); nothing else changes: `wait`, `logs` (paths are this machine's), `tests`, `problems`, `stop` and `history` work
-as for any process. `status --json` shows the other Mac's slots as `builds.remote`.
+The user may have a second Mac collie hands slot work to when no slot here is free: test targets,
+Xcode framework builds, and tasks or `exec --name` commands named `test`, `lint`, `typecheck` (or
+`test-…`, `lint-…`, `typecheck-…`). Such a process shows
+`"remote": {"name": "<host>", "id": "<its id there>"}` (`id` null while a queued one moves there);
+nothing else changes: `wait`, `logs` (paths are this machine's), `tests`, `problems`, `stop` and
+`history` work as for any process. `status --json` shows the other Mac's slots as `builds.remote`.
 
-- Pass `--local` to `run`/`exec` when the command needs this machine: build output it will use here, a server on this
-  machine's `localhost`, or git during the build (the other Mac gets the tree without `.git`).
+- Pass `--local` to `run`/`exec` when the command needs this machine: build output it will use here,
+  a server on this machine's `localhost`, or git during the build (the other Mac gets the tree
+  without `.git`).
 - Never pass `--remote` unless the user asks for it.
-- A command that writes to the tree (a formatter, `lint --fix`, codegen) must not be named `test`, `lint` or
-  `typecheck`: its writes would land in the other Mac's copy and be lost.
-- "Your next test run reuses the simulator" holds only on one machine: alternating machines means fresh simulators.
+- A command that writes to the tree (a formatter, `lint --fix`, codegen) must not be named `test`,
+  `lint` or `typecheck`: its writes would land in the other Mac's copy and be lost.
+- "Your next test run reuses the simulator" holds only on one machine: alternating machines means
+  fresh simulators.
 
 ## Sharing with others
 
@@ -164,33 +209,60 @@ test runs instead of running them in your own shell.
 
 To build a project that has a target (`collie list`), such as an Xcode scheme or a cargo package,
 use `collie run <target>`, not `collie exec -- xcodebuild …` / `-- cargo build …`: only a target's
-build feeds `collie problems` and the pane's Problems tab, so an exec build's warnings and lint never
-show there. Keep `exec` for commands that are not a target's build.
+build feeds `collie problems` and the pane's Problems tab, so an exec build's warnings and lint
+never show there. Keep `exec` for commands that are not a target's build.
 
 ```bash
-collie exec --json --name check -- cargo check --all --locked   # collie's flags go before `--`
-collie wait --until exited --timeout 540000 check   # repeat while it fails with code `timeout`
+collie exec --wait --name check -- cargo check --all --locked   # collie's flags go before `--`
+collie wait --timeout 540000 check # only after exit 124: it still runs
 collie logs --level warn check
 ```
 
-- The result of `wait --until exited` is the exit: `state` is `exited` (code 0) or `crashed`
-  with the command's `code`.
+`--wait[=MS]` on `exec` or `run` waits for the process, at most MS (default 540000, counted from
+the command's start, so it fits a Bash call) and prints a verdict:
+
+```text
+check: ok · 2m
+check: failed (code 1) · 3 errors · 2m
+  error[E0308]: mismatched types
+  …
+check: timed-out · 3 errors · 30m
+check: stopped · 4m
+dev: ready on :3001 · 12s
+MyApp DEV: launched on iPhone 17 · 1m
+```
+
+- It waits for what the process is for: a server with a port until it accepts connections, an app
+  until it launched, anything else (tests, builds, tasks, exec) until it ends. A test run's verdict
+  adds `· 41 passed, 2 failed`. A failed run lists up to 5 error records, and how to read the rest.
+- Exit codes: 0 for ok, ready or launched; 1 for failed, timed-out, stopped, ended before it was
+  ready or launched (`dev: exited (0) before it was ready`), or any collie error; 124 when MS ran
+  out and it still runs: then it prints `wait`'s still-running line and
+  `continue: collie wait --timeout 540000 [--until …] <name>`. Run that next; never restart the
+  process for it.
+- With `--json` it prints the final process, as `wait --json` does; when MS runs out,
+  `{"still": …}` on stdout and the error on stderr.
+- `--wait` is how long you wait; `--timeout` stays the process's kill limit.
+
+- The result of `wait --until exited` is the exit: `state` is `exited` (code 0), `crashed`
+  with the command's `code`, or `stopped` (`signal` 15) when collie ended it. A stop while you
+  wait fails the `wait` with code `stopped`.
 - Always pass `--name`. Without it the name is the command's first two words (`cargo check`),
   so two different `cargo check …` commands would replace each other. Your rerun under the same
   name stops your old process; another holder's running process with that name fails with
   `held`. Processes with different names run side by side, also in the same worktree.
 - Name it `<action>` or `<action>-<subject>`, so the pane's running block and history read alike:
-  - `<action>` is the closest of `build`, `test`, `lint`, `typecheck`, `format`, `generate`, `migrate`,
-    `bench`, `probe` (one-off diagnostics), `script`, in lowercase;
+  - `<action>` is the closest of `build`, `test`, `lint`, `typecheck`, `format`, `generate`,
+    `migrate`, `bench`, `probe` (one-off diagnostics), `script`, in lowercase;
   - `<subject>` is what it acts on (a scheme, test target, package, crate or module), spelled as the
     project spells it; leave it out for the whole project.
-  - Never your role or round (`review-`, `prepr-`, `2`), the ticket, branch, worktree, date or attempt:
-    the pane and history show those already.
-  - Rerun under the same name, so history groups the attempts; a variant changes the subject, never a
-    suffix (`test-ListCoreTests`, not `test-ListCoreTests-2`).
-  - E.g. `build-Demo-Dev`, `test-DemoNavigationTests`, `test` (the whole suite), `lint`, `typecheck`,
-    `generate` (tuist or openapi), `generate-api`, `migrate`, `probe-nav-stack`. Tasks in `collie.toml`
-    keep their own names.
+  - Never your role or round (`review-`, `prepr-`, `2`), the ticket, branch, worktree, date or
+    attempt: the pane and history show those already.
+  - Rerun under the same name, so history groups the attempts; a variant changes the subject, never
+    a suffix (`test-ListCoreTests`, not `test-ListCoreTests-2`).
+  - E.g. `build-Demo-Dev`, `test-DemoNavigationTests`, `test` (the whole suite), `lint`,
+    `typecheck`, `generate` (tuist or openapi), `generate-api`, `migrate`, `probe-nav-stack`. Tasks
+    in `collie.toml` keep their own names.
 - Environment passes through, so set what the command needs in front of `collie`:
   `CARGO_TARGET_DIR=.tmp/x RUSTFLAGS=… collie exec --name build -- cargo build --workspace --timings`.
 - Every process runs with `PYTHONUNBUFFERED=1` and `NSUnbufferedIO=YES` unless your environment sets
@@ -239,6 +311,16 @@ project yourself before `collie run`; `collie exec` commands skip `[prepare]`.
 its `cmd` line; for a binary or npm script, to its command line. Builds don't get them (except
 `cargo test`'s, see "Tests"), and iOS apps refuse them (`bad_request`).
 
+`collie run --build-only <target>` only builds it: no dibs on a port, simulator or device, no run
+phase. It ends `exited` once built, or `crashed` with a `collie:` error record when the target has
+no build step (a task, an npm script). Its process shows `"scope": "build-only"`. It never stops or
+is refused by a full run of the target, and replaces only your earlier build-only run of it (another
+holder's live one is `held`). It refuses the flags of a destination or a run phase (`--device`,
+`--runtime`, `--sim`, `--physical`, `--slim`, `--stock`, `--only`, `--timeout`, `--no-queue`, args).
+Two builds of one target in one worktree share its build dir: a cargo build waits on the other's
+lock (`blocked`); a second xcodebuild fails with `database is locked`, so wait for the first.
+`collie run --build-only --wait <target>` builds and gives the verdict.
+
 ## Problems
 
 `collie problems` lists this worktree's build warnings, errors and lint (from its targets' builds,
@@ -247,14 +329,20 @@ not `exec` runs) and its `TODO`/`FIXME`/`HACK` comments, one per line in the com
 matters is the project's call, not collie's.
 
 ```bash
-collie problems --new          # only what this branch added: on lines added since it left the default branch
-collie problems --rescan       # scan the TODOs again (otherwise again only after a target's run ends)
-collie problems --json         # items with their sources (target, run, log cursor), totals, the base branch
+# only what this branch added: on lines added since it left the default branch
+collie problems --new
+# scan the TODOs again (otherwise again only after a target's run ends)
+collie problems --rescan
+# items with their sources (target, run, log cursor), totals, the base branch
+collie problems --json
 ```
 
 - A file's warnings stay until it's rebuilt: an incremental Xcode build doesn't repeat the warnings
   of files it didn't compile, so a no-op build doesn't clear them. A warning that went away because
   another file changed stays until its own file changes.
+- A build that failed with no error on a file (a signing error, a crashed compiler, only
+  `** BUILD FAILED **`) is one error item without a path, `error: <its first error line>  [target]`,
+  until the target's next run. On a branch it counts as new.
 - `new` compares with `origin/HEAD` (else `main`/`master`), uncommitted edits included.
 - An untracked file is invisible to both `new` and the TODO scan until you `git add` it.
 
@@ -265,39 +353,53 @@ lists them with `kind: "test"` (`cargo test` per cargo workspace; the `test` and
 of a package.json).
 
 ```bash
-collie run "cargo test" --json                      # everything `cargo test` runs at the workspace root
-collie run "cargo test" -- -p alpha parses_dates    # args go to `cargo test`: a package, a filter
-collie run test -- --test-name-pattern=parses       # npm: args go to the script
-collie wait --until exited --timeout 540000 "cargo test"   # repeat while it fails with code `timeout`
-collie logs --level error "cargo test"              # the failing tests, panics with file:line, the summary
+# everything `cargo test` runs at the workspace root
+collie run "cargo test" --json
+# args go to `cargo test`: a package, a filter
+collie run "cargo test" -- -p alpha parses_dates
+# npm: args go to the script
+collie run test -- --test-name-pattern=parses
+# a verdict with the totals and the first failures
+# on exit 124: collie wait --timeout 540000 "cargo test"
+collie run --wait "cargo test"
+# the failing tests, panics with file:line, the summary
+collie logs --level error "cargo test"
 ```
 
 - `exited` (code 0) means the tests passed; `crashed` with a code means some failed (or didn't
-  compile: then the build's `error` records say why, and `built` is false).
+  compile: then the build's `error` records say why, and `stage` is `unbuilt`).
 - For `cargo test`, the args narrow the build as well as the run: `-- -p alpha` compiles only
   alpha's tests. `-- --doc` runs only the doc tests; the build step leaves it out.
 - For cargo, `wait --until built` returns once the tests are compiled. Compiler warnings come
   once, from the build; the run doesn't repeat them.
-- Arguments for the test binaries go after a second `--`: `collie run "cargo test" -- -- --nocapture`.
-- Use `collie run "cargo test"`, not `collie exec -- cargo test …` at the workspace root: that exec's
-  default name is also `cargo test`, so it replaces the target's process.
+- Arguments for the test binaries go after a second `--`:
+  `collie run "cargo test" -- -- --nocapture`.
+- Use `collie run "cargo test"`, not `collie exec -- cargo test …` at the workspace root: that
+  exec's default name is also `cargo test`, so it replaces the target's process.
 
 ### Build progress
 
-While a process builds (an `exec` of `cargo` or `xcodebuild` too), and only then, `status --json`, `run --json` and
-`wait` show `"progress": {"done", "total", "unit", "estimated", "targets"}`, absent otherwise. Cargo counts
-`crates` of a `total` it reports (`estimated: false`). Xcode counts `steps`, with
-`"targets": {"started", "total"}`. Its `total` is the step count of the last successful build of the same target in
-the same dir (`steps` in `history`), so `estimated: true`, or null when there is none. The progress lines themselves
-stay out of `logs`.
+While a process builds (an `exec` of `cargo` or `xcodebuild` too), and only then, `status --json`,
+`run --json` and `wait` show `"progress": {"done", "total", "unit", "estimated", "targets"}`, absent
+otherwise. Cargo counts `crates` of a `total` it reports (`estimated: false`). Xcode counts `steps`,
+with `"targets": {"started", "total"}`. Its `total` is the step count of the last successful build
+of the same target in the same dir (`steps` in `history`), so `estimated: true`, or null when there
+is none. The progress lines themselves stay out of `logs`.
 
 ### Test results
 
-A cargo or Xcode test run's process (`run`, `wait`, `status`, `history`) carries
+A cargo, Xcode or node:test test run's process (`run`, `wait`, `status`, `history`) carries
 `"tests": {"passed", "failed", "skipped", "duration_ms"}`. While it runs these are counted from its
 output and approximate. When it ends they are the parsed results. `duration_ms` is the sum of the
-tests' durations, and null for cargo, which prints none. `tests` is null for other runners (npm),
-for other kinds of target, and for a run whose build failed.
+tests' durations, and null for cargo, which prints none. `tests` is null for other runners (vitest,
+jest), for an app's or a server's run, for a command that runs no tests, and for a run whose build
+failed.
+
+An `exec` or task that runs tests gets `tests` too, behind any wrapper (`tuist test`, `mise run
+test`, `sh -c 'cargo test'`): they are read from its output, the lines of cargo's `test x ... ok`,
+XCTest's `Test Case '…' passed`, Swift Testing's `✔ Test … passed` and node:test's `ok 1 - …`.
+`collie tests --run <id>` has its per-test results. A Swift Testing test's id there is its printed
+name, the console names no suite. Don't count `✔` lines yourself.
 
 ```bash
 collie tests "cargo test"          # per test, its newest result across the target's runs here
@@ -305,16 +407,19 @@ collie tests --run <id> --json     # one run's results and totals (ids from `col
 ```
 
 "Here" is the target in the dir nearest above yours, so a crate's own `cargo test` and the
-workspace's are kept apart. A test is no longer listed once the newest full run (one without `--only`)
-lacks it, unless an `--only` run since has it.
+workspace's are kept apart. A test is no longer listed once the newest full run (one without
+`--only`) lacks it, unless an `--only` run since has it.
 
 `--json` gives `{"sep", "tests": [{"id", "path", "name", "status", "duration_ms", "failure",
 "process"}]}`, with `process` and `totals` too for `--run`:
+
 - `id` is what the runner selects: `tests::parses` (cargo), `ListCoreTests/<Suite>/<test>()` (Xcode,
   as `-only-testing:` takes it).
-- `path` is `id` split on `sep`. `name` is the test's own name, a Swift Testing display name included.
-- `failure` is null or `{"message", "file", "line", "cursor"}`. Pass `cursor` to `collie logs --since`
-  to read the logs from the failure on. It is null when no log record names the test.
+- `path` is `id` split on `sep`. `name` is the test's own name, a Swift Testing display name
+  included.
+- `failure` is null or `{"message", "file", "line", "cursor"}`. Pass `cursor` to
+  `collie logs --since` to read the logs from the failure on. It is null when no log record names
+  the test.
 - With no results, the code is `not_found`.
 
 To run some tests only, pass ids from `collie tests` to `--only` (repeatable):
@@ -324,67 +429,78 @@ collie run "cargo test" --only tests::parses --only tests::dates::   # a test, a
 collie run ListCoreTests --only ListCoreTests/ListTests/loads() --only ListCoreTests/CacheTests/
 ```
 
-- A test's id runs exactly that test. A group's id is its path with a trailing `sep`: `tests::dates::`
-  (cargo), `ListCoreTests/CacheTests/` (Xcode, a suite or class).
+- A test's id runs exactly that test. A group's id is its path with a trailing `sep`:
+  `tests::dates::` (cargo), `ListCoreTests/CacheTests/` (Xcode, a suite or class).
 - Xcode: each id becomes `-only-testing:<id>`, with the trailing `/` dropped.
-- Cargo: the ids are libtest filters after the first `--` in the args (one is added if there is none),
-  with `--exact` unless an id is a group. Libtest filters loosely:
+- Cargo: the ids are libtest filters after the first `--` in the args (one is added if there is
+  none), with `--exact` unless an id is a group. Libtest filters loosely:
   - a filter applies in every test binary and to the doc tests;
   - a group matches as a substring, so `tests::` also runs `other::tests::x`;
-  - `--exact` covers all filters, so with a group among the ids, the test ids match by substring too.
+  - `--exact` covers all filters, so with a group among the ids, the test ids match by substring
+    too.
 - npm and other targets refuse `--only` with `bad_request`.
-- `collie tests` merges such a run into the target's list. Its process shows `"only": true` (in `status`,
-  `history`, `wait`), so its `tests` totals count only the tests it ran. A stopped or timed-out run's
-  results never remove tests from the list either.
+- `collie tests` merges such a run into the target's list. Its process shows
+  `"scope": "some-tests"` (in `status`, `history`, `wait`; else `full`, or `build-only`), so its
+  `tests` totals count only the tests it ran. A stopped or
+  timed-out run's results never remove tests from the list either.
 
 ### Xcode tests
 
 Every scheme with tests (shared, or your own in `xcuserdata`, where Tuist puts the `…Tests` schemes)
-is a `kind: "test"` target; an app scheme's own tests are `"<scheme> (test)"`. They run on a simulator
-like an app (`sim`), building with `build-for-testing` and running `test-without-building`.
+is a `kind: "test"` target; an app scheme's own tests are `"<scheme> (test)"`. They run on a
+simulator like an app (`sim`), building with `build-for-testing` and running
+`test-without-building`.
 
 ```bash
-collie run ListCoreTests --runtime 26.5 --device "iPhone 17 Pro Max" --json
-collie wait --until exited --timeout 540000 ListCoreTests   # repeat while it fails with code `timeout`
+# on exit 124: collie wait --timeout 540000 ListCoreTests
+collie run --wait ListCoreTests --runtime 26.5 --device "iPhone 17 Pro Max"
 collie logs --level error ListCoreTests                     # failing tests and their file:line
 collie run ListCoreTests --runtime 26.5 --device "iPhone 17 Pro Max" -- "-only-testing:ListCoreTests/<Suite>/<test>()"
 ```
 
-- When a project's snapshot tests are recorded on one simulator kind, always pin it (`--runtime 26.5 --device "iPhone 17 Pro Max"` above).
-- Builds may run in parallel, and each run gets its own simulator: nothing to gate on. Your next test
-  run in the same worktree (any test target, same simulator kind) reuses the simulator the last one
-  ended on, still booted, so 26 test schemes don't mean 26 simulators or boots. Only a physical
+- When a project's snapshot tests are recorded on one simulator kind, always pin it
+  (`--runtime 26.5 --device "iPhone 17 Pro Max"` above).
+- Builds may run in parallel, and each run gets its own simulator: nothing to gate on. Your next
+  test run in the same worktree (any test target, same simulator kind) reuses the simulator the last
+  one ended on, still booted, so 26 test schemes don't mean 26 simulators or boots. Only a physical
   device is one at a time: a run on a busy one queues (see "Physical devices").
-- When you're done testing, `collie stop <test target>` (or `collie stop`): an ended test run keeps its
-  simulator booted until a stop, its pane closing or the 2h TTL, and outside herdr no pane closes.
+- When you're done testing, `collie stop <test target>` (or `collie stop`): an ended test run keeps
+  its simulator booted until a stop, its pane closing or the 2h TTL, and outside herdr no pane
+  closes.
 - Args after `--` reach `test-without-building` (e.g. `-only-testing:`), not the build.
 - A target whose stored destination is a physical device tests there, which installs an XCTest
   runner app on that device; only the user chooses that, never you.
-- Use `collie run <scheme>`. When a run must mirror CI, `collie exec --sim --name <name> -- tuist test <scheme> --
-  -destination id={udid} -collect-test-diagnostics never` is fine, but `tuist test` regenerates that
-  worktree's workspace: never while another run is building in the same worktree.
+- Use `collie run <scheme>`. When a run must mirror CI, `collie exec --sim --name <name> -- tuist
+  test <scheme> -- -destination id={udid} -collect-test-diagnostics never` is fine, but
+  `tuist test` regenerates that worktree's workspace: never while another run is building in the
+  same worktree.
 
 ### Commands on a simulator or device of their own
 
 A command that needs a destination (`xcodebuild test`, `tuist test`, a script) leases one with
 `collie exec`, or `collie run <task>`. Don't share a named simulator, and don't gate on
-`pgrep xcodebuild`: each `--sim` run gets a fresh `collie <id>` simulator, booted before the command.
-`{udid}` in the command becomes its UDID, and `$COLLIE_UDID` holds it for scripts and task lines.
+`pgrep xcodebuild`: each `--sim` run gets a fresh `collie <id>` simulator, booted before the
+command. `{udid}` in the command becomes its UDID, and `$COLLIE_UDID` holds it for scripts and task
+lines.
 
 ```bash
-collie exec --sim --runtime 27.0 --device "iPhone 18 Pro" --name unit -- xcodebuild test -workspace W -scheme S -destination id={udid} -collect-test-diagnostics never
-collie exec --sim --name ci-test -- tuist test S -- -destination id={udid} -collect-test-diagnostics never
-collie exec --physical "Test iPhone" --name device-test -- xcodebuild test … -destination id={udid} -collect-test-diagnostics never   # queues while someone holds it
+collie exec --sim --runtime 27.0 --device "iPhone 18 Pro" --name unit -- \
+  xcodebuild test -workspace W -scheme S -destination id={udid} -collect-test-diagnostics never
+collie exec --sim --name ci-test -- \
+  tuist test S -- -destination id={udid} -collect-test-diagnostics never
+# queues while someone holds it
+collie exec --physical "Test iPhone" --name device-test -- \
+  xcodebuild test … -destination id={udid} -collect-test-diagnostics never
 ```
 
-- Always pass `-collect-test-diagnostics never` to `xcodebuild test`: otherwise a failing run spends up to
-  10 minutes collecting a `simctl diagnose` before it ends.
+- Always pass `-collect-test-diagnostics never` to `xcodebuild test`: otherwise a failing run spends
+  up to 10 minutes collecting a `simctl diagnose` before it ends.
 
 - Always pass `--name`: two `xcodebuild test` execs with the default name replace each other.
-- A rerun of the same `--name` gets the same simulator back, still booted. `collie stop <name>` when you're
-  done releases it; otherwise it stays booted until your pane closes or the 2h TTL.
-- `{udid}` without `--sim` or `--physical` fails with `bad_request`. `--sim`/`--physical` are for exec and
-  tasks only; an Xcode target's destination is its own (`sim`).
+- A rerun of the same `--name` gets the same simulator back, still booted. `collie stop <name>` when
+  you're done releases it; otherwise it stays booted until your pane closes or the 2h TTL.
+- `{udid}` without `--sim` or `--physical` fails with `bad_request`. `--sim`/`--physical` are for
+  exec and tasks only; an Xcode target's destination is its own (`sim`).
 - Each test may run 600 s at most before xcodebuild fails it as hung, and a whole run 30 minutes
   before collie kills it (`timed-out`, simulator replaced); `--timeout MS` on `run` changes that.
 
@@ -394,17 +510,21 @@ For schema, migration or query work, call dibs on a throwaway Postgres or Redis 
 use its URL. Each dib is its own fresh container on a free port, bound to 127.0.0.1.
 
 ```bash
-collie dibs acquire postgres --json                  # postgres:17; --image pgvector/pgvector:pg15 for another
-collie dibs acquire redis --json                     # redis:7
-# the result's service.url, e.g. postgres://collie:collie@127.0.0.1:3001/collie or redis://127.0.0.1:3002
+# postgres:17; --image pgvector/pgvector:pg15 for another
+collie dibs acquire postgres --json
+# redis:7
+collie dibs acquire redis --json
+# the result's service.url, e.g. postgres://collie:collie@127.0.0.1:54320/collie or redis://127.0.0.1:63790
 DATABASE_URL=<service.url> collie exec --name migrate -- diesel migration run
-collie dibs release <id>                             # deletes the container and its data
+# deletes the container and its data
+collie dibs release <id>
 ```
 
 - The call returns once the database accepts connections. The first use of an image pulls it,
   which can take minutes: `--timeout MS` (default 120000) bounds the pull and then the start. On
   code `timeout` while pulling, the pull goes on: acquire again a little later.
-- Code `no_docker`: Docker isn't running. Ask the user to start Docker Desktop; collie never starts it.
+- Code `no_docker`: Docker isn't running. Ask the user to start Docker Desktop; collie never starts
+  it.
 - They are dibs, not part of a `run`: they stay until you release them, your herdr pane closes,
   or their 2h TTL runs out (`collie dibs renew <id>`), and survive a daemon restart or
   `collie daemon stop`. Release them when done; their data is gone with the container.
@@ -416,13 +536,21 @@ Schemes that launch an `.app` show up in `collie targets` with `needs: [{"kind":
 and where they run (`sim`: a simulator kind, plus `sim.physical` when a physical device is chosen;
 see "Physical devices"). Scheme names often contain spaces: quote them.
 
-Framework and module schemes (no `.app` to launch, no tests) are `kind: "build"` targets: `collie run
-<Scheme>` just builds them, for a generic simulator destination with no device, and ends `exited` when
-the build succeeds. That's the way to compile one module on its own.
+Framework and module schemes (no `.app` to launch, no tests) are `kind: "build"` targets:
+`collie run <Scheme>` just builds them, for a generic simulator destination with no device, and
+ends `exited` when the build succeeds. That's the way to compile one module on its own.
+
+To check that an app or test scheme compiles, without a simulator, `collie run --build-only
+<scheme>` builds it the same way (`-destination "generic/platform=iOS Simulator"`; a test scheme
+with `build-for-testing`). A target stored on a physical device builds for the generic simulator
+too, so a build-only run checks no signing or provisioning.
 
 ```bash
-collie run "MyApp DEV" --json                          # result has simulator.udid, or device.udid on a physical device
-collie wait --until launched --timeout 540000 "MyApp DEV"   # build + first boot take minutes: repeat on `timeout`
+# result has simulator.udid, or device.udid on a physical device
+collie run "MyApp DEV" --json
+# build + first boot take minutes
+# on exit 124: collie wait --timeout 540000 --until launched "MyApp DEV"
+collie run --wait "MyApp DEV"
 ```
 
 - Each run calls dibs on its own simulator device (`collie <n>`), created fresh and deleted when you
@@ -432,18 +560,23 @@ collie wait --until launched --timeout 540000 "MyApp DEV"   # build + first boot
   the same pane (outside herdr: the same session), while
   the simulator kind is unchanged, keeps the device booted and the app's data, and only reinstalls
   and relaunches. Another holder taking the target over (`--take`) retires your device.
-- Need a different simulator for one run: `collie run "<scheme>" --device "iPhone 17 Pro" --runtime 26.5`.
-  This doesn't change what the target runs on next time. Use `collie sims set "<scheme>" --device … --runtime …`
-  only when the user asks to change it; it applies to every worktree of the repo. `collie sims` lists what is installed.
-- The app's `Logger` output and stdout are the target's logs; build warnings and errors are `warn`/`error` records.
-- On a simulator a crash isn't reported as `crashed`: `simctl launch` exits 0 when the app dies. Read the logs.
+- Need a different simulator for one run:
+  `collie run "<scheme>" --device "iPhone 17 Pro" --runtime 26.5`. This doesn't change what the
+  target runs on next time. Use `collie sims set "<scheme>" --device … --runtime …` only when the
+  user asks to change it; it applies to every worktree of the repo. `collie sims` lists what is
+  installed.
+- The app's `Logger` output and stdout are the target's logs; build warnings and errors are
+  `warn`/`error` records.
+- On a simulator a crash isn't reported as `crashed`: `simctl launch` exits 0 when the app dies.
+  Read the logs.
 
 ### Driving the app
 
-collie builds, installs, launches and logs. On a simulator, taps, typing and screenshots go through the Xcode MCP:
+collie builds, installs, launches and logs. On a simulator, taps, typing and screenshots go through
+the Xcode MCP:
 
-1. Take your UDID from `collie run --json` or `collie status --json` (`simulator.udid`) and only ever
-   pass a UDID you hold.
+1. Take your UDID from `collie run --json` or `collie status --json` (`simulator.udid`) and only
+   ever pass a UDID you hold.
 2. `DeviceInteractionStartSession` with `deviceIdentifier: <udid>`, not
    `DeviceInteractionStartWorkspaceSession` or `DeviceInteractionInstallAndRun`: collie already
    built and installed the app, and an MCP install would fight it.
@@ -456,9 +589,10 @@ ones). If it refuses your UDID, its error lists the eligible devices: run on the
 
 A screenshot without the MCP: `xcrun simctl io <udid> screenshot shot.png`.
 
-Simulators run headless: collie opens the device in DeviceHub only when the target's `head` is on. You don't need it;
-never turn it on (`collie sims set … --head on`) unless the user asks. DeviceHub keeps a device's window after
-collie deletes the device (it offers no way to close it from outside); close it with ⌘W.
+Simulators run headless: collie opens the device in DeviceHub only when the target's `head` is on.
+You don't need it; never turn it on (`collie sims set … --head on`) unless the user asks. DeviceHub
+keeps a device's window after collie deletes the device (it offers no way to close it from outside);
+close it with ⌘W.
 
 Signing in: type test credentials through the MCP. If the app reads credentials from its
 environment, set `SIMCTL_CHILD_<NAME>=…` in the environment of `collie run`; `simctl launch`
@@ -468,8 +602,8 @@ passes it to the app as `<NAME>`. Never echo credentials into a command line or 
 
 A slim simulator ([simslim](https://github.com/MobAI-App/simslim)) has about 180 background daemons
 switched off and uses about half the memory. Each target stores whether its simulators are slim, for
-every worktree of the repo; nothing stored means stock. **Run with the target's stored setting**: pass
-neither flag unless the run needs a feature slimming switches off.
+every worktree of the repo; nothing stored means stock. **Run with the target's stored setting**:
+pass neither flag unless the run needs a feature slimming switches off.
 
 ```bash
 collie sims set "<scheme>" --slim on                  # store: slim (or off, or the categories to keep)
@@ -480,40 +614,43 @@ collie exec --sim --slim --name test-X -- …           # an exec's --sim simula
 ```
 
 Run `--stock`, or keep the category (`--slim=<ids>`), when the run needs:
+
 - login, which keeps its tokens in the Keychain: `icloud`;
 - purchases (StoreKit, RevenueCat) or push: `store`;
 - universal links or deep links: `web`;
 - widgets or Live Activities: `widgets`;
 - a final manual check before a release: stock.
 
-- A new slim simulator takes about a minute more: simslim reconfigures it and boots it once. A re-run
-  keeps it while its setting matches. Before iOS 18.5 a slim device lasts only until it reboots, so
-  each run there gets a new one.
+- A new slim simulator takes about a minute more: simslim reconfigures it and boots it once. A
+  re-run keeps it while its setting matches. Before iOS 18.5 a slim device lasts only until it
+  reboots, so each run there gets a new one.
 - The `simulator` in `run`/`status --json` and in `history` carries `slim`: null for stock, else the
   categories it kept. collie sets it only after `simslim verify` passed.
 - Templates are stock (a clone of a slim device comes out stock), so a slim run slims its clone too.
-- Without simslim installed a slim run fails with `simslim_missing`: `brew install mobai-app/tap/simslim`.
-  `slim_failed` means simslim failed: the run ends, its device is deleted (never reused as stock), and
-  there's no fallback to stock — rerun, or run `--stock`. Physical devices refuse the flags.
+- Without simslim installed a slim run fails with `simslim_missing`:
+  `brew install mobai-app/tap/simslim`. `slim_failed` means simslim failed: the run ends, its device
+  is deleted (never reused as stock), and there's no fallback to stock — rerun, or run `--stock`.
+  Physical devices refuse the flags.
 
 ### Simulator templates
 
-A template is a starting point the user prepares (signed in, onboarding done) so every new
-simulator of a target starts from it instead of empty. `collie targets --json` shows `sim.template: true`
-when one exists, and `collie sims` lists them.
+A template is a starting point the user prepares (signed in, onboarding done) so every new simulator
+of a target starts from it instead of empty. `collie targets --json` shows `sim.template: true` when
+one exists, and `collie sims` lists them.
 
-- Only make or delete one when the user asks:
-  `collie sims template "<scheme>"` saves your current simulator of that target (it stops your
-  process, clones the device, and replaces any older template); `collie sims template "<scheme>" --rm`
-  deletes it. One per target, shared by every worktree of the repo. If saving fails, your simulator
-  is kept as dibs (the error names the id); `collie dibs release <id>` when you no longer need it.
-- A new simulator is cloned from the template only when the run's kind is the template's (same device
-  and runtime, e.g. `--runtime 26.5 --device "iPhone 17 Pro Max"`). Otherwise it starts empty, and the
-  run's log has a `warn` record saying so. A clone's first log record names its template.
-- Clones copy the app's data (files, databases). Whether a keychain sign-in survives a clone is untested:
-  if the app is signed out anyway, tell the user.
-- Disk: a template of an app's simulator is about 1.4 GB, but clones share its blocks (about 10 MB each
-  until they change).
+- Only make or delete one when the user asks: `collie sims template "<scheme>"` saves your current
+  simulator of that target (it stops your process, clones the device, and replaces any older
+  template); `collie sims template "<scheme>" --rm` deletes it. One per target, shared by every
+  worktree of the repo. If saving fails, your simulator is kept as dibs (the error names the id);
+  `collie dibs release <id>` when you no longer need it.
+- A new simulator is cloned from the template only when the run's kind is the template's (same
+  device and runtime, e.g. `--runtime 26.5 --device "iPhone 17 Pro Max"`). Otherwise it starts
+  empty, and the run's log has a `warn` record saying so. A clone's first log record names its
+  template.
+- Clones copy the app's data (files, databases). Whether a keychain sign-in survives a clone is
+  untested: if the app is signed out anyway, tell the user.
+- Disk: a template of an app's simulator is about 1.4 GB, but clones share its blocks (about 10 MB
+  each until they change).
 
 ### Physical devices
 
@@ -527,17 +664,17 @@ and their `state` (`connected`, `disconnected`, `unavailable`).
 - One holder at a time. A `collie run` or `exec` on a device someone else holds queues for it: it
   builds meanwhile, then shows state `queued` until the device is free, and runs then. `wait` waits
   through it, and its timeout line says `still queued for <device> behind <holder>`. `--no-queue`
-  fails with `busy` instead; or run on a simulator this once (`collie run "<scheme>" --runtime 27.0`).
-  `unavailable` means the device can't be used now (not reachable, not paired, Developer Mode
-  off, or not listed): tell the user; don't retry in a loop.
+  fails with `busy` instead; or run on a simulator this once
+  (`collie run "<scheme>" --runtime 27.0`). `unavailable` means the device can't be used now (not
+  reachable, not paired, Developer Mode off, or not listed): tell the user; don't retry in a loop.
 - The first device build of a worktree is a full build plus signing; installing over Wi-Fi
   is slow: when `wait --timeout 540000` fails with `timeout`, repeat it.
 - Logs: the app's `Logger` output, debug level included, arrives on `stderr` as plain text
   (`… MyApp[pid:tid] [category] message`), one record per message with its further lines. Its level
   is the level word leading the message (`DEBUG`, `INFO`, `WARN`, `ERROR`…, past `[tags]` and
   emoji), else `error` when it says error/fault/critical, else `info`, so `--level warn` and
-  `--level error` work. Crash and abort lines (`Fatal error: …`, `Precondition failed: …`, an uncaught
-  exception) are `error` records of their own.
+  `--level error` work. Crash and abort lines (`Fatal error: …`, `Precondition failed: …`, an
+  uncaught exception) are `error` records of their own.
 - A crash shows: the process ends `crashed` (code 1) after devicectl's `stdout` line
   `App terminated due to signal 11.`. `collie stop` ends the app on the device.
 - Letting go (stop, pane close, release, TTL, a failed build or launch) leaves the app

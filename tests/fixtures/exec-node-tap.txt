@@ -1,0 +1,33 @@
+TAP version 13
+# Subtest: adds
+ok 1 - adds
+  ---
+  duration_ms: 0.512
+  ...
+# Subtest: parsing
+    # Subtest: handles an error
+    ok 1 - handles an error
+      ---
+      duration_ms: 0.1
+      ...
+    # Subtest: fails
+    not ok 2 - fails
+      ---
+      duration_ms: 0.7
+      location: '/w/x.test.js:5:3'
+      failureType: 'testCodeFailure'
+      error: |-
+        Expected values to be strictly equal:
+        
+        1 !== 2
+        
+      code: 'ERR_ASSERTION'
+      ...
+    1..2
+not ok 2 - parsing
+  ---
+  duration_ms: 1.5
+  type: 'suite'
+  failureType: 'subtestsFailed'
+  ...
+1..2
