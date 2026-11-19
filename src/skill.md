@@ -619,10 +619,10 @@ collie builds, installs, launches and logs. On a simulator, taps, typing and scr
 the Xcode MCP:
 
 1. Take your UDID from `collie run --json` or `collie status --json` (`simulator.udid`) and only
-   ever pass a UDID you hold.
+  ever pass a UDID you hold.
 2. `DeviceInteractionStartSession` with `deviceIdentifier: <udid>`, not
-   `DeviceInteractionStartWorkspaceSession` or `DeviceInteractionInstallAndRun`: collie already
-   built and installed the app, and an MCP install would fight it.
+  `DeviceInteractionStartWorkspaceSession` or `DeviceInteractionInstallAndRun`: collie already
+  built and installed the app, and an MCP install would fight it.
 3. `DeviceInteractionSynthesize` to tap, type and capture.
 4. `DeviceInteractionEndSession` before you `collie stop` or release your dibs.
 

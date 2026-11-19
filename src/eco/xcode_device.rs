@@ -256,24 +256,24 @@ mod tests {
         // error.
         assert_eq!(
             at("CoreText performance note: Set a breakpoint on CTFontLogSuboptimalRequest to \
-                 debug."),
+                debug."),
             Level::Info
         );
         assert_eq!(
             at(
                 "[[FirebaseAnalytics]] 12.19.2 - [FirebaseAnalytics][I-ACS023008] To enable debug \
-                 logging set the following application argument: -FIRAnalyticsDebugEnabled"
+                logging set the following application argument: -FIRAnalyticsDebugEnabled"
             ),
             Level::Info
         );
         assert_eq!(
             at("[[GULNetwork]] 12.19.2 - [GULNetwork][I-NET000000] \
-                 <Google/Utilities/Network/ERROR> Encounter network error. Code, error: -1009"),
+                <Google/Utilities/Network/ERROR> Encounter network error. Code, error: -1009"),
             Level::Error
         );
         assert_eq!(
             at("[connection] nw_endpoint_flow_failed_with_error [C3.1.1 ::.0 in_progress \
-                 channel-flow"),
+                channel-flow"),
             Level::Info,
             "`failed_with_error` is no whole word"
         );

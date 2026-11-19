@@ -4,9 +4,8 @@ root = true
 charset = utf-8
 end_of_line = lf
 indent_style = space
-# The formatters own indentation (rustfmt, taplo, shfmt, markdownlint), so
-# .editorconfig-checker.json disables its IndentSize check: rustfmt aligns continuation lines to
-# columns, not to steps of indent_size.
+# The formatters own indentation (rustfmt, taplo, shfmt, markdownlint); editorconfig-checker also
+# holds what they leave alone, such as the lines of a `\`-continued string, to steps of indent_size.
 indent_size = 4
 insert_final_newline = true
 trim_trailing_whitespace = true
@@ -15,8 +14,8 @@ trim_trailing_whitespace = true
 indent_size = 2
 
 # editorconfig-checker enforces these; rustfmt.toml `max_width` and .taplo.toml `column_width`
-# match them. .editorconfig-checker.json excludes `.tmp/` (build scratch) and `tests/fixtures/`
-# (fixtures kept byte-exact to the tools' output).
+# match them. .editorconfig-checker.json excludes `.tmp/` (build scratch), `tests/fixtures/`
+# (fixtures kept byte-exact to the tools' output) and LICENSE-APACHE (the licence's own text).
 [*.{rs,toml}]
 max_line_length = 100
 

@@ -10,7 +10,13 @@ use tokio::io::{AsyncBufReadExt as _, AsyncRead, BufReader};
 
 pub(super) fn emit(d: &D, id: &str, log: &Mutex<LogFile>, rec: Record) {
     let off = log.lock().unwrap_or_else(std::sync::PoisonError::into_inner).append(&rec);
-    let mut v = serde_json::to_value(rec).expect("record serializes");
+    let mut v = match serde_json::to_value(rec) {
+        Ok(v) => v,
+        Err(e) => {
+            elog!("collie: not sending a record of {id}: {e}");
+            return;
+        }
+    };
     v["process"] = id.into();
     v["cursor"] = logs::cursor(id, off).into();
     drop(d.tx.send(json!({"event": "log", "data": v})));
@@ -34,11 +40,11 @@ pub(super) fn emit_line(d: &D, id: &str, log: &Mutex<LogFile>, level: Level, lin
 /// Where a process's output goes: process `id` in `d`, its log, and the adapter that reads its
 /// lines.
 #[derive(Clone, Copy)]
-pub(super) struct Sink<'a> {
-    pub(super) d: &'a D,
-    pub(super) id: &'a str,
-    pub(super) log: &'a Mutex<LogFile>,
-    pub(super) e: &'a dyn Ecosystem,
+pub(super) struct Sink<'run> {
+    pub(super) d: &'run D,
+    pub(super) id: &'run str,
+    pub(super) log: &'run Mutex<LogFile>,
+    pub(super) e: &'run dyn Ecosystem,
 }
 
 /// A finished record: when its first line came, that line, and the lines that continue it.
@@ -335,7 +341,7 @@ mod tests {
         assert_eq!(
             i["message"],
             "main actor-isolated property 'isOnInnerDisplay' can not be referenced from a \
-             nonisolated autoclosure"
+            nonisolated autoclosure"
         );
         assert_eq!(
             eco::diagnostic(&recs[0]),

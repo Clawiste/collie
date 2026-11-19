@@ -421,4 +421,4 @@ COLLIE_STATE_DIR=.tmp/state cargo run -- status
 
 ## License
 
-Not yet licensed.
+MIT OR Apache-2.0, at your option: [LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE).

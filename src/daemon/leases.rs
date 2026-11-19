@@ -73,8 +73,8 @@ pub(super) struct Service {
 
 /// Who asks for a lease, and on what: `device`, else a port (`preferred` when free).
 #[derive(Clone, Default)]
-pub(super) struct Ask<'a> {
-    pub(super) holder: &'a str,
+pub(super) struct Ask<'holder> {
+    pub(super) holder: &'holder str,
     pub(super) agent: Option<String>,
     pub(super) preferred: Option<u16>,
     pub(super) device: Option<Sim>,
@@ -187,25 +187,19 @@ impl Leases {
     pub(super) fn save(&self) {
         let Some(path) = &self.snapshot else { return };
         // write-then-rename: a crash mid-write must not leave a truncated snapshot
-        let write = |to: &Path, bytes: Vec<u8>| {
-            let tmp = to.with_extension("tmp");
-            if std::fs::write(&tmp, bytes).is_ok() {
-                drop(std::fs::rename(&tmp, to));
+        let write = |to: &Path, bytes: serde_json::Result<Vec<u8>>| match bytes {
+            Ok(bytes) => {
+                let tmp = to.with_extension("tmp");
+                if std::fs::write(&tmp, bytes).is_ok() {
+                    drop(std::fs::rename(&tmp, to));
+                }
             }
+            Err(e) => elog!("collie: not saving {}: {e}", to.display()),
         };
-        write(path, serde_json::to_vec_pretty(&self.held).expect("serializes"));
-        write(
-            &path.with_file_name("devices.json"),
-            serde_json::to_vec_pretty(&self.devices).expect("serializes"),
-        );
-        write(
-            &path.with_file_name("pending.json"),
-            serde_json::to_vec_pretty(&self.pending).expect("serializes"),
-        );
-        write(
-            &path.with_file_name("groups.json"),
-            serde_json::to_vec_pretty(&self.groups).expect("serializes"),
-        );
+        write(path, serde_json::to_vec_pretty(&self.held));
+        write(&path.with_file_name("devices.json"), serde_json::to_vec_pretty(&self.devices));
+        write(&path.with_file_name("pending.json"), serde_json::to_vec_pretty(&self.pending));
+        write(&path.with_file_name("groups.json"), serde_json::to_vec_pretty(&self.groups));
     }
 
     /// Whether a device this daemon created is waiting to be retired (its lease is gone, and no
@@ -346,20 +340,16 @@ impl Leases {
             };
             let mut w = self.queue.remove(i);
             let id = self.reserve();
-            let mut lease = self.grant(Lease {
+            let lease = self.grant(Lease {
                 id,
                 holder: w.holder.clone(),
                 agent: w.agent.clone(),
                 port,
                 device: w.device.take(),
                 acquired_at: now,
+                process: w.process.take(),
                 ..Default::default()
             });
-            if let Some(p) = w.process.take() {
-                lease.process = Some(p);
-                self.held.last_mut().expect("just granted").process.clone_from(&lease.process);
-                self.save();
-            }
             if w.tx.take().is_some_and(|tx| tx.send(lease.clone()).is_err()) {
                 // the waiter gave up meanwhile
                 self.held.retain(|l| l.id != lease.id);

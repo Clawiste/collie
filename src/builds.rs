@@ -510,8 +510,8 @@ mod tests {
         let path = dir.join("config.toml");
         assert_eq!(remote(&path), None);
         let config = "[builds]\nmax = 1\n\
-                      [remote]\nhost = \"macmini\"\nsocket = \"/s.sock\"\n\
-                      [remote.paths]\n\"/a\" = \"/b\"\n";
+                    [remote]\nhost = \"macmini\"\nsocket = \"/s.sock\"\n\
+                    [remote.paths]\n\"/a\" = \"/b\"\n";
         std::fs::write(&path, config).unwrap();
         let r = remote(&path).unwrap();
         assert_eq!(

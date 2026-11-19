@@ -1,5 +1,6 @@
 use crate::eco::Level;
-use ratatui::prelude::*;
+use ratatui_core::style::Style;
+use ratatui_core::text::{Line, Span};
 use serde_json::Value;
 
 pub(super) fn text(v: &Value) -> &str {
@@ -58,7 +59,7 @@ pub(super) fn utc_offset() -> i64 {
 
 /// `ms` (Unix milliseconds) as local `HH:MM:SS.mmm`.
 pub(super) fn clock(ms: u64, offset: i64) -> String {
-    let day_ms = (ms.cast_signed() + offset * 1000).rem_euclid(86_400_000);
+    let day_ms = (ms.cast_signed() + offset * 1000).rem_euclid(86_400_000).cast_unsigned();
     format!(
         "{:02}:{:02}:{:02}.{:03}",
         day_ms / 3_600_000,
@@ -94,28 +95,23 @@ pub(super) fn wrap(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
     if width == 0 || line.width() <= width {
         return vec![line];
     }
-    let mut out = vec![Line::default().style(line.style)];
+    let (mut out, mut row) = (vec![], Line::default().style(line.style));
     let mut used = 0;
     for span in line.spans {
         let mut chunk = String::new();
         for c in span.content.chars() {
             let w = Span::raw(&*c.encode_utf8(&mut [0; 4])).width();
             if used > 0 && used + w > width {
-                out.last_mut()
-                    .expect("starts with a row")
-                    .spans
-                    .push(Span::styled(std::mem::take(&mut chunk), span.style));
-                out.push(Line::default().style(line.style));
+                row.spans.push(Span::styled(std::mem::take(&mut chunk), span.style));
+                out.push(std::mem::replace(&mut row, Line::default().style(line.style)));
                 used = 0;
             }
             chunk.push(c);
             used += w;
         }
-        out.last_mut()
-            .expect("starts with a row")
-            .spans
-            .push(Span::styled(chunk, span.style));
+        row.spans.push(Span::styled(chunk, span.style));
     }
+    out.push(row);
     out
 }
 
@@ -125,6 +121,7 @@ mod tests {
     use crate::eco::Source;
     use crate::logs::Record;
     use crate::tui::{App, Meta};
+    use ratatui_core::style::Stylize as _;
     use std::collections::BTreeSet;
     use std::sync::mpsc;
 

@@ -4,10 +4,13 @@ use super::state::inside;
 use super::{Act, App, Focus, TABS};
 use crate::daemon::{now_ms, quiet, who};
 use crate::eco::Level;
-use ratatui::prelude::*;
-use ratatui::widgets::{Block, Paragraph, Wrap};
+use ratatui_core::layout::Rect;
+use ratatui_core::style::{Style, Stylize as _};
+use ratatui_core::terminal::Frame;
+use ratatui_core::text::{Line, Span};
+use ratatui_widgets::block::Block;
+use ratatui_widgets::paragraph::{Paragraph, Wrap};
 use serde_json::Value;
-use std::fmt::Write as _;
 use std::path::Path;
 
 /// A lease's index among the selectable ones, and its id.
@@ -32,10 +35,10 @@ impl App {
         let below = rows.len().saturating_sub(first + h);
         let mut title = format!("running {}", self.running.len());
         if first > 0 {
-            let _ = write!(title, " ↑{first}");
+            title = format!("{title} ↑{first}");
         }
         if below > 0 {
-            let _ = write!(title, " ↓{below}");
+            title = format!("{title} ↓{below}");
         }
         let block = Block::bordered().title(title).border_style(if self.focus == Focus::Running {
             Style::new().cyan()
@@ -469,6 +472,9 @@ pub(super) fn no_targets(dir: &Path, err: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui_core::backend::TestBackend;
+    use ratatui_core::style::{Color, Modifier};
+    use ratatui_core::terminal::Terminal;
     use serde_json::json;
 
     #[test]
@@ -515,7 +521,7 @@ mod tests {
                 "output_at": now - 12 * min - 1000
             }),
         )];
-        let mut term = Terminal::new(ratatui::backend::TestBackend::new(60, 3)).unwrap();
+        let mut term = Terminal::new(TestBackend::new(60, 3)).unwrap();
         term.draw(|f| app.draw_running(f, f.area())).unwrap();
         let row: String = (0..60).map(|x| term.backend().buffer()[(x, 1)].symbol()).collect();
         assert!(row.contains("app [building] (build only) quiet 12m 13m"), "{row}");

@@ -137,12 +137,12 @@ pub(crate) trait Platform: Sync {
         Err(unsupported(self.id(), "physical devices"))
     }
     /// Listed device `q` (id, else name); with `ready`, also usable by a run now.
-    fn find_physical<'a>(
+    fn find_physical<'list>(
         &self,
-        _list: &'a [Physical],
+        _list: &'list [Physical],
         _q: &str,
         _ready: bool,
-    ) -> Result<&'a Physical> {
+    ) -> Result<&'list Physical> {
         Err(unsupported(self.id(), "physical devices"))
     }
 }

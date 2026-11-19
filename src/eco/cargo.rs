@@ -248,7 +248,11 @@ impl Ecosystem for Cargo {
         libtest_outcome(&plain(line))
     }
 
-    fn progress<'a>(&self, line: &'a str, p: &mut Option<Progress>) -> Option<Cow<'a, str>> {
+    fn progress<'line>(
+        &self,
+        line: &'line str,
+        p: &mut Option<Progress>,
+    ) -> Option<Cow<'line, str>> {
         let (count, kept) = cargo_bar(line);
         if let Some((done, total)) = count {
             *p = Some(Progress {
@@ -372,7 +376,11 @@ impl Ecosystem for CargoTool {
         Task.outcome(line)
     }
 
-    fn progress<'a>(&self, line: &'a str, p: &mut Option<Progress>) -> Option<Cow<'a, str>> {
+    fn progress<'line>(
+        &self,
+        line: &'line str,
+        p: &mut Option<Progress>,
+    ) -> Option<Cow<'line, str>> {
         Cargo.progress(line, p)
     }
 
@@ -684,7 +692,7 @@ mod tests {
         let mut p = None;
         // As collie records it from cargo 1.96 with `CARGO_TERM_PROGRESS_WHEN=always`.
         let mixed = "    Building [=====>                    ] 31/126: serde_core, \
-                     parking_lot_core(build), itertools,…\r   Compiling smallvec v1.16.4";
+                    parking_lot_core(build), itertools,…\r   Compiling smallvec v1.16.4";
         assert_eq!(
             Cargo.progress(mixed, &mut p).as_deref(),
             Some("   Compiling smallvec v1.16.4"),

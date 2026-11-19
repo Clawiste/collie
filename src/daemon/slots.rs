@@ -121,7 +121,7 @@ fn try_grant(d: &D, id: u64, pid: u32, key: &str, at: &str, wait: bool) -> Optio
             (st.slots.running.len(), st.slots.cap, slot_holders(st).join(", "));
         format!(
             "no build slot free for you now: {running} of {cap} busy ({who}), {ahead} queued \
-             ahead; pass --wait to queue"
+            ahead; pass --wait to queue"
         )
     });
     let State { leases, slots, .. } = st;

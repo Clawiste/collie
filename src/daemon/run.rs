@@ -45,7 +45,7 @@ fn check_dest(t: &Target, p: &Value) -> Result<()> {
             "bad_request",
             format!(
                 "{}: --sim and --physical are for exec and tasks; an Xcode target's destination \
-                 is `collie sims set`",
+                is `collie sims set`",
                 t.name
             )
         ));
@@ -104,12 +104,12 @@ pub(super) async fn run(
 }
 
 /// A run of `t` that `run_target` starts as process `id`, for `holder` with `run`'s params `p`.
-struct Start<'a> {
-    d: &'a D,
-    t: &'a Target,
-    holder: &'a str,
-    p: &'a Value,
-    id: &'a str,
+struct Start<'run> {
+    d: &'run D,
+    t: &'run Target,
+    holder: &'run str,
+    p: &'run Value,
+    id: &'run str,
     agent: Option<String>,
     scope: Scope,
 }
@@ -145,7 +145,7 @@ impl Start<'_> {
 
     /// The device platform of the target's ecosystem.
     fn platform(&self) -> Result<&'static dyn Platform> {
-        eco::get(&self.t.ecosystem).platform().ok_or_else(|| {
+        eco::get(&self.t.ecosystem)?.platform().ok_or_else(|| {
             coded(
                 "bad_request",
                 format!("{}: {} targets have no devices", self.t.name, self.t.ecosystem),
@@ -513,7 +513,7 @@ pub(super) async fn run_target(
     let env: HashMap<String, String> = serde_json::from_value(p["env"].clone()).unwrap_or_default();
     let args: Vec<String> = serde_json::from_value(p["args"].clone()).unwrap_or_default();
     let limit = run_limit(&t.kind, p["timeout_ms"].as_u64());
-    let e = eco::get(&t.ecosystem);
+    let e = eco::get(&t.ecosystem)?;
     e.check_args(&t, &args)?;
     let only: Vec<String> = serde_json::from_value(p["only"].clone()).unwrap_or_default();
     let args = only_args(e, &t, &only, args)?;
@@ -597,6 +597,7 @@ pub(super) async fn run_target(
         settle(&start, &granted, kept_id, queued.as_ref().and(phone), got)?;
     tokio::spawn(lifecycle(
         Arc::clone(d),
+        e,
         Launch {
             id,
             t,

@@ -50,9 +50,9 @@ pub(crate) fn cmd_start(json: bool, cmd: &Cmd, started: Instant) -> Result<i32> 
             local,
             remote,
             wait,
-            cmd,
+            cmd: args,
         } => {
-            let p = json!({"name": name, "take": take, "env": env, "args": cmd,
+            let p = json!({"name": name, "take": take, "env": env, "args": args,
                 "timeout_ms": timeout, "simulator": sim, "device": device, "runtime": runtime,
                 "physical": physical, "queue": !no_queue,
                 "slim": slim_param(slim.as_deref(), *stock),

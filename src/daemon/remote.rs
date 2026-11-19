@@ -276,7 +276,7 @@ pub(super) fn offload_plan(
                 "bad_request",
                 format!(
                     "{} runs here only: apps, servers, devices, --sim and --physical never go to \
-                     {}",
+                    {}",
                     t.name,
                     r.name()
                 )

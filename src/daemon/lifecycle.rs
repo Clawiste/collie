@@ -11,7 +11,6 @@ use super::stop::kill_group;
 use super::{D, Scope, St, Stage};
 use crate::eco::{self, Ctx, Ecosystem, Level, Target};
 use crate::logs::LogFile;
-use anyhow::Result;
 use std::collections::HashMap;
 use std::process::ExitStatus;
 use std::sync::{Arc, Mutex};
@@ -179,8 +178,7 @@ fn output_reader(
     }
 }
 
-pub(super) async fn lifecycle(d: D, launch: Launch) {
-    let e = eco::get(&launch.t.ecosystem);
+pub(super) async fn lifecycle(d: D, e: &'static dyn Ecosystem, launch: Launch) {
     let Some(builds) = build_phases(&d, &launch, e).await else {
         return;
     };
@@ -251,7 +249,7 @@ pub(super) async fn lifecycle(d: D, launch: Launch) {
     let status = ran.map(|(s, _)| s);
     // Awaited, not aborted: a guard that has fired finishes its kill (a TERM-ignoring group member
     // can outlive the leader).
-    let _: Result<(), ()> = ended.send(());
+    ended.send(()).unwrap_or_default();
     if let Some(g) = guard {
         drop(g.await);
     }
@@ -266,7 +264,7 @@ pub(super) async fn lifecycle(d: D, launch: Launch) {
     if timed_out && let Some(limit) = limit {
         let line = format!(
             "collie: killed: its run phase outlived its kill limit of {} ms (`--timeout`); a \
-             simulator it ran on is replaced",
+            simulator it ran on is replaced",
             limit.as_millis()
         );
         emit_line(&d, &id, &log, Level::Error, line);

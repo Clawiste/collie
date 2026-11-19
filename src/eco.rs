@@ -1,5 +1,5 @@
 use crate::logs::Record;
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
@@ -172,7 +172,11 @@ pub(crate) trait Ecosystem: Sync {
     /// Reads build progress from raw build line `line` (any line of an exec) into `p`, one per
     /// output stream, and returns what of the line belongs in the log: None for none (a progress
     /// bar, a build step's header and command).
-    fn progress<'a>(&self, line: &'a str, _p: &mut Option<Progress>) -> Option<Cow<'a, str>> {
+    fn progress<'line>(
+        &self,
+        line: &'line str,
+        _p: &mut Option<Progress>,
+    ) -> Option<Cow<'line, str>> {
         Some(line.into())
     }
     /// Whether raw `line` continues the open record (whose first line is `open`) rather than
@@ -196,8 +200,11 @@ fn only_refused(t: &Target) -> String {
 
 pub(crate) const ECOSYSTEMS: [&dyn Ecosystem; 4] = [&Cargo, &Node, &Xcode, &Task];
 
-pub(crate) fn get(id: &str) -> &'static dyn Ecosystem {
-    *ECOSYSTEMS.iter().find(|e| e.id() == id).expect("target from a known ecosystem")
+pub(crate) fn get(id: &str) -> Result<&'static dyn Ecosystem> {
+    ECOSYSTEMS
+        .into_iter()
+        .find(|e| e.id() == id)
+        .with_context(|| format!("no ecosystem {id}"))
 }
 
 pub(crate) fn detect_all(dir: &Path) -> Result<Vec<Target>> {

@@ -118,7 +118,14 @@ pub(crate) fn start(foreground: bool) -> Result<()> {
         drop(writeln!(std::io::stderr(), "{} collie: {info}", stamp(now_ms())));
         previous(info);
     }));
-    tokio::runtime::Runtime::new()?.block_on(serve(dir, sock, lock))
+    let rt = tokio::runtime::Runtime::new()?;
+    let res = rt.block_on(serve(dir, sock));
+    // `shutdown_background` leaves a running `spawn_blocking` closure running until the process
+    // exits; the lock, released only by that exit, keeps a new daemon from starting while such a
+    // closure could still write the state dir.
+    rt.shutdown_background();
+    Box::leak(Box::new(lock));
+    res
 }
 
 /// Removes the containers of this daemon's label that no surviving lease holds; free-standing dibs
@@ -176,7 +183,7 @@ fn retire_pending(d: &D) {
     }
 }
 
-async fn serve(dir: PathBuf, sock: PathBuf, _lock: File) -> Result<()> {
+async fn serve(dir: PathBuf, sock: PathBuf) -> Result<()> {
     let listener = UnixListener::bind(&sock)?;
     let (retire, rx) = mpsc::unbounded_channel();
     let mut leases = Leases::load(&dir, retire);
@@ -240,9 +247,13 @@ async fn serve(dir: PathBuf, sock: PathBuf, _lock: File) -> Result<()> {
     tokio::spawn(expire_leases(Arc::clone(&d)));
     tokio::spawn(watch_remote(Arc::clone(&d)));
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let (stop, mut stopped) = mpsc::channel(1);
     loop {
         tokio::select! {
-            Ok((s, _)) = listener.accept() => { tokio::spawn(conn(Arc::clone(&d), s)); }
+            Ok((s, _)) = listener.accept() => {
+                tokio::spawn(conn(Arc::clone(&d), s, stop.clone()));
+            }
+            _ = stopped.recv() => break,
             _ = term.recv() => break,
             _ = tokio::signal::ctrl_c() => break,
         }

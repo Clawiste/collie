@@ -12,7 +12,7 @@ wildcards = "deny"
 
 [[bans.skip]]
 crate = "syn@2"
-reason = "ratatui's derive_more-impl and strum_macros are still on syn 2; the rest are on syn 3"
+reason = "crossterm's derive_more-impl and ratatui-core's strum_macros are on syn 2, the rest on 3"
 
 [sources]
 unknown-registry = "deny"
@@ -25,7 +25,3 @@ allow-git = []
 allow = ["Apache-2.0", "MIT", "Unicode-3.0", "Zlib"]
 confidence-threshold = 0.93
 unused-allowed-license = "deny"
-
-[licenses.private]
-# collie itself: `publish = false`, with no license chosen yet.
-ignore = true

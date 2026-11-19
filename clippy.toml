@@ -6,19 +6,12 @@ enum-variant-size-threshold = 160
 too-large-for-stack = 200
 
 allow-unwrap-in-tests = true
+allow-expect-in-tests = true
 allow-panic-in-tests = true
 allow-mixed-uninlined-format-args = false
 avoid-breaking-exported-api = false
+inherent-impl-lint-scope = "file"
 
-# `multiple_crate_versions`: duplicates pulled in by dependencies, which no version of ours unifies.
-# Clippy counts every package `cargo metadata` resolves; cargo-deny and `cargo tree -d` see only syn
-# twice in what builds, so deny.toml skips syn alone.
-allowed-duplicate-crates = [
-  "bitflags",
-  "getrandom",
-  "nix",
-  "r-efi",
-  "syn",
-  "thiserror",
-  "thiserror-impl",
-]
+# `multiple_crate_versions`: crossterm's derive_more-impl and ratatui-core's strum_macros are still
+# on syn 2, the rest are on syn 3; deny.toml skips it too.
+allowed-duplicate-crates = ["syn"]

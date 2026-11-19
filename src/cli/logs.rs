@@ -64,7 +64,7 @@ pub(crate) fn cmd_logs(json: bool, mut p: Value, follow: bool, mark: bool) -> Re
     {
         let w = format!(
             "cursor is for ended run {old}; latest is {latest} (collie logs --all --run {latest} \
-             reads it)"
+            reads it)"
         );
         if json {
             eprintln!("{}", json!({"warning": w}));

@@ -1,6 +1,20 @@
+//! End-to-end tests of the `collie` binary, each against daemons with their own state dirs.
+
 // Without it, clippy's `tests_outside_test_module` takes an integration test crate's tests for
 // strays.
 #![cfg(test)]
+
+// Cargo links an integration test crate against all of the package's dependencies, so
+// `unused_crate_dependencies` flags each one these tests don't use themselves.
+use anyhow as _;
+use clap as _;
+use ratatui_core as _;
+use ratatui_crossterm as _;
+use ratatui_widgets as _;
+use regex as _;
+use serde as _;
+use tokio as _;
+use toml as _;
 
 #[path = "cli/dibs.rs"]
 mod dibs;

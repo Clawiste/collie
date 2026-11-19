@@ -71,7 +71,7 @@ pub(super) async fn new_sim(
                     Level::Warn,
                     format!(
                         "collie: the template is {} · {}, this run wants {want}, so this \
-                         simulator starts empty",
+                        simulator starts empty",
                         s.device, s.runtime
                     ),
                 )
@@ -137,7 +137,10 @@ pub(super) async fn new_sim(
 
 /// The template a new simulator of `kind` clones: only one of the very same device and runtime,
 /// since snapshot tests pin both.
-pub(super) fn template_for<'a>(template: Option<&'a Sim>, kind: &SimKind) -> Option<&'a Sim> {
+pub(super) fn template_for<'template>(
+    template: Option<&'template Sim>,
+    kind: &SimKind,
+) -> Option<&'template Sim> {
     template.filter(|s| s.device == kind.device_name && s.runtime == kind.runtime_name)
 }
 

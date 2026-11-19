@@ -210,21 +210,22 @@ fn merge_problems(
                 "ended_at": run["ended_at"]
             });
             if let Some(&k) = at.get(&spot(it)) {
-                out[k]["sources"].as_array_mut().expect("made an array").push(src);
+                if let Some(sources) = out[k]["sources"].as_array_mut() {
+                    sources.push(src);
+                }
             } else {
                 let mut item = it.clone();
-                item.as_object_mut().expect("a problem is an object").remove("cursor");
+                if let Some(problem) = item.as_object_mut() {
+                    problem.remove("cursor");
+                }
                 item["sources"] = json!([src]);
                 at.insert(spot(it), out.len());
                 out.push(item);
             }
         }
     }
-    for item in &mut out {
-        item["sources"]
-            .as_array_mut()
-            .expect("made an array")
-            .sort_by_key(|source| std::cmp::Reverse(source["ended_at"].as_u64()));
+    for sources in out.iter_mut().filter_map(|item| item["sources"].as_array_mut()) {
+        sources.sort_by_key(|source| std::cmp::Reverse(source["ended_at"].as_u64()));
     }
     out.sort_by_key(|i| (s(&i["path"]), i["line"].as_u64()));
     out
@@ -720,7 +721,7 @@ mod tests {
                 "p@1",
                 Level::Error,
                 "error: Signing for \"Demo\" requires a development team. Select a development \
-                 team in the Signing & Capabilities editor.",
+                team in the Signing & Capabilities editor.",
             ),
             rec("p@2", Level::Error, "** TEST BUILD FAILED **"),
         ];

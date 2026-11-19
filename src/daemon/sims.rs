@@ -128,7 +128,7 @@ pub(super) fn slim_for(
             "bad_request",
             format!(
                 "slim is {v}: it takes false (stock) or an array of categories to keep ([]: slim \
-                 everything)"
+                everything)"
             )
         )),
     }
@@ -237,10 +237,9 @@ pub(super) async fn targets(d: &D, cwd: &Path, p: &Value) -> Result<Value> {
     let ts = tokio::task::spawn_blocking(move || {
         // Each platform's lists, read once.
         let (mut rts, mut phys) = (HashMap::new(), HashMap::new());
-        let ts: Vec<Value> = ts
-            .iter()
+        ts.iter()
             .map(|t| {
-                let e = eco::get(&t.ecosystem);
+                let e = eco::get(&t.ecosystem)?;
                 let needs = e.needs(t);
                 let mut v = json!(t);
                 if let (true, true, Some(pf)) =
@@ -261,12 +260,11 @@ pub(super) async fn targets(d: &D, cwd: &Path, p: &Value) -> Result<Value> {
                     }
                 }
                 v["needs"] = json!(needs);
-                v
+                Ok(v)
             })
-            .collect();
-        ts
+            .collect::<Result<Vec<_>>>()
     });
-    Ok(json!({"targets": ts.await?}))
+    Ok(json!({"targets": ts.await??}))
 }
 
 /// `sims`: the simulator runtimes and kinds, the physical devices, and every stored template.
@@ -311,7 +309,7 @@ pub(super) async fn set_sim(d: &D, cwd: &Path, target: Option<&str>, p: &Value) 
     let t = detect(cwd).await?.into_iter().find(|t| t.name == name);
     let t =
         t.ok_or_else(|| coded("not_found", format!("no target {name} in {}", cwd.display())))?;
-    let e = eco::get(&t.ecosystem);
+    let e = eco::get(&t.ecosystem)?;
     let (true, Some(pf)) = (e.needs(&t).contains(&Resource::Simulator), e.platform()) else {
         bail!(coded("bad_request", format!("{name} does not run on a simulator")));
     };

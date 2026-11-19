@@ -177,7 +177,7 @@ mod tests {
         };
         let s = |v: &[&str]| v.iter().map(ToString::to_string).collect::<Vec<_>>();
         let map = |t: &Target, only: &[&str], args: &[&str]| {
-            only_args(eco::get(&t.ecosystem), t, &s(only), s(args))
+            only_args(eco::get(&t.ecosystem).unwrap(), t, &s(only), s(args))
         };
         let xcode = target("xcode", "test");
         assert_eq!(
@@ -252,7 +252,7 @@ mod tests {
         save_results(
             &d,
             "stopped",
-            eco::get("cargo"),
+            eco::get("cargo").unwrap(),
             t,
             Ctx {
                 log: logs.join("stopped.log"),

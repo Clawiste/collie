@@ -119,7 +119,7 @@ pub(super) async fn save_template(
             let id = lease.id;
             bail!(
                 "saving the template failed: {e:#}; your simulator is kept as dibs {id} (`collie \
-                 dibs release {id}` when done)"
+                dibs release {id}` when done)"
             );
         }
     };
@@ -183,7 +183,7 @@ pub(super) async fn template(
     let t = detect(cwd).await?.into_iter().find(|t| t.name == name);
     let t =
         t.ok_or_else(|| coded("not_found", format!("no target {name} in {}", cwd.display())))?;
-    if !eco::get(&t.ecosystem).needs(&t).contains(&Resource::Simulator) {
+    if !eco::get(&t.ecosystem)?.needs(&t).contains(&Resource::Simulator) {
         bail!(coded("bad_request", format!("{name} does not run on a simulator")));
     }
     // One save or removal at a time: interleaved queue-then-store steps could orphan a template.

@@ -136,11 +136,11 @@ pub(crate) fn quiet(state: &str, kind: &str, silent: u64) -> bool {
 
 /// The process meant among `newest_first`: the newest, but when that one is `build_only`, a live
 /// (not `ended`) run that isn't, which the build would hide. `newest` and the pane pick by it.
-pub(crate) fn pick<'a, T>(
-    newest_first: &(impl Iterator<Item = &'a T> + Clone),
+pub(crate) fn pick<'procs, T>(
+    newest_first: &(impl Iterator<Item = &'procs T> + Clone),
     build_only: impl Fn(&T) -> bool,
     ended: impl Fn(&T) -> bool,
-) -> Option<&'a T> {
+) -> Option<&'procs T> {
     let first = newest_first.clone().next()?;
     if !build_only(first) {
         return Some(first);
@@ -351,13 +351,13 @@ pub(crate) fn who(holder: &str, agent: Option<&str>) -> String {
 /// it, else (with a target) to those in the caller's `worktree`, or outside git (None) to those
 /// under cwd while they are all in one worktree. Oldest first. A target that
 /// is a process's id picks that one, in any worktree.
-fn select<'a>(
-    procs: &'a [Proc],
+fn select<'procs>(
+    procs: &'procs [Proc],
     cwd: &Path,
     worktree: Option<&Path>,
     target: Option<&str>,
     holder: &str,
-) -> Vec<&'a Proc> {
+) -> Vec<&'procs Proc> {
     if let Some(p) = procs.iter().find(|p| target == Some(p.id.as_str())) {
         return vec![p];
     }

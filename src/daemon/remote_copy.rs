@@ -139,7 +139,7 @@ pub(super) async fn sync(dir: &Path, r: &builds::Remote, root: &Path, dest: &Pat
             "sync_failed",
             format!(
                 "{} is no copy of collie's (a git checkout, or a dir that isn't empty); map \
-                 [remote] paths to a dir only collie uses",
+                [remote] paths to a dir only collie uses",
                 dest.display()
             ),
         )
@@ -167,8 +167,8 @@ pub(super) async fn sync(dir: &Path, r: &builds::Remote, root: &Path, dest: &Pat
         let q = format!("'{}'", dest.to_string_lossy().replace('\'', r"'\''"));
         let check = format!(
             "if [ -e {q}/.git ] || {{ [ -e {q} ] && [ ! -e {q}/{MARKER} ] && \
-             [ -n \"$(ls -A {q})\" ]; }}; then echo 'collie: no copy of collie there (a git \
-             checkout, or a dir that is not empty)' >&2; exit 1; fi"
+            [ -n \"$(ls -A {q})\" ]; }}; then echo 'collie: no copy of collie there (a git \
+            checkout, or a dir that is not empty)' >&2; exit 1; fi"
         );
         cmd.args(["-e", SSH])
             .arg(format!("--rsync-path={check}; mkdir -p {q} && touch {q}/{MARKER} && rsync"))

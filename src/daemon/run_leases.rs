@@ -24,7 +24,10 @@ pub(super) fn carry(
 /// `carry`'s `from` for a simulator run of `t` by `holder`: the holder's own process of `t`, and
 /// for a test also its ended test processes in `t`'s dir (any test target), so a worktree's test
 /// runs share one booted device in turn. Never another test target's running process.
-pub(super) fn sim_source<'a>(t: &'a Target, holder: &'a str) -> impl Fn(&Proc) -> bool + 'a {
+pub(super) fn sim_source<'run>(
+    t: &'run Target,
+    holder: &'run str,
+) -> impl Fn(&Proc) -> bool + 'run {
     move |p| {
         p.holder == holder
             && p.t.dir == t.dir
@@ -37,10 +40,10 @@ pub(super) fn sim_source<'a>(t: &'a Target, holder: &'a str) -> impl Fn(&Proc) -
 /// fits: it may have rebooted stock since.
 // ponytail: so re-runs there slim a new device each time (about a minute); verify on carry if that
 // bites.
-pub(super) fn sim_fits<'a>(
-    kind: &'a SimKind,
-    slim: Option<&'a [String]>,
-) -> impl Fn(&Lease) -> bool + 'a {
+pub(super) fn sim_fits<'want>(
+    kind: &'want SimKind,
+    slim: Option<&'want [String]>,
+) -> impl Fn(&Lease) -> bool + 'want {
     move |l| {
         l.simulator.as_ref().is_some_and(|s| {
             let persists =
@@ -55,12 +58,12 @@ pub(super) fn sim_fits<'a>(
 
 /// A run of target `name` by `holder` on physical device `dev`; with `take`, taking the target over
 /// from anyone.
-pub(super) struct DeviceClaim<'a> {
-    pub(super) holder: &'a str,
+pub(super) struct DeviceClaim<'claim> {
+    pub(super) holder: &'claim str,
     pub(super) agent: Option<String>,
     pub(super) take: bool,
-    pub(super) dev: &'a Sim,
-    pub(super) name: &'a str,
+    pub(super) dev: &'claim Sim,
+    pub(super) name: &'claim str,
 }
 
 /// The lease a run of `name` takes on physical device `dev`: carried from `holder`'s own process
@@ -102,8 +105,8 @@ fn lease_device(
             "busy",
             format!(
                 "{}: dibs held by {}; the CLI's `collie run`/`exec` queue for it (unless \
-                 --no-queue), or run on a simulator this once with `collie run \"{name}\" \
-                 --runtime <version>`",
+                --no-queue), or run on a simulator this once with `collie run \"{name}\" \
+                --runtime <version>`",
                 dev.name,
                 who(&l.holder, l.agent.as_deref())
             )

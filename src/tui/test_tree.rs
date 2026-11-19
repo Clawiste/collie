@@ -3,8 +3,11 @@ use super::sidebar::badge;
 use super::{Act, App, Focus, TreeRow};
 use crate::daemon::now_ms;
 use crate::request;
-use ratatui::prelude::*;
-use ratatui::widgets::Block;
+use ratatui_core::layout::Rect;
+use ratatui_core::style::{Style, Stylize as _};
+use ratatui_core::terminal::Frame;
+use ratatui_core::text::{Line, Span};
+use ratatui_widgets::block::Block;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::Path;
@@ -428,10 +431,10 @@ fn tree(target: &str, v: &Value, open: &HashSet<String>) -> Vec<TreeRow> {
 
 /// What each level of `tree` shares: the target its keys start with, the path separator, and the
 /// open keys.
-struct Tree<'a> {
-    target: &'a str,
-    sep: &'a str,
-    open: &'a HashSet<String>,
+struct Tree<'tree> {
+    target: &'tree str,
+    sep: &'tree str,
+    open: &'tree HashSet<String>,
 }
 
 /// `tree`'s rows for `tests`, which share their path up to `at`.

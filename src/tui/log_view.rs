@@ -2,10 +2,12 @@ use super::fmt::{clock, level_style, line_text, text_form, wrap};
 use super::{Act, App, Col, Expanded, Focus, Input};
 use crate::eco::{Level, Source};
 use crate::logs::{Filter, Record};
-use ratatui::prelude::*;
-use ratatui::widgets::Block;
+use ratatui_core::layout::Rect;
+use ratatui_core::style::{Style, Stylize as _};
+use ratatui_core::terminal::Frame;
+use ratatui_core::text::{Line, Span};
+use ratatui_widgets::block::Block;
 use serde_json::json;
-use std::fmt::Write as _;
 
 impl App {
     /// The log pane's width inside its border, as `draw_logs` last laid it out.
@@ -140,7 +142,7 @@ impl App {
         let shown = rows.len().min(self.scroll + self.page);
         self.cursor = self.cursor.clamp(self.scroll, shown.saturating_sub(1).max(self.scroll));
         if self.scroll > 0 {
-            let _ = write!(title, " ↑{} (G to follow)", self.scroll);
+            title = format!("{title} ↑{} (G to follow)", self.scroll);
         }
         f.render_widget(block.title(title), area);
         let end = rows.len() - self.scroll;
@@ -195,7 +197,7 @@ impl App {
             return;
         }
         let area = Rect::new(anchor.x.min(screen.right().saturating_sub(w)), anchor.y + 1, w, h);
-        f.render_widget(ratatui::widgets::Clear, area);
+        f.render_widget(ratatui_widgets::clear::Clear, area);
         let block = Block::bordered().title(" metadata ");
         let inner = block.inner(area);
         f.render_widget(block, area);
@@ -322,6 +324,7 @@ pub(super) const fn reveal(scroll: usize, page: usize, top: usize, bottom: usize
 mod tests {
     use super::*;
     use crate::tui::Meta;
+    use ratatui_core::style::Color;
     use std::collections::BTreeSet;
     use std::path::Path;
     use std::sync::mpsc;

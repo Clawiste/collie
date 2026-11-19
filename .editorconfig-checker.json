@@ -1,6 +1,3 @@
 {
-  "Exclude": ["^\\.tmp/", "^tests/fixtures/"],
-  "Disable": {
-    "IndentSize": true
-  }
+  "Exclude": ["^\\.tmp/", "^tests/fixtures/", "^LICENSE-APACHE$"]
 }

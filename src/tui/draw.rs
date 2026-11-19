@@ -3,8 +3,11 @@ use super::sidebar::{badge, heads, quiet_text, remote_slots};
 use super::{Act, App, Focus, Input, Item, MSG_FOR, NARROW, Prompt, WIDE};
 use crate::daemon::{now_ms, who};
 use crate::eco::{Level, Source};
-use ratatui::prelude::*;
-use ratatui::widgets::Block;
+use ratatui_core::layout::{Constraint, Layout, Rect};
+use ratatui_core::style::{Style, Stylize as _};
+use ratatui_core::terminal::Frame;
+use ratatui_core::text::{Line, Span};
+use ratatui_widgets::block::Block;
 use serde_json::Value;
 use std::time::Instant;
 
@@ -159,7 +162,7 @@ impl App {
         // The window follows the highlight, centred where possible, so the wheel needs no scroll
         // offset of its own.
         let start = self.pick.saturating_sub(shown / 2).min(n.saturating_sub(shown));
-        f.render_widget(ratatui::widgets::Clear, area);
+        f.render_widget(ratatui_widgets::clear::Clear, area);
         let block = Block::bordered().title(title);
         let inner = block.inner(area);
         f.render_widget(block, area);
@@ -661,7 +664,8 @@ pub(crate) fn progress_text(pr: &Value, narrow: bool) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::backend::TestBackend;
+    use ratatui_core::backend::TestBackend;
+    use ratatui_core::terminal::Terminal;
     use std::sync::mpsc;
 
     #[test]

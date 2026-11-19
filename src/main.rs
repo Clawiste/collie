@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
     about = "Run, watch and stop project processes shared by a human and coding agents"
 )]
 struct Cli {
-    /// Machine-readable output; streams are NDJSON
+    /// Machine-readable output; streams are NDJSON.
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -36,49 +36,49 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Start the daemon if it is not running (idempotent)
+    /// Start the daemon if it is not running (idempotent).
     Daemon {
         #[arg(long)]
         foreground: bool,
         #[command(subcommand)]
         action: Option<DaemonCmd>,
     },
-    /// Targets in the current directory's repo, with ecosystem and declared needs
+    /// Targets in the current directory's repo, with ecosystem and declared needs.
     Targets,
-    /// Call dibs on what the target needs, build it (if it has a build step) and launch it
+    /// Call dibs on what the target needs, build it (if it has a build step) and launch it.
     Run {
         target: String,
-        /// Take the target over from another holder, stopping their process
+        /// Take the target over from another holder, stopping their process.
         #[arg(long)]
         take: bool,
-        /// Simulator device type (id or name) for this run only; the stored choice is unchanged
+        /// Simulator device type (id or name) for this run only; the stored choice is unchanged.
         #[arg(long)]
         device: Option<String>,
-        /// Simulator runtime (id, name or version, e.g. 26.5) for this run only
+        /// Simulator runtime (id, name or version, e.g. 26.5) for this run only.
         #[arg(long)]
         runtime: Option<String>,
         /// Kill limit, milliseconds: STOPS the process (state `timed-out`) if its run phase (not
         /// the build) runs longer; 0 = none. Default: none, 30 min for test targets. Unlike `wait
-        /// --timeout`, which only stops waiting
+        /// --timeout`, which only stops waiting.
         #[arg(long)]
         timeout: Option<u64>,
         /// Run only this test or group (an id from `collie tests`; a group's ends in `::` or `/`);
-        /// repeatable. Cargo and Xcode test targets only
+        /// repeatable. Cargo and Xcode test targets only.
         #[arg(long)]
         only: Vec<String>,
         /// Tasks only: lease a fresh simulator (booted) for this run; its UDID replaces `{udid}` in
-        /// the args and is `$COLLIE_UDID`
+        /// the args and is `$COLLIE_UDID`.
         #[arg(long, conflicts_with = "physical")]
         sim: bool,
-        /// Tasks only: lease this physical device (UDID or name), as --sim does a simulator
+        /// Tasks only: lease this physical device (UDID or name), as --sim does a simulator.
         #[arg(long)]
         physical: Option<String>,
-        /// Fail with `busy` instead of queueing while someone else holds the physical device
+        /// Fail with `busy` instead of queueing while someone else holds the physical device.
         #[arg(long)]
         no_queue: bool,
         /// Slim this run's simulator with simslim (a new one takes about a minute more): `--slim`
         /// everything, `--slim=icloud,web` all but those categories; over the target's stored
-        /// setting (`sims set --slim`)
+        /// setting (`sims set --slim`).
         #[arg(
             long,
             num_args = 0..=1,
@@ -87,17 +87,17 @@ enum Cmd {
             conflicts_with = "stock"
         )]
         slim: Option<String>,
-        /// This run on a stock simulator, over the target's stored setting
+        /// This run on a stock simulator, over the target's stored setting.
         #[arg(long)]
         stock: bool,
-        /// Run here even when the build slots are full and the `[remote]` Mac is free
+        /// Run here even when the build slots are full and the `[remote]` Mac is free.
         #[arg(long, conflicts_with = "remote")]
         local: bool,
-        /// Run on the `[remote]` Mac even when a slot here is free; fails when it can't
+        /// Run on the `[remote]` Mac even when a slot here is free; fails when it can't.
         #[arg(long)]
         remote: bool,
         /// Only build it, for no device (an Xcode scheme for the generic simulator, so no signing):
-        /// no dibs, no run phase; ends `exited` once built, `crashed` when it has no build step
+        /// no dibs, no run phase; ends `exited` once built, `crashed` when it has no build step.
         #[arg(
             long,
             conflicts_with_all = [
@@ -108,45 +108,45 @@ enum Cmd {
         build_only: bool,
         /// Wait until it serves its port, launches its app, or (tests, builds, tasks) ends, for at
         /// most MS (default 540000) from the start, then print a verdict. Exits 0 when ok, ready or
-        /// launched, 1 when not, 124 when it still runs
+        /// launched, 1 when not, 124 when it still runs.
         #[arg(long, value_name = "MS", num_args = 0..=1, require_equals = true,
             default_missing_value = "540000")]
         wait: Option<u64>,
-        /// Appended to the run phase's command (not the build's); refused for iOS apps
+        /// Appended to the run phase's command (not the build's); refused for iOS apps.
         #[arg(last = true)]
         args: Vec<String>,
     },
-    /// Run a one-off command in this directory with your env, as a process like any target's
+    /// Run a one-off command in this directory with your env, as a process like any target's.
     Exec {
-        /// Process name for stop, wait and logs (default: the command's first two words)
+        /// Process name for stop, wait and logs (default: the command's first two words).
         #[arg(long)]
         name: Option<String>,
-        /// Take the name over from another holder, stopping their process
+        /// Take the name over from another holder, stopping their process.
         #[arg(long)]
         take: bool,
         /// Kill limit, milliseconds: STOPS the command (state `timed-out`) if it runs longer;
-        /// default none. Unlike `wait --timeout`, which only stops waiting
+        /// default none. Unlike `wait --timeout`, which only stops waiting.
         #[arg(long)]
         timeout: Option<u64>,
         /// Lease a fresh simulator (booted) for the command; its UDID replaces `{udid}` in it and
         /// is `$COLLIE_UDID`. A rerun of the same --name gets the same simulator back until `collie
-        /// stop <name>`
+        /// stop <name>`.
         #[arg(long, conflicts_with = "physical")]
         sim: bool,
-        /// Simulator device type for --sim (id or name)
+        /// Simulator device type for --sim (id or name).
         #[arg(long)]
         device: Option<String>,
-        /// Simulator runtime for --sim (id, name or version, e.g. 27.0)
+        /// Simulator runtime for --sim (id, name or version, e.g. 27.0).
         #[arg(long)]
         runtime: Option<String>,
-        /// Lease this physical device (UDID or name) for the command, as --sim does a simulator
+        /// Lease this physical device (UDID or name) for the command, as --sim does a simulator.
         #[arg(long)]
         physical: Option<String>,
-        /// Fail with `busy` instead of queueing while someone else holds the physical device
+        /// Fail with `busy` instead of queueing while someone else holds the physical device.
         #[arg(long)]
         no_queue: bool,
         /// Slim --sim's simulator with simslim (about a minute more): `--slim` everything,
-        /// `--slim=icloud,web` all but those categories
+        /// `--slim=icloud,web` all but those categories.
         #[arg(
             long,
             num_args = 0..=1,
@@ -155,75 +155,75 @@ enum Cmd {
             conflicts_with = "stock"
         )]
         slim: Option<String>,
-        /// --sim's simulator stock (the default for exec)
+        /// --sim's simulator stock (the default for exec).
         #[arg(long)]
         stock: bool,
-        /// Run here even when the build slots are full and the `[remote]` Mac is free
+        /// Run here even when the build slots are full and the `[remote]` Mac is free.
         #[arg(long, conflicts_with = "remote")]
         local: bool,
         /// Run on the `[remote]` Mac even when a slot here is free, whatever the name; fails when
-        /// it can't
+        /// it can't.
         #[arg(long)]
         remote: bool,
         /// Wait until it ends, for at most MS (default 540000) from the start, then print a
-        /// verdict. Exits 0 when it succeeded, 1 when not, 124 when it still runs
+        /// verdict. Exits 0 when it succeeded, 1 when not, 124 when it still runs.
         #[arg(long, value_name = "MS", num_args = 0..=1, require_equals = true,
             default_missing_value = "540000")]
         wait: Option<u64>,
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
     },
-    /// Installed iOS runtimes and the device types each supports, and physical iOS devices
+    /// Installed iOS runtimes and the device types each supports, and physical iOS devices.
     Sims {
         #[command(subcommand)]
         cmd: Option<SimsCmd>,
     },
     #[command(about = "Stop each <target>, or every process held by this caller")]
     Stop { targets: Vec<String> },
-    /// This worktree's processes, your dibs and the build slots (`--json`: everything)
+    /// This worktree's processes, your dibs and the build slots (`--json`: everything).
     Status {
-        /// Every worktree's processes, and every holder's dibs
+        /// Every worktree's processes, and every holder's dibs.
         #[arg(long)]
         all: bool,
     },
     #[command(
         about = "Log records of a target's latest process, else of its last ended run here (or of \
-                 --run, or of a run id as target); without --since, the last 200"
+                --run, or of a run id as target); without --since, the last 200"
     )]
     Logs {
         /// Only records after this cursor (from --mark or a previous call; ends with a new
-        /// cursor), or of the last `30s`, `10m`, `2h`, `1d`
+        /// cursor), or of the last `30s`, `10m`, `2h`, `1d`.
         #[arg(long)]
         since: Option<String>,
-        /// An earlier run's id, from `collie history`, instead of the latest
+        /// An earlier run's id, from `collie history`, instead of the latest.
         #[arg(long, conflicts_with = "follow")]
         run: Option<String>,
         #[arg(long)]
         follow: bool,
-        /// Minimum level
+        /// Minimum level.
         #[arg(long, value_parser = ["error", "warn", "info", "debug"])]
         level: Option<String>,
         #[arg(long, value_parser = ["build", "stdout", "stderr"])]
         source: Option<String>,
-        /// Print a cursor for --since and nothing else
+        /// Print a cursor for --since and nothing else.
         #[arg(long)]
         mark: bool,
-        /// Every record of the run, not just the last 200
+        /// Every record of the run, not just the last 200.
         #[arg(long, conflicts_with_all = ["since", "follow", "mark"])]
         all: bool,
         /// Only records this regex matches anywhere in (Rust syntax, case-sensitive; `(?i)`
-        /// ignores case), searching the whole run
+        /// ignores case), searching the whole run.
         #[arg(long, value_name = "RE")]
         grep: Option<String>,
-        /// The last N records that pass the filters, not 200
+        /// The last N records that pass the filters, not 200.
         #[arg(long, value_name = "N", conflicts_with_all = ["all", "mark"])]
         tail: Option<u64>,
         target: Option<String>,
     },
     #[command(
         about = "Ended runs, newest first, of this worktree (every worktree with --all), of \
-                 <target> when given. Their logs are kept for 7 days, but a target's newest run \
-                 in a dir that still exists stays: read one with `logs --run <id>`"
+                <target> when given. Their logs are kept for 7 days, but a target's newest run \
+                in a dir that still exists stays: read one with `logs --run <id>`"
     )]
     History {
         target: Option<String>,
@@ -233,30 +233,30 @@ enum Cmd {
         limit: u64,
     },
     /// This worktree's problems: build warnings, errors and lint from its targets' runs, and
-    /// TODO/FIXME/HACK comments. Display only: the exit code never depends on them
+    /// TODO/FIXME/HACK comments. Display only: the exit code never depends on them.
     Problems {
-        /// Only those this branch added (on lines added since it left the default branch)
+        /// Only those this branch added (on lines added since it left the default branch).
         #[arg(long)]
         new: bool,
-        /// Scan the TODOs again
+        /// Scan the TODOs again.
         #[arg(long)]
         rescan: bool,
     },
     #[command(
         about = "Per-test results of <target>'s ended test runs (the target in the dir nearest \
-                 above cwd), each test's newest; or of one run (--run). Cargo and Xcode test \
-                 targets only"
+                above cwd), each test's newest; or of one run (--run). Cargo and Xcode test \
+                targets only"
     )]
     Tests {
         target: Option<String>,
-        /// A run's id (from `history`)
+        /// A run's id (from `history`).
         #[arg(long)]
         run: Option<String>,
     },
-    /// Block until each target's latest process, one after another, reaches a state
+    /// Block until each target's latest process, one after another, reaches a state.
     Wait {
         /// `exited`: any end (exited, crashed, timed-out, stopped); `crashed`: a nonzero exit or
-        /// signal, not `timed-out` or `stopped`
+        /// signal, not `timed-out` or `stopped`.
         #[arg(
             long,
             default_value = "exited",
@@ -264,26 +264,26 @@ enum Cmd {
         )]
         until: String,
         /// Give up waiting after this many milliseconds for them all (code `timeout`); the process
-        /// keeps running. Never kills it
+        /// keeps running. Never kills it.
         #[arg(long)]
         timeout: Option<u64>,
         targets: Vec<String>,
     },
-    /// Call dibs on a port, simulator or device
+    /// Call dibs on a port, simulator or device.
     #[command(name = "dibs")]
     Lease {
         #[command(subcommand)]
         cmd: LeaseCmd,
     },
-    /// The pane UI
+    /// The pane UI.
     Tui,
-    /// Print instructions for coding agents (Markdown)
+    /// Print instructions for coding agents (Markdown).
     Skill,
 }
 
 #[derive(Subcommand)]
 enum DaemonCmd {
-    /// Stop the daemon and every process it runs
+    /// Stop the daemon and every process it runs.
     Stop,
 }
 
@@ -291,39 +291,39 @@ enum DaemonCmd {
 enum SimsCmd {
     #[command(
         about = "Store the simulator kind or physical device <target> runs on, for every worktree \
-                 of this repo"
+                of this repo"
     )]
     Set {
         target: String,
-        /// Device type, id or name
+        /// Device type, id or name.
         #[arg(long)]
         device: Option<String>,
-        /// Runtime, id, name or version
+        /// Runtime, id, name or version.
         #[arg(long)]
         runtime: Option<String>,
-        /// Back to the default (newest runtime, its first iPhone, headless)
+        /// Back to the default (newest runtime, its first iPhone, headless).
         #[arg(long)]
         reset: bool,
-        /// Open the device in `DeviceHub` when it runs (default off: headless)
+        /// Open the device in `DeviceHub` when it runs (default off: headless).
         #[arg(long, value_parser = ["on", "off"])]
         head: Option<String>,
         /// Run on this physical device (UDID or name) instead; --device or --runtime switches back
-        /// to the simulator
+        /// to the simulator.
         #[arg(long)]
         physical: Option<String>,
         /// Slim its simulators with simslim by default: `on`, `off` (stock, the default), or the
-        /// categories to keep (`icloud,web,store`; see `simslim profiles`)
+        /// categories to keep (`icloud,web,store`; see `simslim profiles`).
         #[arg(long)]
         slim: Option<String>,
     },
     #[command(
         about = "Save your simulator of <target> (stopping its process) as the template every new \
-                 simulator of the same kind for <target> is cloned from, in every worktree of this \
-                 repo; replaces an older one"
+                simulator of the same kind for <target> is cloned from, in every worktree of this \
+                repo; replaces an older one"
     )]
     Template {
         target: String,
-        /// Delete the template instead
+        /// Delete the template instead.
         #[arg(long)]
         rm: bool,
     },
@@ -333,47 +333,47 @@ enum SimsCmd {
 enum LeaseCmd {
     /// A port, a fresh simulator device (deleted on release), a physical device, a throwaway
     /// database container (postgres, redis; deleted on release) whose `service.url` the result
-    /// gives, or a build slot for a process collie doesn't run (a CI job; agents never need one)
+    /// gives, or a build slot for a process collie doesn't run (a CI job; agents never need one).
     Acquire {
         #[arg(value_parser = ["port", "simulator", "device", "postgres", "redis", "build"])]
         resource: String,
         /// For `build` (required): the process holding the slot; its tree counts toward the limits,
-        /// and its exit releases the dibs
+        /// and its exit releases the dibs.
         #[arg(long)]
         pid: Option<u32>,
-        /// For `build`: queue ahead of every build without a priority
+        /// For `build`: queue ahead of every build without a priority.
         #[arg(long, value_parser = ["ci"])]
         priority: Option<String>,
-        /// For `build`: how the dibs show in status and the pane
+        /// For `build`: how the dibs show in status and the pane.
         #[arg(long)]
         name: Option<String>,
-        /// Docker image for postgres or redis (default postgres:17, redis:7)
+        /// Docker image for postgres or redis (default postgres:17, redis:7).
         #[arg(long)]
         image: Option<String>,
         #[arg(long)]
         preferred: Option<u16>,
-        /// Queue until the resource (with --preferred: exactly that port) is free
+        /// Queue until the resource (with --preferred: exactly that port) is free.
         #[arg(long)]
         wait: bool,
         /// Milliseconds to wait: for --wait, for the grant; for postgres/redis, for a pull and then
-        /// readiness (default 120000)
+        /// readiness (default 120000).
         #[arg(long)]
         timeout: Option<u64>,
-        /// Simulator device type, id or name; for `device`, the physical device's UDID or name
+        /// Simulator device type, id or name; for `device`, the physical device's UDID or name.
         #[arg(long)]
         device: Option<String>,
-        /// Simulator runtime, id, name or version
+        /// Simulator runtime, id, name or version.
         #[arg(long)]
         runtime: Option<String>,
     },
     Release {
         #[arg(required_unless_present = "pid")]
         id: Option<u64>,
-        /// The build dibs this process holds, instead of an id
+        /// The build dibs this process holds, instead of an id.
         #[arg(long, conflicts_with = "id")]
         pid: Option<u32>,
     },
-    /// Extend its TTL (2h) from now
+    /// Extend its TTL (2h) from now.
     Renew {
         id: u64,
     },
@@ -582,7 +582,7 @@ fn stale(daemon: Option<u64>, me: u64) -> Option<String> {
     let older = daemon.is_none_or(|d| d < me);
     older.then(|| {
         "the collie daemon runs an older build than this collie; restarting it (`collie daemon \
-         stop`) stops every process it runs, so it's the user's call"
+        stop`) stops every process it runs, so it's the user's call"
             .into()
     })
 }
@@ -616,7 +616,7 @@ pub(crate) fn send_with(
             return Err(coded(
                 "unavailable",
                 "no collie daemon is running, and a CI job doesn't start one: run it as a \
-                 LaunchAgent (README, CI)",
+                LaunchAgent (README, CI)",
             ));
         }
         Err(_) => {

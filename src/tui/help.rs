@@ -1,7 +1,11 @@
 use super::input::KEYS;
 use super::{Act, App, Input};
-use ratatui::prelude::*;
-use ratatui::widgets::{Block, Clear};
+use ratatui_core::layout::Rect;
+use ratatui_core::style::Stylize as _;
+use ratatui_core::terminal::Frame;
+use ratatui_core::text::{Line, Span};
+use ratatui_widgets::block::Block;
+use ratatui_widgets::clear::Clear;
 
 impl App {
     /// The help screen: `KEYS` in as many columns as the pane's height needs and its width takes,
@@ -65,14 +69,12 @@ impl App {
 /// line up. A header never ends a column.
 fn help_columns(rows: usize) -> Vec<Vec<Line<'static>>> {
     let key_w = KEYS.iter().map(|(_, k, _)| Span::raw(*k).width()).max().unwrap_or(0);
-    let mut cols: Vec<Vec<Line<'static>>> = vec![vec![]];
+    let (mut cols, mut col): (Vec<Vec<Line<'static>>>, Vec<Line<'static>>) = (vec![], vec![]);
     let mut place = "";
     for (at, key, what) in KEYS {
-        let used = cols.last().map_or(0, Vec::len);
-        if used > 0 && used + usize::from(at != place) + 1 > rows {
-            cols.push(vec![]);
+        if !col.is_empty() && col.len() + usize::from(at != place) + 1 > rows {
+            cols.push(std::mem::take(&mut col));
         }
-        let col = cols.last_mut().expect("starts with a column");
         if at != place || col.is_empty() {
             col.push(Line::from(at.bold()));
             place = at;
@@ -80,6 +82,7 @@ fn help_columns(rows: usize) -> Vec<Vec<Line<'static>>> {
         let pad = " ".repeat(key_w - Span::raw(key).width());
         col.push(Line::from(vec![format!(" {key}{pad}  ").cyan(), what.into()]));
     }
+    cols.push(col);
     cols
 }
 
@@ -87,7 +90,9 @@ fn help_columns(rows: usize) -> Vec<Vec<Line<'static>>> {
 mod tests {
     use super::*;
     use crate::tui::fmt::line_text;
-    use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseEvent, MouseEventKind};
+    use ratatui_core::backend::TestBackend;
+    use ratatui_core::terminal::Terminal;
+    use ratatui_crossterm::crossterm::event::{KeyCode, KeyModifiers, MouseEvent, MouseEventKind};
     use std::sync::mpsc;
 
     #[test]
@@ -123,7 +128,7 @@ mod tests {
     fn a_pane_too_short_for_any_key_closes_the_help_and_says_so() {
         let mut app = App::new(mpsc::channel().0, "/w".into());
         app.input = Some(Input::Help);
-        let mut term = Terminal::new(ratatui::backend::TestBackend::new(80, 3)).unwrap();
+        let mut term = Terminal::new(TestBackend::new(80, 3)).unwrap();
         term.draw(|f| app.draw_help(f, 2)).unwrap();
         assert!(app.input.is_none());
         assert_eq!(app.msg, "pane too short for the keys");

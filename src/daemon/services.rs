@@ -45,7 +45,7 @@ async fn ensure_image(image: &str, limit: Duration) -> Result<()> {
                 "timeout",
                 format!(
                     "still pulling {image} after {} ms; the pull goes on, so acquire again in a \
-                     while",
+                    while",
                     limit.as_millis()
                 )
             )),

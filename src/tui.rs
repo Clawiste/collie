@@ -3,11 +3,16 @@ use crate::eco::{Level, Source, Target};
 use crate::logs::Record;
 use crate::{request_with, send_with};
 use anyhow::Result;
-use ratatui::crossterm::event::{
+use ratatui_core::layout::Rect;
+use ratatui_core::terminal::Terminal;
+use ratatui_crossterm::CrosstermBackend;
+use ratatui_crossterm::crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind,
 };
-use ratatui::crossterm::execute;
-use ratatui::prelude::*;
+use ratatui_crossterm::crossterm::execute;
+use ratatui_crossterm::crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -382,8 +387,9 @@ pub(crate) fn run() -> Result<()> {
         app.focus = Focus::Logs;
     }
     app.on_event(&targets);
-    let mut term = ratatui::init();
+    restore_on_panic();
     let res = (|| -> Result<()> {
+        let mut term = enter()?;
         execute!(std::io::stdout(), EnableMouseCapture)?;
         loop {
             // Each status replaces the one before, so only the newest of a batch is handled:
@@ -442,8 +448,29 @@ pub(crate) fn run() -> Result<()> {
         }
     })();
     drop(execute!(std::io::stdout(), DisableMouseCapture));
-    ratatui::restore();
+    restore();
     res
+}
+
+fn restore_on_panic() {
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore();
+        hook(info);
+    }));
+}
+
+fn enter() -> std::io::Result<Terminal<CrosstermBackend<std::io::Stdout>>> {
+    enable_raw_mode()?;
+    execute!(std::io::stdout(), EnterAlternateScreen)?;
+    Terminal::new(CrosstermBackend::new(std::io::stdout()))
+}
+
+fn restore() {
+    let left = disable_raw_mode().and_then(|()| execute!(std::io::stdout(), LeaveAlternateScreen));
+    if let Err(e) = left {
+        eprintln!("Failed to restore terminal: {e}");
+    }
 }
 
 /// Sends a `targets_event` on `tx` whenever the targets change, until the pane is gone.

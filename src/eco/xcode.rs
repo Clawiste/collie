@@ -47,7 +47,11 @@ impl Ecosystem for XcodeTool {
         Task.outcome(line)
     }
 
-    fn progress<'a>(&self, line: &'a str, p: &mut Option<Progress>) -> Option<Cow<'a, str>> {
+    fn progress<'line>(
+        &self,
+        line: &'line str,
+        p: &mut Option<Progress>,
+    ) -> Option<Cow<'line, str>> {
         xcode_progress(line, p)
     }
 
@@ -101,7 +105,7 @@ pub(super) fn failing(e: &anyhow::Error) -> Command {
     cmd
 }
 
-fn attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+fn attr<'tag>(tag: &'tag str, name: &str) -> Option<&'tag str> {
     let rest = tag.split_once(&format!("{name} = \""))?.1;
     rest.split('"').next()
 }
@@ -353,7 +357,7 @@ impl Ecosystem for Xcode {
                 "bad_request",
                 format!(
                     "{} is an app: its run phase is collie's launch script, which would drop the \
-                     args",
+                    args",
                     t.name
                 )
             )),
@@ -369,7 +373,11 @@ impl Ecosystem for Xcode {
         xctest_outcome(line)
     }
 
-    fn progress<'a>(&self, line: &'a str, p: &mut Option<Progress>) -> Option<Cow<'a, str>> {
+    fn progress<'line>(
+        &self,
+        line: &'line str,
+        p: &mut Option<Progress>,
+    ) -> Option<Cow<'line, str>> {
         xcode_progress(line, p)
     }
 
@@ -469,7 +477,7 @@ mod tests {
         assert!(
             !builds(
                 "<Scheme><BuildAction><BuildActionEntries></BuildActionEntries></BuildAction>\
-                 </Scheme>"
+                </Scheme>"
             ),
             "nothing to build: skipped"
         );
@@ -572,7 +580,7 @@ mod tests {
         assert!(
             e.to_string().ends_with(
                 "App.xcworkspace: scheme \"My App (test)\" clashes with the tests of app scheme \
-                 \"My App\"; rename it"
+                \"My App\"; rename it"
             ),
             "{e}"
         );
@@ -599,8 +607,8 @@ mod tests {
             c(
                 Source::Build,
                 "warning: 'SFSymbolsMacroImpl' is missing a dependency on 'SwiftParser' because \
-                 dependency scan of Swift module 'SFSymbolsMacroImpl' discovered a dependency on \
-                 'SwiftParser'"
+                dependency scan of Swift module 'SFSymbolsMacroImpl' discovered a dependency on \
+                'SwiftParser'"
             ),
             Level::Warn
         );
@@ -608,7 +616,7 @@ mod tests {
             c(
                 Source::Build,
                 "error: the following command failed with exit code 1 but produced no further \
-                 output"
+                output"
             ),
             Level::Error
         );
@@ -616,7 +624,7 @@ mod tests {
             c(
                 Source::Build,
                 "error: the following command failed with exit code 0 but produced no further \
-                 output"
+                output"
             ),
             Level::Warn,
             "a build that succeeded"
@@ -667,7 +675,7 @@ mod tests {
         );
         // simctl failing to launch the app, on the run phase's stderr.
         let launch = "An error was encountered processing the command \
-                      (domain=FBSOpenApplicationServiceErrorDomain, code=4):";
+                    (domain=FBSOpenApplicationServiceErrorDomain, code=4):";
         assert_eq!(c(Source::Stderr, launch), Level::Error);
         assert_eq!(c(Source::Stderr, "The request to open \"com.x\" failed."), Level::Error);
         // A command running xcodebuild reads its run output by the build rules: names stay info, on

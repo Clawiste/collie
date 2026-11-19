@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::sleep;
 
-/// The ssh forward's pid (0: none), killed on the way out: `daemon.stop` exits without dropping it.
+/// The ssh forward's pid (0: none), killed on the way out.
 static FORWARD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// The process `watch_remote` moves to the idle remote: the first in `queued` (queue order, so
@@ -157,7 +157,7 @@ pub(super) async fn watch_remote(d: D) -> ! {
                 let error = (version != VERSION || VERSION == "unknown").then(|| {
                     format!(
                         "version mismatch: {} runs collie {version}, this daemon {VERSION}; build \
-                         both from the same commit",
+                        both from the same commit",
                         r.name()
                     )
                 });

@@ -44,7 +44,10 @@ pub(super) fn xcode_level(line: &str) -> Level {
 /// counts a step. Left out of the log: blank lines, the header and the indented command lines under
 /// it, and the graph's indented `Target '…'` lines (each to a blank or unindented line). Everything
 /// else stays, diagnostics with their indented excerpts and the tool's output included.
-pub(super) fn xcode_progress<'a>(line: &'a str, p: &mut Option<Progress>) -> Option<Cow<'a, str>> {
+pub(super) fn xcode_progress<'line>(
+    line: &'line str,
+    p: &mut Option<Progress>,
+) -> Option<Cow<'line, str>> {
     let new = || Progress { unit: "steps", ..Default::default() };
     if line.trim().is_empty() {
         if let Some(p) = p {
@@ -230,10 +233,10 @@ mod tests {
             errors,
             [
                 "/tmp/xfail/Tests/SumTests/SumTests.swift:10: error: -[SumTests.SumXCTests \
-                 testFails] :",
+                testFails] :",
                 "Test Case '-[SumTests.SumXCTests testFails]' failed (1.194 seconds).",
                 "✘ Test failsSwiftTesting() recorded an issue at SumTests.swift:6:34: Expectation \
-                 failed: Sum.add(1, 2) == 4",
+                failed: Sum.add(1, 2) == 4",
                 "✘ Test failsSwiftTesting() failed after 0.017 seconds with 1 issue.",
                 "✘ Test run with 2 tests in 0 suites failed after 0.020 seconds with 1 issue.",
             ]
@@ -314,7 +317,7 @@ mod tests {
         );
         let warns = [
             "[!]  /x/SpeechService.swift:132:20: Todo Violation: TODOs should be resolved \
-             (Propagate error in…)",
+            (Propagate error in…)",
             "/x/ProfileClient.swift:64:30: warning: Simplify error composition…",
             "error: the following command failed with exit code 0 but produced no further output",
         ];
@@ -323,16 +326,16 @@ mod tests {
         }
         let errors = [
             "[x] xcodebuild: error: The workspace named \"Demo\" does not contain a scheme named \
-             \"Demo-Dev\".",
+            \"Demo-Dev\".",
             "  xcodebuild: error: …",
             "✖ Error ",
             "  ** TEST FAILED ** ",
             "** BUILD FAILED **",
             "error: Build input files cannot be found: '…'",
             "/tmp/xfail/Tests/SumTests/SumTests.swift:10: error: -[SumTests.SumXCTests \
-             testFails] :",
+            testFails] :",
             "✘ Test failsSwiftTesting() recorded an issue at SumTests.swift:6:34: Expectation \
-             failed",
+            failed",
             "Test Case '-[SumTests.SumXCTests testFails]' failed (1.194 seconds).",
             "MyApp/File.swift:12: Fatal error: Unexpectedly found nil",
             // A failed `build-for-testing` whose only failure line this was.
@@ -340,7 +343,7 @@ mod tests {
             // swift-frontend crashing mid-build, and a Rust build phase panicking.
             "Stack dump:",
             "PLEASE submit a bug report to https://github.com/swiftlang/swift/issues and include \
-             the crash backtrace.",
+            the crash backtrace.",
             "error: compile command failed due to signal 6 (use -v to see invocation)",
             "thread 'main' panicked at build.rs:3:5:",
             // Rust 1.9x, with the thread's id (a cargo build script's, seen).
@@ -367,20 +370,20 @@ mod tests {
             header,
             "    cd /p",
             "    builtin-swiftTaskExecution -- \
-             /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/\
-             bin/swift-frontend -c",
+            /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/\
+            bin/swift-frontend -c",
         ];
         lines.extend(diag.lines());
         lines.extend([
             "",
             "SwiftDriverJobDiscovery normal arm64 Compiling F5.swift (in target 'D' from project \
-             'Prog')",
+            'Prog')",
             "    cd /p",
             "",
         ]);
         lines.push(
             "/p/Sources/D/G.swift:1:1: warning: Run script build phase 'Lint' will be run during \
-             every build (in target 'D' from project 'Prog')",
+            every build (in target 'D' from project 'Prog')",
         );
         lines.push("** BUILD SUCCEEDED **");
         let mut p = None;

@@ -341,11 +341,11 @@ pub(super) fn physical_devices() -> Result<Vec<Physical>> {
 /// The listed, paired device `q` (UDID, else name; any case). With `ready` (a run is about to use
 /// it) it must also be reachable and in Developer Mode, and one that isn't listed is `unavailable`
 /// rather than `not_found`.
-pub(super) fn find_physical<'a>(
-    list: &'a [Physical],
+pub(super) fn find_physical<'list>(
+    list: &'list [Physical],
     q: &str,
     ready: bool,
-) -> Result<&'a Physical> {
+) -> Result<&'list Physical> {
     use crate::daemon::coded;
     // Default device names use a typographic apostrophe ("Dev’s iPhone"), which nobody types.
     let plain = |s: &str| s.replace('\u{2019}', "'");
@@ -366,7 +366,7 @@ pub(super) fn find_physical<'a>(
     if ready && d.state == "unavailable" {
         return fail(
             "is unavailable: unlock it and bring it onto this Mac's network, or connect it by \
-             cable",
+            cable",
         );
     }
     if ready && !d.developer_mode {
@@ -421,12 +421,12 @@ impl Platform for Ios {
     fn physical_devices(&self) -> Result<Vec<Physical>> {
         physical_devices()
     }
-    fn find_physical<'a>(
+    fn find_physical<'list>(
         &self,
-        list: &'a [Physical],
+        list: &'list [Physical],
         q: &str,
         ready: bool,
-    ) -> Result<&'a Physical> {
+    ) -> Result<&'list Physical> {
         find_physical(list, q, ready)
     }
 }

@@ -78,8 +78,8 @@ fn copy_remote(d: &D, id: &str, rp: &Value, seen: &mut Option<u64>) -> bool {
 /// How far `mirror` has followed remote process `rid`: its log's `cursor`, each pulled record's
 /// offset there and here (`offsets`), whether the remote answered (`contact`), the pulls that
 /// failed in a row, and its `output_at` there as last copied.
-struct Follow<'a> {
-    rid: &'a str,
+struct Follow<'rid> {
+    rid: &'rid str,
     cursor: String,
     offsets: Vec<(u64, u64)>,
     contact: bool,

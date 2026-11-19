@@ -475,7 +475,7 @@ mod tests {
         (
             Source::Stderr,
             "2026-10-29 15:58:16.192767+0100 Demo_Dev[41709:12033784] [connection] \
-             nw_endpoint_flow_failed_with_error [C5.1.1.1 …]",
+            nw_endpoint_flow_failed_with_error [C5.1.1.1 …]",
         ),
         (Source::Stdout, "/x/UI/Scenes/Error/ErrorView.swift"),
         // A file, a module path or a member named after errors (`swift build`; a passing cargo
@@ -498,7 +498,7 @@ mod tests {
         // swift-frontend crashing, under `swift build`.
         "Stack dump:",
         "PLEASE submit a bug report to https://github.com/swiftlang/swift/issues and include the \
-         crash backtrace.",
+        crash backtrace.",
         "error: compile command failed due to signal 6 (use -v to see invocation)",
         // A Swift test binary crashing.
         "Fatal error: Unexpectedly found nil while unwrapping an Optional value",
@@ -565,7 +565,7 @@ mod tests {
             heuristic(
                 Source::Stderr,
                 "/x/Sources/Probe/Probe.swift:3:9: warning: initialization of immutable value 'x' \
-                 was never used"
+                was never used"
             ),
             Level::Warn
         );
@@ -616,21 +616,21 @@ mod tests {
         // From two apps' xcodebuild logs.
         for yes in [
             " 85 |                 geometry.size.height * \
-             (activity.ignoresVerticalContainerSafeArea",
+            (activity.ignoresVerticalContainerSafeArea",
             "589 | ",
             "588 | }",
             "    |                                    `- warning: main actor-isolated property \
-             'isOnInnerDisplay' can not be referenced",
+            'isOnInnerDisplay' can not be referenced",
             "    |         `- note: property declared here",
             "   |   |           `- warning: type 'Status' does not conform to the 'Sendable' \
-             protocol",
+            protocol",
             "    +--- macro expansion @CasePathable ---------------------------------",
             "     +----------------------------------------------------------------",
             "   :",
             "`- /Users/dev/myapp/Projects/Settings/Sources/Settings.swift:29:29: note: expanded \
-             code originates here",
+            code originates here",
             "/Users/dev/demo/Packages/StepFlow/Module/Sources/Views/StepPagerView.swift:587:9: \
-             note: property declared here",
+            note: property declared here",
         ] {
             assert!(Xcode.continues("", yes), "{yes}");
             assert!(
@@ -640,18 +640,18 @@ mod tests {
         }
         for no in [
             "/Users/dev/demo/Packages/StepFlow/Module/Sources/Views/StepContainerView.swift:85:95: \
-             warning: main actor-isolated property",
+            warning: main actor-isolated property",
             "/x/A.swift:3:9: error: cannot find 'x' in scope",
             "macro expansion @CasePathable:48:74: error: cannot find type 'ClientSequenceUpdate' \
-             in scope",
+            in scope",
             "SwiftCompile normal arm64 Compiling\\ StepContainerView.swift \
-             /x/StepContainerView.swift (in target 'StepFlow' from project 'Demo')",
+            /x/StepContainerView.swift (in target 'StepFlow' from project 'Demo')",
             "Compiling StepContainerView.swift",
             "** BUILD FAILED **",
             "",
             "note: Removed stale file '/x/build'",
             "[#DeprecatedDeclaration]: \
-             <https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration>",
+            <https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration>",
             "Test Case '-[SumTests.SumXCTests testAdds]' passed (0.001 seconds).",
         ] {
             assert!(!Xcode.continues("", no), "{no}");
@@ -674,7 +674,7 @@ mod tests {
             "   |     ^^^^^^^^^^",
             "   |",
             "   = note: `AuthorizationError` has a derived impl for the trait `Debug`, but this is \
-             intentionally ignored during dead code analysis",
+            intentionally ignored during dead code analysis",
             "   = help: remove it",
             "",
             "warning: `rest` (lib) generated 1 warning",
@@ -702,7 +702,7 @@ mod tests {
         "macro expansion @Test:9:11: warning: unused",
         "/x/SumTests.swift:10: error: -[SumTests.SumXCTests testFails] :",
         "[x] xcodebuild: error: The workspace named \"Demo\" does not contain a scheme named \
-         \"Demo-Dev\".",
+        \"Demo-Dev\".",
         "error: could not compile `rest` (lib) due to 1 previous error",
         "2026-10-29 16:04:10.946737+0100 Demo_Dev[41709:12037739] [system] INFO: nav",
     ];
@@ -733,7 +733,7 @@ mod tests {
         );
         is(
             "/Users/dev/a/SettingsClientTests.swift:12:28: error: 'Cache' requires the types \
-             'String' a",
+            'String' a",
             "error",
             "/Users/dev/a/SettingsClientTests.swift",
             12,
@@ -742,7 +742,7 @@ mod tests {
         );
         is(
             "/x/ApplyAPIKey.swift:24:46: warning: Empty String Violation: Prefer checking \
-             `isEmpty` over comparing `string` to an empty string literal (empty_string)",
+            `isEmpty` over comparing `string` to an empty string literal (empty_string)",
             "lint",
             "/x/ApplyAPIKey.swift",
             24,
@@ -759,7 +759,7 @@ mod tests {
         );
         is(
             "[!]  DemoSupport/TimelineManager.swift:94:33: 'difficulty' is deprecated: will be \
-             removed in future [#DeprecatedDeclaration]",
+            removed in future [#DeprecatedDeclaration]",
             "warning",
             "DemoSupport/TimelineManager.swift",
             94,
@@ -767,7 +767,7 @@ mod tests {
             Some("DeprecatedDeclaration"),
         );
         let never = "/x/A.swift:3:9: warning: variable 'x' was never mutated; consider changing \
-                     to 'let' constant [#VariableNeverMutated]";
+                    to 'let' constant [#VariableNeverMutated]";
         is(never, "warning", "/x/A.swift", 3, 9, Some("VariableNeverMutated"));
         assert_eq!(
             diagnostic(never).unwrap()["message"],
@@ -776,7 +776,7 @@ mod tests {
         );
         is(
             "[!]  /x/SpeechService.swift:132:20: Todo Violation: TODOs should be resolved \
-             (Propagate error in…)",
+            (Propagate error in…)",
             "lint",
             "/x/SpeechService.swift",
             132,
@@ -784,7 +784,7 @@ mod tests {
             None,
         );
         let rustc = "warning: struct `PremiumAuthentication` is never constructed\n  --> \
-                     crates/rest/src/security.rs:45:12\n   |\n45 | struct PremiumAuthentication;";
+                    crates/rest/src/security.rs:45:12\n   |\n45 | struct PremiumAuthentication;";
         is(rustc, "warning", "crates/rest/src/security.rs", 45, 12, None);
         assert_eq!(
             diagnostic(rustc).unwrap()["message"],
@@ -822,12 +822,12 @@ mod tests {
             "    not ok 1 - sub fails",
             "test bad ... FAILED",
             "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; \
-             finished in 0.00s",
+            finished in 0.00s",
             "FAILED tests/test_x.py::test_bad - assert 1 == 2",
             "========================= 1 failed, 1 passed in 0.02s ==========================",
             "\x1b[31mFAILED\x1b[0m tests/test_x.py::\x1b[1mtest_bad\x1b[0m - assert 1 == 2",
             "\x1b[31m======================== \x1b[31m\x1b[1m1 failed\x1b[0m, \x1b[32m1 \
-             passed\x1b[0m\x1b[31m in 0.03s\x1b[0m\x1b[31m ========================\x1b[0m",
+            passed\x1b[0m\x1b[31m in 0.03s\x1b[0m\x1b[31m ========================\x1b[0m",
             "--- FAIL: TestBad (0.00s)",
             "    --- FAIL: TestBad/sub (0.00s)",
             "FAIL\texample.com/gop\t0.227s",
@@ -835,7 +835,7 @@ mod tests {
             // xcodebuild 27 test-without-building, macOS destination (more in
             // xcodebuild-test-fail.txt).
             "􀢄 Test failsSwiftTesting() recorded an issue at SumTests.swift:6:34: Expectation \
-             failed: Sum.add(1, 2) == 4",
+            failed: Sum.add(1, 2) == 4",
             "** TEST EXECUTE FAILED **",
         ];
         // From the brief or memory: jest, vitest, xcodebuild's `test` action.
@@ -867,7 +867,7 @@ mod tests {
                 "error: unable to attach DB: error: accessing build database ",
                 r#""/d/XCBuildData/build.db": "#,
                 "database is locked Possibly there are two concurrent builds running in the same \
-                 filesystem location."
+                filesystem location."
             ),
         ];
         for l in locks {

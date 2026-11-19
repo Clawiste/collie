@@ -4,7 +4,10 @@ use super::state::inside;
 use super::{Act, App, Focus, TreeRow};
 use crate::daemon::now_ms;
 use crate::request_with;
-use ratatui::prelude::*;
+use ratatui_core::layout::Rect;
+use ratatui_core::style::Stylize as _;
+use ratatui_core::terminal::Frame;
+use ratatui_core::text::{Line, Span};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::Path;
@@ -303,8 +306,7 @@ fn problem_detail(
     k: usize,
     lines: &mut Vec<(Line<'static>, Option<Line<'static>>, usize)>,
 ) {
-    for l in wrap(Line::from(text_form(text(&p["message"]))), width.saturating_sub(6)) {
-        let mut l = l;
+    for mut l in wrap(Line::from(text_form(text(&p["message"]))), width.saturating_sub(6)) {
         l.spans.insert(0, "      ".into());
         lines.push((l, None, k));
     }

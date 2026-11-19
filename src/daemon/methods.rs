@@ -2,15 +2,13 @@ use super::history::{follow, history, read_logs};
 use super::leases::{acquire, release};
 use super::problems::problems;
 use super::remote_copy::prune_dir;
-use super::remote_watch::end_forward;
 use super::results::tests;
 use super::run::{run, run_exec};
-use super::sim_devices::drain_retirements;
 use super::sim_templates::template;
 use super::sims::{set_sim, sims, targets};
 use super::stop::stop_where;
 use super::wait::wait;
-use super::{Coded, D, VERSION, coded, home, newest, now_ms, select, socket_path, toplevel};
+use super::{Coded, D, VERSION, coded, home, newest, now_ms, select, toplevel};
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -18,7 +16,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::OwnedWriteHalf;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 
 pub(super) async fn send(w: &mut OwnedWriteHalf, v: &Value) -> Result<()> {
     Ok(w.write_all(format!("{v}\n").as_bytes()).await?)
@@ -129,7 +127,7 @@ async fn call(d: &D, method: &str, p: &Value) -> Result<Value> {
     }
 }
 
-pub(super) async fn conn(d: D, stream: UnixStream) {
+pub(super) async fn conn(d: D, stream: UnixStream, stop: mpsc::Sender<()>) {
     let (reader, mut w) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
     while let Ok(Some(line)) = lines.next_line().await {
@@ -160,12 +158,8 @@ pub(super) async fn conn(d: D, stream: UnixStream) {
             return;
         }
         if m == "daemon.stop" {
-            end_forward();
-            // Unlinked first, so no new client reaches this daemon during the drain and starts a
-            // process it would orphan.
-            drop(std::fs::remove_file(socket_path()));
-            drain_retirements(&d).await;
-            std::process::exit(0);
+            stop.send(()).await.unwrap_or_default();
+            return;
         }
     }
 }

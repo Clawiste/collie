@@ -5,8 +5,8 @@ use crate::eco::Target;
 use crate::logs::Record;
 use crate::{request, request_with};
 use anyhow::Result;
-use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture};
-use ratatui::crossterm::execute;
+use ratatui_crossterm::crossterm::event::{DisableMouseCapture, EnableMouseCapture};
+use ratatui_crossterm::crossterm::execute;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -342,12 +342,12 @@ impl App {
             }
         }
         drop(execute!(std::io::stdout(), DisableMouseCapture));
-        ratatui::restore();
+        super::restore();
         let ran = std::process::Command::new("sh")
             .args(["-c", r#"$EDITOR +"$1" "$2""#, "sh", &line.to_string(), path])
             .current_dir(&root)
             .status();
-        drop(ratatui::init());
+        drop(super::enter());
         drop(execute!(std::io::stdout(), EnableMouseCapture));
         drop(self.tx.send(json!({"event": "redraw"})));
         if let Err(e) = ran {

@@ -27,7 +27,7 @@ pub(crate) fn parse_cursor(c: &str) -> Result<(String, u64)> {
         .and_then(|(p, off)| Some((p.to_owned(), off.parse().ok()?)));
     parsed.ok_or_else(|| {
         let grammar = "expected <process id>@<byte offset>, as --mark or a previous logs call \
-                       prints it; logs --all reads a whole run";
+                    prints it; logs --all reads a whole run";
         crate::daemon::coded("bad_request", format!("malformed cursor {c:?}: {grammar}"))
     })
 }
@@ -45,7 +45,13 @@ impl LogFile {
 
     /// Returns the offset just past the written record.
     pub(crate) fn append(&mut self, rec: &Record) -> u64 {
-        let mut line = serde_json::to_vec(rec).expect("record serializes");
+        let mut line = match serde_json::to_vec(rec) {
+            Ok(line) => line,
+            Err(e) => {
+                crate::daemon::elog!("collie: not logging a record ({e}): {}", rec.line);
+                return self.len;
+            }
+        };
         line.push(b'\n');
         if self.file.write_all(&line).is_ok() {
             self.len += u64::try_from(line.len()).unwrap_or(u64::MAX);

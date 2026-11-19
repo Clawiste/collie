@@ -20,8 +20,9 @@ async fn read_output(
     watch: bool,
 ) -> (std::io::Result<ExitStatus>, Option<u64>, bool) {
     let Sink { d, id, log, .. } = sink;
-    let (mut stdout, mut stderr) =
-        (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
+    let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        return (Err(std::io::Error::other("its output isn't piped")), None, false);
+    };
     let cut = tokio::sync::Notify::new();
     let (status, both, held) = {
         let pumps = async {

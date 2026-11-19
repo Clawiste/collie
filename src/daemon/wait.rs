@@ -30,7 +30,7 @@ fn timeout_error(d: &D, id: &str, p: &Proc) -> anyhow::Error {
             "timeout",
             format!(
                 "{id} still {} on {on} ({elapsed} elapsed{still_quiet}, last: {last}); it keeps \
-                 running: wait again",
+                running: wait again",
                 state.as_str().unwrap_or_default()
             ),
         );
@@ -48,7 +48,7 @@ fn timeout_error(d: &D, id: &str, p: &Proc) -> anyhow::Error {
             "timeout",
             format!(
                 "{id} still queued for a build slot ({why}; {elapsed} elapsed); it keeps \
-                 running: wait again"
+                running: wait again"
             ),
         );
     }
@@ -62,7 +62,7 @@ fn timeout_error(d: &D, id: &str, p: &Proc) -> anyhow::Error {
             "timeout",
             format!(
                 "{id} still queued for {} behind {behind} ({elapsed} elapsed); it keeps running: \
-                 wait again",
+                wait again",
                 dev.name
             ),
         );
@@ -71,7 +71,7 @@ fn timeout_error(d: &D, id: &str, p: &Proc) -> anyhow::Error {
         "timeout",
         format!(
             "{id} still {} ({elapsed} elapsed{still_quiet}, last: {last}); it keeps running: wait \
-             again",
+            again",
             state.as_str().unwrap_or_default()
         ),
     )

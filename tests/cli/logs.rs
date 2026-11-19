@@ -77,8 +77,8 @@ fn a_cargo_execs_progress_bar_stays_out_of_its_log_and_history() {
     let d = Daemon::new("cargo-bar");
     let fake_cargo = d.0.join("cargo");
     let script = "#!/bin/sh\n[ \"$CARGO_TERM_PROGRESS_WHEN\" = always ] || exit 9\n\
-                  printf '    Building [==>  ] 3/9: a\\r   Compiling x v1.0\
-                  \\n    Building [===> ] 4/9: b\\r' >&2\n";
+                printf '    Building [==>  ] 3/9: a\\r   Compiling x v1.0\
+                \\n    Building [===> ] 4/9: b\\r' >&2\n";
     std::fs::write(&fake_cargo, script).unwrap();
     std::fs::set_permissions(&fake_cargo, std::os::unix::fs::PermissionsExt::from_mode(0o755))
         .unwrap();

@@ -24,8 +24,8 @@ fn pair(name: &str) -> (Daemon, Daemon) {
     let (sock, work, mirror) = (b.0.join("collie.sock"), a.0.join("work"), b.0.join("mirror"));
     let cfg = format!(
         "[builds]\nmax = 1\n\n\
-         [remote]\nsocket = {sock:?}\n\n\
-         [remote.paths]\n{work:?} = {mirror:?}\n"
+        [remote]\nsocket = {sock:?}\n\n\
+        [remote.paths]\n{work:?} = {mirror:?}\n"
     );
     std::fs::write(a.0.join("config.toml"), cfg).unwrap();
     let (ok, v) = b.collie("t:b", &["status"]);
