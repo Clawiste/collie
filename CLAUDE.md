@@ -9,8 +9,8 @@
   file (`leases`, `run`, `sims`, `problems`, `results`, `remote`, …); `Proc`/`State`/`Daemon` and
   their fields stay in `src/daemon.rs`.
 - TUI: a view (sidebar tab, pane) is one file in `src/tui/` holding its `draw_*` and the `impl App`
-  methods that build its rows; key/mouse/`act` stay in `tui/input.rs`; `App`'s fields stay in
-  `src/tui.rs`.
+  methods that build its rows; key and mouse handling stay in `tui/input.rs`, `act` and its
+  sub-dispatchers in `tui/act.rs`; `App`'s fields stay in `src/tui.rs`.
 - CLI: `src/main.rs` keeps `main`, the clap definitions, the dispatch and the daemon client; each
   `cmd_*` and its text output go in `src/cli/<topic>.rs`, shared output (`print`) in `src/cli.rs`.
 - Tests live in `#[cfg(test)] mod tests` of the file they test; helpers shared across files go in
