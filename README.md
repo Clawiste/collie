@@ -10,7 +10,7 @@ simulators and devices.
 ```bash
 collie targets
 collie run web                                  # build, call dibs on a port, launch
-collie wait --until port-open web
+collie wait --until port-open --timeout 60000 web
 cursor=$(collie logs --mark web)
 curl localhost:3000/health
 collie logs --since "$cursor" --level warn      # only what happened since, only what matters
@@ -148,6 +148,7 @@ from cargo, node:test, pytest and go test are `error` records.
 ### Waiting
 
 ```sh
+# alternatives: one per call, each within 540000 ms, under the 600 s cap of an agent's Bash call
 collie wait --until built     --timeout 300000 api
 collie wait --until port-open --timeout 60000  api
 collie wait --timeout 540000 test lint              # until each ends
@@ -155,8 +156,8 @@ collie run --wait test                              # start, wait, print a verdi
 ```
 
 `wait --timeout` only stops *waiting*; `run/exec --timeout` is a kill limit on the process itself.
-`run/exec --wait[=MS]` exits 0 when the process is ok, ready or launched, 1 when it failed, and
-124 when it still runs after MS (default 540000).
+`run/exec --wait[=MS]` exits 0 when the process is ok, ready or launched, 1 when it failed, was
+stopped or ended before it was ready, and 124 when it still runs after MS (default 540000).
 
 ### Tests
 
@@ -294,7 +295,7 @@ Every request carries a **holder**:
 
 - In herdr, your pane. Closing it stops and releases everything you started.
 - In Claude Code, your session (`claude:<session id>`), shared by its subagents.
-- Otherwise `COLLIE_HOLDER`, or the calling shell.
+- Otherwise the calling shell. Outside herdr, `COLLIE_HOLDER` overrides the session or shell.
 
 Dibs last until released or their 2h TTL, and a build dib until its process exits; processes run
 until stopped. `--take` stops another holder's process and takes the target over, so use it only on

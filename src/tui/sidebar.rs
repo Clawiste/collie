@@ -2,10 +2,10 @@ use super::draw::{chip, progress_text};
 use super::fmt::{ago, level_style, text};
 use super::state::inside;
 use super::{Act, App, Focus, TABS};
-use crate::daemon::{now_ms, who};
+use crate::daemon::{now_ms, quiet, who};
 use crate::eco::Level;
 use ratatui::prelude::*;
-use ratatui::widgets::Block;
+use ratatui::widgets::{Block, Paragraph, Wrap};
 use serde_json::Value;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -66,6 +66,12 @@ impl App {
             }
             if p["kind"] == "exec" {
                 spans.push(" (exec)".dim());
+            }
+            if p["scope"] == "build-only" {
+                spans.push(" (build only)".dim());
+            }
+            if let Some(q) = quiet_text(p, now) {
+                spans.push(format!(" {q}").yellow());
             }
             if text(&p["holder"]) != me {
                 spans.push(format!(" {}", who(text(&p["holder"]), p["agent"].as_str())).dim());
@@ -175,9 +181,14 @@ impl App {
         }
     }
 
-    /// This worktree's targets; the window follows the selection.
+    /// This worktree's targets; the window follows the selection. Without any, why.
     fn draw_targets(&mut self, f: &mut Frame<'_>, inner: Rect) {
         let h = usize::from(inner.height);
+        if self.items.is_empty() {
+            let why = Paragraph::new(format!(" {}", self.no_targets)).wrap(Wrap { trim: false });
+            f.render_widget(why.dim(), inner);
+            return;
+        }
         let first = (self.sel + 1).saturating_sub(h);
         for i in (first..self.items.len()).take(h) {
             let row = Rect::new(
@@ -239,6 +250,8 @@ impl App {
             spans.extend(run_badge(r, now));
             if r["scope"] == "some-tests" {
                 spans.push(" (only)".dim());
+            } else if r["scope"] == "build-only" {
+                spans.push(" (build only)".dim());
             }
             let here = inside(&self.root, dir);
             if !here {
@@ -428,6 +441,31 @@ pub(super) fn badge(p: &Value) -> Span<'static> {
     }
 }
 
+/// `quiet 12m` while process `p` has had no output for long enough, by `daemon::quiet`'s rule, at
+/// `now`; None otherwise.
+pub(crate) fn quiet_text(p: &Value, now: u64) -> Option<String> {
+    let since = p["since"].as_u64().unwrap_or(now);
+    let silent = now.saturating_sub(p["output_at"].as_u64().unwrap_or(since));
+    quiet(text(&p["state"]), text(&p["kind"]), silent).then(|| format!("quiet {}", ago(silent)))
+}
+
+/// What the targets tab says when `targets` found none in `dir`, `err` being what it answered
+/// with instead (empty for nothing): that error, else a Tuist manifest still to generate.
+pub(super) fn no_targets(dir: &Path, err: &str) -> String {
+    if !err.is_empty() {
+        return format!("no targets found in {}: {err}", dir.display());
+    }
+    let xcode = |e: std::fs::DirEntry| {
+        e.path().extension().is_some_and(|x| x == "xcodeproj" || x == "xcworkspace")
+    };
+    let generated = std::fs::read_dir(dir).into_iter().flatten().flatten().any(xcode);
+    let manifests = ["Workspace.swift", "Project.swift"];
+    match manifests.into_iter().find(|m| dir.join(m).is_file()) {
+        Some(m) if !generated => format!("{m} found, run `tuist generate`"),
+        _ => format!("no targets found in {}", dir.display()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -441,6 +479,68 @@ mod tests {
         assert_eq!(window(&header, 5, 3), 3, "the last item, with its header above it");
         assert_eq!(window(&header, 4, 3), 2, "c's header stays: b, header, c");
         assert_eq!(window(&header, 4, 1), 4, "one row: only the selection");
+    }
+
+    #[test]
+    fn a_silent_build_or_test_run_says_how_long_it_has_been_quiet() {
+        let min = 60_000;
+        let p = |state: &str, kind: &str, at: Option<u64>| {
+            json!({
+                "state": state, "kind": kind, "since": 0, "output_at": at
+            })
+        };
+        assert_eq!(
+            quiet_text(&p("building", "app", Some(min)), 13 * min).as_deref(),
+            Some("quiet 12m")
+        );
+        assert_eq!(
+            quiet_text(&p("running", "test", None), 5 * min).as_deref(),
+            Some("quiet 5m"),
+            "no output yet counts from the start"
+        );
+        assert_eq!(quiet_text(&p("running", "test", Some(min)), 5 * min), None, "4m is not yet");
+        assert_eq!(quiet_text(&p("running", "app", Some(0)), 60 * min), None, "an app may idle");
+        assert_eq!(quiet_text(&p("exited", "test", Some(0)), 60 * min), None);
+    }
+
+    #[test]
+    fn a_running_row_shows_a_build_only_run_and_its_quiet_time() {
+        let mut app = App::new(std::sync::mpsc::channel().0, "/w".into());
+        let (min, now) = (60_000, now_ms());
+        app.running = vec![(
+            "yours",
+            json!({
+                "id": "1", "target": "app", "dir": "/w", "kind": "app", "state": "building",
+                "scope": "build-only", "holder": crate::holder(), "since": now - 13 * min,
+                "output_at": now - 12 * min - 1000
+            }),
+        )];
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(60, 3)).unwrap();
+        term.draw(|f| app.draw_running(f, f.area())).unwrap();
+        let row: String = (0..60).map(|x| term.backend().buffer()[(x, 1)].symbol()).collect();
+        assert!(row.contains("app [building] (build only) quiet 12m 13m"), "{row}");
+    }
+
+    #[test]
+    fn an_empty_target_list_says_why() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp/no-targets");
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shown = dir.display();
+        assert_eq!(no_targets(&dir, ""), format!("no targets found in {shown}"));
+        std::fs::write(dir.join("Project.swift"), "").unwrap();
+        assert_eq!(no_targets(&dir, ""), "Project.swift found, run `tuist generate`");
+        assert_eq!(
+            no_targets(&dir, "collie.toml: bad"),
+            format!("no targets found in {shown}: collie.toml: bad"),
+            "the error detection gave comes first"
+        );
+        std::fs::create_dir_all(dir.join("App.xcworkspace")).unwrap();
+        assert_eq!(
+            no_targets(&dir, ""),
+            format!("no targets found in {shown}"),
+            "generated, but without schemes"
+        );
     }
 
     #[test]

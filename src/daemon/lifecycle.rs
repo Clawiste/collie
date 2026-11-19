@@ -330,3 +330,17 @@ async fn time_out(d: D, id: String, limit: Duration, mut ended: oneshot::Receive
         kill_group(pid).await;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_tests_have_a_kill_limit_by_default() {
+        let ms = |ms| Some(Duration::from_millis(ms));
+        assert_eq!(run_limit("test", None), ms(30 * 60 * 1000), "tests default to 30 min");
+        assert_eq!(run_limit("test", Some(0)), None, "0 turns it off");
+        assert_eq!(run_limit("bin", None), None, "other kinds have none");
+        assert_eq!(run_limit("exec", Some(500)), ms(500));
+    }
+}

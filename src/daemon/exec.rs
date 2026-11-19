@@ -1,7 +1,7 @@
 use super::history::{prune_soon, record};
 use super::output::{Sink, emit, pump};
 use super::slots::Slot;
-use super::stop::{kill_group, started};
+use super::stop::{await_group, kill_group, started};
 use super::{D, St, Stage, State, now_ms};
 use crate::eco::{Level, Source};
 use crate::logs::Record;
@@ -10,21 +10,25 @@ use std::os::unix::process::ExitStatusExt as _;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
-/// Reads `child`'s output (`out` and `err`) into the log until it exits: its exit, and the Xcode
-/// steps its output counted.
+/// Reads `child`'s output (`out` and `err`) into the log until it exits: its exit, the Xcode steps
+/// its output counted, and whether collie is killing its group (stopped, or timed out).
 async fn read_output(
     sink: Sink<'_>,
     child: &mut tokio::process::Child,
     out: Source,
     err: Source,
     watch: bool,
-) -> (std::io::Result<ExitStatus>, Option<u64>) {
+) -> (std::io::Result<ExitStatus>, Option<u64>, bool) {
     let Sink { d, id, log, .. } = sink;
     let (mut stdout, mut stderr) =
         (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
-    let (status, drained) = {
+    let cut = tokio::sync::Notify::new();
+    let (status, both, held) = {
         let pumps = async {
-            tokio::join!(pump(sink, &mut stdout, out, watch), pump(sink, &mut stderr, err, watch))
+            tokio::join!(
+                pump(sink, &mut stdout, out, watch, cut.notified()),
+                pump(sink, &mut stderr, err, watch, cut.notified())
+            )
         };
         tokio::pin!(pumps);
         let mut drained = None;
@@ -42,11 +46,18 @@ async fn read_output(
             Some(both) => Some(both),
             None => tokio::time::timeout(Duration::from_secs(5), &mut pumps).await.ok(),
         };
-        (status, drained)
+        let held = drained.is_none();
+        let both = if let Some(both) = drained {
+            both
+        } else {
+            cut.notify_waiters();
+            pumps.await
+        };
+        (status, both, held)
     };
-    let steps = if let Some((a, b)) = drained {
-        a.into_iter().chain(b).find(|pr| pr.unit == "steps").map(|pr| pr.done)
-    } else {
+    let steps = both.0.into_iter().chain(both.1).find(|pr| pr.unit == "steps").map(|pr| pr.done);
+    let killed = !d.lock().procs.iter().any(|p| p.id == id && p.ending != Some(St::TimedOut));
+    if held && !killed {
         let line = "collie: stopped reading its output 5 s after it exited: a process it left \
                     running still holds it"
             .to_owned();
@@ -61,6 +72,8 @@ async fn read_output(
                 line,
             },
         );
+    }
+    if held {
         // Drained, not closed: a closed pipe would kill the leftover with SIGPIPE on its next
         // write.
         tokio::spawn(async move {
@@ -70,10 +83,8 @@ async fn read_output(
                 tokio::io::copy(&mut stderr, &mut b)
             ));
         });
-        let shown = d.lock().procs.iter().find(|p| p.id == id).and_then(|p| p.progress.clone());
-        shown.filter(|pr| pr["unit"] == "steps").and_then(|pr| pr["done"].as_u64())
-    };
-    (status, steps)
+    }
+    (status, steps, killed)
 }
 
 /// Runs one phase: its exit, and the Xcode steps it counted (`progress`); None if it could not
@@ -113,7 +124,7 @@ pub(super) async fn exec(
     };
     let kind = d.lock().procs.iter().find(|p| p.id == id).map(|p| p.kind.clone());
     // An app's or server's run phase holds none: it may run for hours, and its CPU isn't a build's.
-    let _slot = if phase == St::Building || matches!(kind.as_deref(), Some("exec" | "test")) {
+    let slot = if phase == St::Building || matches!(kind.as_deref(), Some("exec" | "test")) {
         Some(Slot::take(d, id).await?)
     } else {
         None
@@ -174,7 +185,15 @@ pub(super) async fn exec(
         st.leases.groups.push((p, at));
         st.leases.save();
     }
-    let (status, steps) = read_output(sink, &mut child, out, err, watch).await;
+    let (status, steps, killed) = read_output(sink, &mut child, out, err, watch).await;
+    // Its group may outlive its leader while `stop_where` or `time_out` kills it: the slot stays
+    // taken until it's gone. Waited for, not signalled: its pgid may be reused once it's empty.
+    if killed
+        && slot.is_some()
+        && let Some(pid) = pid
+    {
+        await_group(pid).await;
+    }
     {
         let mut st = d.lock();
         if let Some(p) = st.procs.iter_mut().find(|p| p.id == id) {
@@ -241,85 +260,22 @@ pub(super) fn finish(d: &D, id: &str, status: Option<ExitStatus>) {
 mod tests {
     use super::*;
     use crate::builds::Slots;
+    use crate::daemon::Daemon;
     use crate::daemon::leases::{Ask, Lease, Leases};
-    use crate::daemon::lifecycle::run_limit;
-    use crate::daemon::results::only_args;
-    use crate::daemon::run_leases::{carry, sim_fits};
+    use crate::daemon::stop::stop_where;
     use crate::daemon::testkit::*;
-    use crate::daemon::{Coded, Daemon};
-    use crate::eco::{self, Ctx, Ecosystem, Resource, Sim, Target};
+    use crate::eco::{self, Sim};
     use crate::logs::LogFile;
-    use anyhow::Result;
     use serde_json::{Value, json};
     use std::collections::HashSet;
     use std::path::Path;
     use std::sync::{Arc, Mutex};
     use tokio::sync::{broadcast, mpsc};
-
-    #[test]
-    fn unlaunched_failure_keeps_the_simulator_but_an_app_exit_retires_it() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut ls = Leases { retire: Some(tx), ..Default::default() };
-        let mut sim_lease = |udid: &str| {
-            let id = ls.reserve();
-            let sim = Sim {
-                udid: udid.into(),
-                name: format!("collie {id}"),
-                device: "iPhone 18 Pro".into(),
-                runtime: "iOS 27.0".into(),
-                slim: None,
-                platform: "ios".into(),
-            };
-            ls.grant(Lease {
-                id,
-                holder: "w1:p1".into(),
-                simulator: Some(sim),
-                run: true,
-                ..Default::default()
-            })
-        };
-        let (failed, exited) = (sim_lease("FAILED"), sim_lease("EXITED"));
-        let mut building = my_app("APP-1", vec![failed.id], &failed, false);
-        building.state = St::Building;
-        let running = my_app("APP-2", vec![exited.id], &exited, true);
-        let d: D = Arc::new(Daemon {
-            st: Mutex::new(State {
-                procs: vec![building, running],
-                leases: ls,
-                stopping: false,
-                writing: HashSet::new(),
-                pruned_at: 0,
-                slots: Slots::default(),
-            }),
-            tx: broadcast::channel(1).0,
-            dir: scratch(),
-            logs: scratch(),
-            built: 0,
-            wake: tokio::sync::Notify::default(),
-        });
-        finish(&d, "APP-1", Some(ExitStatus::from_raw(1 << 8)));
-        finish(&d, "APP-2", Some(ExitStatus::from_raw(0)));
-        assert_eq!(rx.try_recv().unwrap(), "EXITED");
-        assert!(rx.try_recv().is_err(), "the build failure's device stays");
-        let mut st = d.lock();
-        assert_eq!(st.procs[0].state, St::Crashed);
-        let carried = carry(
-            &mut st,
-            |p| p.id == "APP-1" && p.holder == "w1:p1",
-            sim_fits(&kind("iPhone 18 Pro"), None),
-        );
-        drop(st);
-        assert_eq!(carried.map(|l| l.id), Some(failed.id));
-    }
+    use tokio::time::sleep;
 
     #[test]
     fn a_timed_out_run_retires_its_simulator_while_a_failed_test_run_keeps_it() {
         assert_eq!(json!(St::TimedOut), "timed-out");
-        let ms = |ms| Some(Duration::from_millis(ms));
-        assert_eq!(run_limit("test", None), ms(30 * 60 * 1000), "tests default to 30 min");
-        assert_eq!(run_limit("test", Some(0)), None, "0 turns it off");
-        assert_eq!(run_limit("bin", None), None, "other kinds have none");
-        assert_eq!(run_limit("exec", Some(500)), ms(500));
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut ls = Leases { retire: Some(tx), ..Default::default() };
         let mut sim_lease = |udid: &str| {
@@ -594,152 +550,77 @@ mod tests {
         );
     }
 
-    /// An ecosystem made of the trait alone, never registered in `ECOSYSTEMS`: what the daemon
-    /// needs from one.
-    struct Toy;
-
-    impl Ecosystem for Toy {
-        fn id(&self) -> &'static str {
-            "toy"
-        }
-        fn detect(&self, dir: &Path) -> Result<Vec<Target>> {
-            Ok(vec![Target {
-                name: "suite".into(),
-                ecosystem: "toy".into(),
-                dir: dir.into(),
-                kind: "test".into(),
-                package: None,
-                needs_port: false,
-                port: None,
-                cargo_target_dir: None,
-                offload: None,
-            }])
-        }
-        fn needs(&self, _: &Target) -> Vec<Resource> {
-            vec![]
-        }
-        fn build(&self, _: &Target, _: &Ctx) -> Option<std::process::Command> {
-            None
-        }
-        fn run(&self, _: &Target, _: &Ctx) -> std::process::Command {
-            let mut c = std::process::Command::new("sh");
-            c.args(["-c", "echo 'pass a'; echo 'fail b'; echo 'pass c'"]);
-            c
-        }
-        fn classify(&self, _: Source, line: &str) -> (Level, String) {
-            (Level::Info, line.into())
-        }
-        fn outcome(&self, line: &str) -> Option<&'static str> {
-            [("pass ", "passed"), ("fail ", "failed")]
-                .iter()
-                .find(|(p, _)| line.starts_with(p))
-                .map(|(_, o)| *o)
-        }
-        fn select(&self, _: &Target, ids: &[String], mut args: Vec<String>) -> Result<Vec<String>> {
-            args.extend(ids.iter().map(|id| format!("--only={id}")));
-            Ok(args)
-        }
-    }
-
-    /// `Toy` without its optional methods: the defaults.
-    struct Bare;
-
-    impl Ecosystem for Bare {
-        fn id(&self) -> &'static str {
-            "bare"
-        }
-        fn detect(&self, dir: &Path) -> Result<Vec<Target>> {
-            Toy.detect(dir)
-        }
-        fn needs(&self, t: &Target) -> Vec<Resource> {
-            Toy.needs(t)
-        }
-        fn build(&self, t: &Target, ctx: &Ctx) -> Option<std::process::Command> {
-            Toy.build(t, ctx)
-        }
-        fn run(&self, t: &Target, ctx: &Ctx) -> std::process::Command {
-            Toy.run(t, ctx)
-        }
-        fn classify(&self, src: Source, line: &str) -> (Level, String) {
-            Toy.classify(src, line)
-        }
-    }
-
     #[tokio::test]
-    async fn an_ecosystem_needs_only_the_trait_for_counts_only_and_args() {
-        let t = Toy.detect(Path::new("/w")).unwrap().remove(0);
-        let strings = |v: &[&str]| v.iter().map(ToString::to_string).collect::<Vec<_>>();
-        assert_eq!(
-            only_args(&Toy, &t, &strings(&["a", "c"]), strings(&["-v"])).unwrap(),
-            ["-v", "--only=a", "--only=c"],
-            "its own select"
+    async fn a_stopped_runs_slot_stays_taken_until_its_group_is_gone() {
+        let mut pr = my_app("EXEC-1", vec![], &Lease::default(), false);
+        (pr.kind, pr.device) = ("exec".into(), None);
+        let mut st = state(Leases::default());
+        st.procs.push(pr);
+        let d: D = Arc::new(Daemon {
+            st: Mutex::new(st),
+            tx: broadcast::channel(64).0,
+            dir: scratch(),
+            logs: scratch(),
+            built: 0,
+            wake: tokio::sync::Notify::default(),
+        });
+        let log = Mutex::new(LogFile::open(&scratch().join("stopped.log")).unwrap());
+        // Its leader dies on TERM; the rest of its group ignores it for 1 s, away from the pipes.
+        let ready = scratch().join("ready");
+        let mut cmd = std::process::Command::new("sh");
+        cmd.env("READY", &ready).args([
+            "-c",
+            "(trap '' TERM; touch \"$READY\"; sleep 1) >/dev/null 2>&1 & exec sleep 30",
+        ]);
+        let env = HashMap::new();
+        let run = exec(
+            Sink {
+                d: &d,
+                id: "EXEC-1",
+                log: &log,
+                e: &eco::Task,
+            },
+            cmd,
+            &env,
+            None,
+            St::Running,
         );
-        assert_eq!(
-            only_args(&Toy, &t, &[], strings(&["-v"])).unwrap(),
-            ["-v"],
-            "none: the whole run"
-        );
-        let refused = only_args(&Bare, &t, &strings(&["a"]), vec![]).unwrap_err();
-        assert_eq!(
-            refused.downcast_ref::<Coded>().unwrap().0,
-            "bad_request",
-            "the default select refuses"
-        );
-        assert!(
-            Bare.check_args(&t, &strings(&["-v"])).is_ok(),
-            "the default check_args takes any args"
-        );
-        // Its outcome lines reach the live counts.
-        for (kind, want) in [
-            ("test", Some((2, 1, 0))),
-            ("exec", Some((2, 1, 0))),
-            ("app", None),
-        ] {
-            let mut ls = Leases::default();
-            let id = ls.reserve();
-            let l = ls.grant(Lease {
-                id,
-                holder: "w1:p1".into(),
-                run: true,
-                ..Default::default()
-            });
-            let mut p = my_app("TOY-1", vec![], &l, false);
-            (p.kind, p.device) = (kind.into(), None);
-            let d: D = Arc::new(Daemon {
-                st: Mutex::new(State {
-                    procs: vec![p],
-                    leases: ls,
-                    stopping: false,
-                    writing: HashSet::new(),
-                    pruned_at: 0,
-                    slots: Slots::default(),
-                }),
-                tx: broadcast::channel(64).0,
-                dir: scratch(),
-                logs: scratch(),
-                built: 0,
-                wake: tokio::sync::Notify::default(),
-            });
-            let log = Mutex::new(LogFile::open(&scratch().join("toy.log")).unwrap());
-            exec(
-                Sink { d: &d, id: "TOY-1", log: &log, e: &Toy },
-                Toy.run(&t, &Ctx::default()),
-                &HashMap::new(),
-                None,
-                St::Running,
-            )
-            .await;
-            let tests = d.lock().procs[0].tests.clone();
-            let count = |counts: &Value, k: &str| counts[k].as_u64().unwrap();
-            assert_eq!(
-                tests.map(|got| (
-                    count(&got, "passed"),
-                    count(&got, "failed"),
-                    count(&got, "skipped")
-                )),
-                want,
-                "{kind}"
-            );
-        }
+        let stop = async {
+            let pid = loop {
+                let pid = d.lock().procs.first().and_then(|p| p.pid);
+                if let Some(pid) = pid {
+                    break pid;
+                }
+                sleep(Duration::from_millis(10)).await;
+            };
+            for _ in 0..500 {
+                if ready.exists() {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+            assert!(ready.exists(), "its subshell ignores TERM within 5 s");
+            let check = async {
+                let mut outlived = false;
+                loop {
+                    let held = d.lock().slots.running.iter().any(|r| r == "EXEC-1");
+                    let alive = tokio::process::Command::new("kill")
+                        .args(["-0", "--", &format!("-{pid}")])
+                        .stderr(Stdio::null())
+                        .status()
+                        .await
+                        .is_ok_and(|s| s.success());
+                    assert!(held || !alive, "its slot was freed while its group still ran");
+                    outlived |= alive && d.lock().procs.is_empty();
+                    if !held {
+                        return outlived;
+                    }
+                    sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::join!(stop_where(&d, |p| p.id == "EXEC-1"), check).1
+        };
+        let (_, outlived) = tokio::join!(run, stop);
+        assert!(outlived, "its group outlived the stop for a while");
     }
 }

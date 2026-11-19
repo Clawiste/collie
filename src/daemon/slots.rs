@@ -2,7 +2,7 @@ use super::herdr::agent_name;
 use super::leases::{Lease, Leases, TTL_MS, Waiter, drop_leases};
 use super::serve::background;
 use super::stop::{started, survivors};
-use super::{D, Proc, St, State, coded, now_ms};
+use super::{D, St, State, coded, now_ms};
 use crate::builds::{self, Slots, Usage};
 use anyhow::{Result, bail};
 use serde_json::Value;
@@ -259,23 +259,6 @@ pub(super) async fn build_dib(d: &D, p: &Value, holder: &str) -> Result<Lease> {
     turn.await
 }
 
-/// Frees the build slots of processes that no longer run (ended, or gone from `procs`): their ids.
-fn free_stuck(slots: &mut Slots, procs: &[Proc]) -> Vec<String> {
-    let stuck: Vec<String> = slots
-        .running
-        .iter()
-        .filter(|r| {
-            !r.starts_with("dibs:") && procs.iter().find(|p| p.id == **r).is_none_or(Proc::ended)
-        })
-        .cloned()
-        .collect();
-    slots.running.retain(|r| !stuck.contains(r));
-    for id in &stuck {
-        elog!("collie: freed the build slot of {id}, which no longer runs");
-    }
-    stuck
-}
-
 /// Every `builds::EVERY_MS`: each live process's usage, and the total with the build dibs' trees
 /// into the build-slot cap; build dibs whose pid exited are released. While the cap is lowered for
 /// pressure, every slot holder but one runs at background priority, so that one always runs at full
@@ -340,14 +323,10 @@ pub(super) async fn watch_builds(d: D) -> ! {
             for id in &left {
                 slots.leave(&format!("dibs:{id}"));
             }
-            let stuck = free_stuck(slots, procs);
             let before = (slots.cap, slots.slowed);
             slots.config_error = err;
             slots.step(knobs, total);
-            let live = !trees.is_empty()
-                || !left.is_empty()
-                || !stuck.is_empty()
-                || before != (slots.cap, slots.slowed);
+            let live = !trees.is_empty() || !left.is_empty() || before != (slots.cap, slots.slowed);
             // Every sample while slowed: compilers start all the time, and the oldest changes as
             // builds end.
             let prioritised = |r: &String| {

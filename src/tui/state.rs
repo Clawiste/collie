@@ -1,4 +1,5 @@
 use super::fmt::text;
+use super::sidebar::no_targets;
 use super::{App, Focus, Input, Item, SECTIONS, VIEW_CAP};
 use crate::eco::Target;
 use crate::logs::Record;
@@ -472,6 +473,12 @@ impl App {
                     std::thread::spawn(sims);
                 }
                 self.msg = text(&frame["msg"]).into();
+                self.no_targets = if self.local.is_empty() {
+                    let cwd = std::env::current_dir().unwrap_or_else(|_| self.root.clone());
+                    no_targets(&cwd, &self.msg)
+                } else {
+                    String::new()
+                };
                 // With `targets` because both come on (re)connect; runs ending later arrive in
                 // `status`.
                 if let Ok(v) = request_with("history", json!({}), false) {
@@ -483,7 +490,7 @@ impl App {
                 self.fetch_problems(false);
                 self.sync();
             }
-            Some("gone") => self.msg = "daemon gone — reconnecting…".into(),
+            Some("gone") => self.status = Value::Null,
             Some("problems") => {
                 self.fetching = false;
                 match frame["error"].as_str() {

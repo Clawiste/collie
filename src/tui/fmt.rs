@@ -6,11 +6,13 @@ pub(super) fn text(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
 }
 
+/// A span of `ms` in its two largest units, rounded down: `42s`, `12m`, `3h5m`, `9d20h`.
 pub(crate) fn ago(ms: u64) -> String {
     match ms / 1000 {
         s if s < 60 => format!("{s}s"),
         s if s < 3600 => format!("{}m", s / 60),
-        s => format!("{}h{}m", s / 3600, s / 60 % 60),
+        s if s < 86_400 => format!("{}h{}m", s / 3600, s / 60 % 60),
+        s => format!("{}d{}h", s / 86_400, s / 3600 % 24),
     }
 }
 
@@ -125,6 +127,18 @@ mod tests {
     use crate::tui::{App, Meta};
     use std::collections::BTreeSet;
     use std::sync::mpsc;
+
+    #[test]
+    fn ago_counts_days_past_a_day() {
+        let (min, hour, day) = (60_000, 3_600_000, 86_400_000);
+        assert_eq!(ago(59_999), "59s");
+        assert_eq!(ago(min), "1m");
+        assert_eq!(ago(hour - 1), "59m");
+        assert_eq!(ago(hour), "1h0m");
+        assert_eq!(ago(day - 1), "23h59m");
+        assert_eq!(ago(day), "1d0h");
+        assert_eq!(ago(236 * hour + 59 * min), "9d20h", "not 236h59m");
+    }
 
     #[test]
     fn clock_is_local_time_of_day() {

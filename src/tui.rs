@@ -12,10 +12,11 @@ use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod draw;
 mod fmt;
+mod help;
 mod input;
 mod log_view;
 mod problems;
@@ -27,8 +28,11 @@ use fmt::utc_offset;
 
 pub(crate) use draw::progress_text;
 pub(crate) use fmt::ago;
+pub(crate) use sidebar::quiet_text;
 
 const VIEW_CAP: usize = 5000;
+/// How long a message (`msg`) shows before it clears itself.
+const MSG_FOR: Duration = Duration::from_secs(4);
 /// Below this width the sidebar moves from a side column to a band on top.
 const WIDE: u16 = 100;
 /// Below this width the filter chips get their own line and buttons drop their words.
@@ -68,6 +72,8 @@ enum Input {
     Device,
     /// The metadata toggles are open.
     Meta,
+    /// The key help is open (`?`).
+    Help,
 }
 
 /// The running block, one of the `TABS`, or the logs.
@@ -239,6 +245,10 @@ struct App {
     source: Option<Source>,
     prompt: Option<Prompt>,
     msg: String,
+    /// `msg` as last drawn and when it first showed, so it clears `MSG_FOR` after.
+    msg_since: Option<(String, Instant)>,
+    /// Why the targets tab is empty (`sidebar::no_targets`), from the last `targets` event.
+    no_targets: String,
     /// Log rows scrolled up from the bottom; 0 follows new output.
     scroll: usize,
     page: usize,
@@ -401,6 +411,7 @@ pub(crate) fn run() -> Result<()> {
                     .flat_map(ids)
                     .any(|id| !last.contains(&id))
             });
+            let before = std::mem::take(&mut app.msg);
             for (i, mut frame) in frames.into_iter().enumerate() {
                 if frame["event"] == "status" && Some(i) != newest {
                     continue;
@@ -413,6 +424,7 @@ pub(crate) fn run() -> Result<()> {
                 }
                 app.on_event(&frame);
             }
+            app.settle_msg(before);
             if redraw {
                 term.clear()?;
             }
@@ -420,11 +432,13 @@ pub(crate) fn run() -> Result<()> {
             if !event::poll(Duration::from_millis(100))? {
                 continue;
             }
+            let said = std::mem::take(&mut app.msg);
             match event::read()? {
                 Event::Key(k) if k.kind == KeyEventKind::Press && !app.key(k.code) => return Ok(()),
                 Event::Mouse(m) => app.mouse(m),
                 _ => {}
             }
+            app.settle_msg(said);
         }
     })();
     drop(execute!(std::io::stdout(), DisableMouseCapture));
@@ -504,6 +518,8 @@ impl App {
             source: None,
             prompt: None,
             msg: String::new(),
+            msg_since: None,
+            no_targets: String::new(),
             scroll: 0,
             page: 1,
             hits: vec![],

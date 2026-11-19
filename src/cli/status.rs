@@ -176,10 +176,7 @@ fn status_line(v: &Value, p: &Value, wt: &Path, me: &str, now: u64) -> String {
     {
         parts.push(format!("tests {passed} passed, {failed} failed"));
     }
-    let silent = now.saturating_sub(p["output_at"].as_u64().unwrap_or(since));
-    if daemon::quiet(s("state"), s("kind"), silent) {
-        parts.push(format!("quiet {}", tui::ago(silent)));
-    }
+    parts.extend(tui::quiet_text(p, now));
     if s("scope") == "build-only" {
         parts.push("build only".into());
     }

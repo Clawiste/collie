@@ -15,13 +15,25 @@ pub(super) async fn kill_group(pgid: u32) {
             .status()
     };
     drop(sig("TERM").await);
+    if !await_group(pgid).await {
+        drop(sig("KILL").await);
+    }
+}
+
+/// Waits up to 3 s for process group `pgid` to be gone, without signalling it: true once it is.
+pub(super) async fn await_group(pgid: u32) -> bool {
     for _ in 0..30 {
-        if !sig("0").await.is_ok_and(|s| s.success()) {
-            return;
+        let alive = tokio::process::Command::new("kill")
+            .args(["-s", "0", "--", &format!("-{pgid}")])
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        if !alive.is_ok_and(|s| s.success()) {
+            return true;
         }
         sleep(Duration::from_millis(100)).await;
     }
-    drop(sig("KILL").await);
+    false
 }
 
 /// When process `pid` started (`ps`'s `lstart`, to the second); None once it is gone. With the pid

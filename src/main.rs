@@ -485,8 +485,14 @@ fn run(cli: &Cli) -> Result<i32> {
         Cmd::Run { .. } | Cmd::Exec { .. } => return cmd_start(cli.json, &cli.cmd, started),
         Cmd::Sims { cmd } => cmd_sims(cli.json, cmd.as_ref())?,
         Cmd::Stop { targets } => {
+            let mut unique: Vec<&String> = vec![];
+            for t in targets {
+                if !unique.contains(&t) {
+                    unique.push(t);
+                }
+            }
             let (mut stopped, mut failed) = (vec![], vec![]);
-            for t in targets.iter().map(Some).chain(targets.is_empty().then_some(None)) {
+            for t in unique.iter().map(Some).chain(unique.is_empty().then_some(None)) {
                 match request("stop", json!({"target": t})) {
                     Ok(v) => stopped.extend(v["stopped"].as_array().cloned().unwrap_or_default()),
                     Err(e) => failed.push(e),

@@ -257,7 +257,9 @@ struct Proc {
     branch: Option<String>,
     /// The worktree its dir is in (`worktree`), when it started.
     worktree: PathBuf,
-    /// When it last wrote a log record or started a phase, Unix ms; null before either.
+    /// When a line of its output was last read or a phase started, Unix ms; for a `[remote]`
+    /// mirror, when it last saw its twin's `output_at` move on (this clock, not the remote's).
+    /// Null before either.
     output_at: Option<u64>,
     /// Its build problems' counts, `{"error", "warning", "lint"}` (the items are in
     /// `<id>.problems.json`); null for exec and a run stopped before it ended.

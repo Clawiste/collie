@@ -13,6 +13,20 @@ What it hosts: dev servers, binaries and iOS apps (`collie run <target>`), and o
 commands such as builds, lints and test runs (`collie exec`, or a task declared in
 `collie.toml`; see "Exec and tasks").
 
+## Rules
+
+- Check `collie status` before `run`; use a running process (logs, port) rather than start another.
+- Never pass `--take` unless the user asked: it stops another holder's process.
+- Build, run and test only through collie (`collie run <target>`, `collie exec`), not in your shell.
+- Always pass `--name` to `exec`, and always name the target on `stop`.
+- For a one-shot command, `run/exec --wait`; on exit 124 run the `continue:` line it prints.
+- Wait in the foreground, and keep each Bash call's waits at 540000 ms or less in total.
+- `logs --mark` before a step, `logs --since` after it; read failures with `logs --level error`.
+- Never run `collie daemon stop`: it stops every process the daemon runs, so it's the user's call.
+- Don't work around a build queue (your own shell, stopping someone's build): wait for it.
+- Don't change what the user set up unless asked: `sims set`, `--remote`, `~/.config/collie/`.
+- When you're done, `collie stop` your test runs and simulators and `dibs release` your dibs.
+
 herdr is optional. Your identity (the "holder") depends on where you run:
 
 - In herdr (`HERDR_ENV=1`), the holder is your herdr pane (`HERDR_PANE_ID`). When your pane
@@ -28,27 +42,30 @@ herdr is optional. Your identity (the "holder") depends on where you run:
 ## Learn the CLI
 
 The installed binary is the authority. Start with `collie --help`, then `collie <verb> --help`.
-Every verb takes `--json`; streams print NDJSON. Errors print
-`{"error":{"code":..,"message":..}}` on stderr and exit 1. `run/exec --wait` exits 124 instead
-when the process still runs (see "Exec and tasks").
+Every verb takes `--json`; streams print NDJSON. Errors print `error: <message>` on stderr, or
+`{"error":{"code":..,"message":..}}` with `--json`, and exit 1. `run/exec --wait` exits 124
+instead when the process still runs (see "Exec and tasks").
 
-A `{"warning":..}` line on stderr saying the daemon runs an older build means features in this
-skill may be missing from it. It shows once per daemon build and holder, so remember it for the
-session. Tell the user; never run `collie daemon stop` yourself: it stops every process the daemon
-runs, other agents' and the user's included.
+A warning on stderr (`warning: …`, a `{"warning":..}` line with `--json`) saying the daemon runs
+an older build means features in this skill may be missing from it. It shows once per daemon build
+and holder, so remember it for the session. Tell the user; never run `collie daemon stop` yourself:
+it stops every process the daemon runs, other agents' and the user's included.
 
 ```bash
 collie targets --json            # what can run here, and what each needs (e.g. a port)
 collie run <target> --json       # call dibs, build, launch; prints process id, `leases`, port
 collie status                    # this worktree's processes, your dibs, the build slots
 collie status --all              # every worktree's, and everyone's dibs
-collie status --json             # every process and dibs, and who holds it
+collie status --json             # the whole snapshot: every process and dibs, who holds it, slots
 collie stop [<target>…]          # default: everything you hold
 ```
 
 `stop`, `wait` and `logs` take target names or process ids: a name finds this worktree's
-processes, an id any worktree's. When nothing here has that name, `not_found` says where it looked
-and lists up to 3 processes of that name elsewhere, with their ids.
+processes, an id any worktree's. When nothing here has that name, they fail with `not_found`
+(`no process for <name>`); when that name runs in other worktrees, the message also says where it
+looked and lists up to 3 of them with their ids. `stop a b` stops what it finds and then fails for
+the rest; a bare `collie stop` holding nothing prints an empty `stopped`. Stopping a name that
+already left `status` fails `not_found` too, which is harmless at cleanup.
 
 ## Read logs without re-reading
 
@@ -83,17 +100,22 @@ collie logs --tail 20 --level warn <target>
 collie logs --since 10m <target>
 ```
 
-A bad `--grep` pattern fails with `bad_request`. `--since` with `@` in it is a cursor, anything
-else a duration; a cursor already names its run, so it doesn't go with `--run`.
+A bad `--grep` pattern fails with `bad_request`. `--since` takes a duration (a number and `s`,
+`m`, `h` or `d`), else a cursor: any other value (`5x`) fails as a malformed cursor
+(`bad_request`). A cursor already names its run and reads everything after it, so it doesn't go
+with `--run` or `--tail` (`bad_request`).
 
-When the target isn't running (stopped, or replaced), `logs <target>` reads its last ended run in
-this worktree, and says so on stderr: `note: <target> isn't running; showing its last run <id>
-(stopped, ended 3m ago)`, a `{"warning": …}` line with `--json`. `logs <id>` reads any run by its
+An ended run still in `status` (exited, crashed, timed-out, or stopped on another Mac) is read as
+it is. Once the target has left
+`status` (stopped), `logs <target>` reads its last ended run in this worktree, and says so on
+stderr: `note: <target> isn't running; showing its last run <id> (stopped, ended 3m ago)`, a
+`{"warning": …}` line with `--json`. `logs <id>` reads any run by its
 id. `logs --follow` reads live runs only: on an ended one it fails with `not_found`, naming the
 last run's id.
 
-Earlier runs stay readable for up to 7 days (the oldest go sooner once all logs pass 500 MB; each
-target's latest run in a dir that still exists is always kept):
+Ended runs (their logs, test results and `history` entries) are kept 7 days from their last log
+line; the oldest go sooner once all logs pass 500 MB. A target's latest run in a dir is kept,
+however old, as long as that dir exists; once the dir is gone it ages out like the rest:
 
 ```bash
 # the whole latest run, warnings and errors
@@ -110,6 +132,7 @@ returns each warning with its context.
 ## Wait, don't poll
 
 ```bash
+# alternatives: one per Bash call
 collie wait --until built     --timeout 300000 <target>
 collie wait --until port-open --timeout 60000  <target>   # server accepts connections
 collie wait --timeout 540000 <target>                     # until it ends (`--until exited`)
@@ -117,19 +140,32 @@ collie wait --timeout 540000 <target>                     # until it ends (`--un
 
 `run` and `exec` can wait themselves: `--wait` (see "Exec and tasks").
 
-`wait` fails fast with code `ended` if the process exits before reaching the state; read
-the logs then.
-
 Wait in the foreground. Never put a build or test in the background and end your turn: nothing
-wakes you when it finishes. A Bash call is capped at 600000 ms, so keep every `wait --timeout` at
-540000 or less, and when `wait` fails with code `timeout`, run the same `wait` again. A `wait`
-timing out never stops the process. This replaces `sleep` and `grep` loops over the logs.
+wakes you when it finishes. A Bash call is capped at 600000 ms, so keep the waits of one call at
+540000 ms or less in total, `run/exec --wait` (540000 by default) included: one wait per call, or
+one `wait` naming several processes. Always pass `--timeout`: without it `wait` never gives up. A
+`wait` timing out never stops the process. This replaces `sleep` and `grep` loops over the logs.
 
-On a timeout `wait` exits 1 and also prints one line to stdout saying where the process is:
-`<id> still running (4m elapsed, last: <its last log line>); it keeps running: wait again`
-(`{"still": …}` with `--json`). To wait for several processes, name them all:
-`collie wait --timeout 540000 a b` waits for each in turn, within one `--timeout`, prints each
-result (an NDJSON line each with `--json`), and stops at the first that fails.
+What `wait` gives:
+
+- Reached: exit 0, and the process on stdout (a JSON object with `--json`). With `--until exited`,
+  the default, its `state` is `exited` (code 0), `crashed` (a nonzero `code`, or a `signal`) or
+  `timed-out` (`stopped` only for a run on another Mac that was ended there).
+- Timed out: exit 1, code `timeout`, and one line on stdout saying where the process is:
+  `<id> still running (4m elapsed, last: <its last log line>); it keeps running: wait again`
+  (`{"still": …}` with `--json`). Run the same `wait` again. A build, or a test, task or exec
+  run, that has printed nothing for 5 minutes adds `, no output for 12m` (`quiet 12m` in
+  `collie status`).
+- Ended before reaching the state: exit 1, code `ended`, nothing on stdout:
+  `<id> is exited (code 0), will never be port-open`. Read the logs then.
+  `--until port-open` on a process without a port fails with `no_port`.
+- Stopped while you wait (`stop`, a rerun, a takeover, its dibs let go): exit 1, code `stopped`,
+  `<id> was stopped`. The run leaves `status` for `history`, as `stopped`; a later `wait` for it
+  fails with `not_found` (unless a rerun took its name).
+
+To wait for several processes, name them all: `collie wait --timeout 540000 a b` waits for each in
+turn, within one `--timeout`, prints each result (an NDJSON line each with `--json`), and stops at
+the first that fails.
 
 Two different timeouts — don't mix them up:
 
@@ -145,11 +181,17 @@ gets a fresh one. Use a kill limit for anything that can hang, e.g.
 `collie exec --timeout 600000 …`.
 
 Every process result (`run`, `exec`, `wait`, `status --json`) carries `since` and `ended_at` (Unix
-ms; `ended_at` is null while it runs), so a duration is `ended_at - since`. A process killed by a
-signal ends `crashed` with `code` null and `signal` set (e.g. 9); a timed-out one usually has
-`signal` 15 (collie's TERM; 9 if it ignored that for 3 s). A run ended by collie (`stop`, a
-takeover, a rerun, its dibs let go, `daemon stop`) ends `stopped` with `code` null and `signal` 15;
-like `timed-out`, it is not `crashed` (`wait --until exited` matches it, `--until crashed` doesn't).
+ms; `ended_at` is null while it runs), so a duration is `ended_at - since`, and `stage`, how far it
+got: `unbuilt`, `built` (its run phase started; a `build` target's build succeeded) or `launched`
+(its app launched, or it runs without a simulator or device). `stage` only moves forward, whatever
+the `state`; `wait --until built` and `--until launched` go by it.
+
+A process killed by a signal ends `crashed` with `code` null and `signal` set (e.g. 9); a timed-out
+one usually has `signal` 15 (collie's TERM; 9 if it ignored that for 3 s). A run ended by collie
+(`stop`, a takeover, a rerun, its dibs let go, `daemon stop`) ends `stopped` with `code` null and
+`signal` 15. Like `timed-out`, it is not `crashed`. It leaves `status` at once, so you see
+`stopped` in `history`, in `logs`' note on its last run and in `run/exec --wait`'s verdict; a
+`wait` under way fails with code `stopped`.
 
 ## Build slots
 
@@ -207,19 +249,19 @@ nothing else changes: `wait`, `logs` (paths are this machine's), `tests`, `probl
 environment, logged and shown in the Collie pane like a target. Use it for builds, checks and
 test runs instead of running them in your own shell.
 
-To build a project that has a target (`collie list`), such as an Xcode scheme or a cargo package,
+To build a project that has a target (`collie targets`), such as an Xcode scheme or a cargo package,
 use `collie run <target>`, not `collie exec -- xcodebuild …` / `-- cargo build …`: only a target's
 build feeds `collie problems` and the pane's Problems tab, so an exec build's warnings and lint
 never show there. Keep `exec` for commands that are not a target's build.
 
 ```bash
+# on exit 124, in the next Bash call: collie wait --timeout 540000 check
 collie exec --wait --name check -- cargo check --all --locked   # collie's flags go before `--`
-collie wait --timeout 540000 check # only after exit 124: it still runs
 collie logs --level warn check
 ```
 
 `--wait[=MS]` on `exec` or `run` waits for the process, at most MS (default 540000, counted from
-the command's start, so it fits a Bash call) and prints a verdict:
+the command's start, so it fits a Bash call; the `=` is required) and prints a verdict:
 
 ```text
 check: ok · 2m
@@ -241,12 +283,13 @@ MyApp DEV: launched on iPhone 17 · 1m
   `continue: collie wait --timeout 540000 [--until …] <name>`. Run that next; never restart the
   process for it.
 - With `--json` it prints the final process, as `wait --json` does; when MS runs out,
-  `{"still": …}` on stdout and the error on stderr.
+  `{"still": …}` on stdout and the error on stderr; when the process is stopped, only the error
+  on stderr: code `stopped`, or `not_found` when the stop came before the wait began.
 - `--wait` is how long you wait; `--timeout` stays the process's kill limit.
 
 - The result of `wait --until exited` is the exit: `state` is `exited` (code 0), `crashed`
-  with the command's `code`, or `stopped` (`signal` 15) when collie ended it. A stop while you
-  wait fails the `wait` with code `stopped`.
+  with the command's `code`, or `timed-out`. A stop while you wait fails the `wait` with code
+  `stopped` instead (see "Wait, don't poll").
 - Always pass `--name`. Without it the name is the command's first two words (`cargo check`),
   so two different `cargo check …` commands would replace each other. Your rerun under the same
   name stops your old process; another holder's running process with that name fails with

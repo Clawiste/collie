@@ -71,6 +71,9 @@ async fn call(d: &D, method: &str, p: &Value) -> Result<Value> {
                 }
                 None => vec![],
             };
+            if target.is_some() && ids.is_empty() {
+                newest(d, &cwd, here.as_deref(), target, holder)?;
+            }
             let stopped = if target.is_some() {
                 stop_where(d, |pr| ids.contains(&pr.id)).await
             } else {

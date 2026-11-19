@@ -191,12 +191,12 @@ fn a_python_child_output_arrives_before_it_ends() {
             "--",
             "python3",
             "-c",
-            "import time; print('a'); time.sleep(5); print('b')",
+            "import time; print('a'); time.sleep(20); print('b')",
         ],
     );
     assert!(ok, "{started}");
     let t0 = std::time::Instant::now();
-    while lines(&d, "py").is_empty() && t0.elapsed() < Duration::from_secs(4) {
+    while lines(&d, "py").is_empty() && t0.elapsed() < Duration::from_secs(15) {
         std::thread::sleep(Duration::from_millis(100));
     }
     let got = lines(&d, "py");

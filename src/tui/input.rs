@@ -1,5 +1,4 @@
-use super::fmt::{line_text, text};
-use super::log_view::{record_span, reveal};
+use super::fmt::text;
 use super::{Act, App, Col, Expanded, Focus, Input, Item, Prompt, TABS, save_ui};
 use crate::daemon::{Coded, state_dir, who};
 use crate::eco::Level;
@@ -10,7 +9,7 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 
 impl App {
-    fn act(&mut self, a: Act) {
+    pub(super) fn act(&mut self, a: Act) {
         let item = self.current();
         match (a, item) {
             (Act::Past(i), _) => {
@@ -404,61 +403,6 @@ impl App {
         }
     }
 
-    /// Scrolls the least that brings the log cursor's record into view: its first row, and all of
-    /// it when it fits.
-    fn show_cursor(&mut self) {
-        let entries: Vec<usize> = self.rows(self.logs_width()).iter().map(|(_, i)| *i).collect();
-        let Some(at) = entries.len().checked_sub(self.cursor + 1) else {
-            return;
-        };
-        let (first, last) = record_span(&entries, at);
-        let len = entries.len();
-        self.scroll = reveal(self.scroll, self.page.max(1), len - 1 - first, len - 1 - last);
-    }
-
-    /// Moves the log cursor to the next (`down`) or previous record. It rests on the record's last
-    /// row, so the newest record is row 0 and keeps following new output.
-    fn step_record(&mut self, down: bool) {
-        let entries: Vec<usize> = self.rows(self.logs_width()).iter().map(|(_, i)| *i).collect();
-        let Some(at) = entries.len().checked_sub(self.cursor + 1) else {
-            return;
-        };
-        let (first, last) = record_span(&entries, at);
-        let to = match down {
-            true if last + 1 < entries.len() => record_span(&entries, last + 1).1,
-            false if first > 0 => record_span(&entries, first - 1).1,
-            _ => last,
-        };
-        self.cursor = entries.len() - 1 - to;
-        self.show_cursor();
-    }
-
-    /// Moves the log cursor to its record's last row, as `step_record` leaves it.
-    fn park_cursor(&mut self) {
-        let entries: Vec<usize> = self.rows(self.logs_width()).iter().map(|(_, i)| *i).collect();
-        if let Some(at) = entries.len().checked_sub(self.cursor + 1) {
-            self.cursor = entries.len() - 1 - record_span(&entries, at).1;
-        }
-    }
-
-    /// Expands or collapses the record under the log cursor, keeping the cursor on it.
-    fn toggle_at_cursor(&mut self) {
-        let rows = self.rows(self.logs_width());
-        let Some(&(_, i)) = rows.len().checked_sub(self.cursor + 1).and_then(|j| rows.get(j))
-        else {
-            return;
-        };
-        if !self.view[i].as_ref().is_some_and(|r| r.line.contains('\n')) {
-            return;
-        }
-        self.act(Act::Toggle(i));
-        let toggled = self.rows(self.logs_width());
-        if let Some(last) = toggled.iter().rposition(|(_, j)| *j == i) {
-            self.cursor = toggled.len() - 1 - last;
-            self.show_cursor();
-        }
-    }
-
     /// The pinned run's row in the history.
     pub(super) fn run_row(&self) -> Option<usize> {
         let id = self.run.as_ref()?;
@@ -566,7 +510,67 @@ impl App {
             });
         }
     }
+}
 
+/// Every key and mouse action as the help screen (`?`) lists them: where it works, the key, what
+/// it does. Here, beside `key`, so a key added to one is added to the other.
+pub(super) const KEYS: [(&str, &str, &str); 53] = [
+    ("anywhere", "q", "quit"),
+    ("anywhere", "?", "these keys; ? or esc closes"),
+    ("anywhere", "tab ⇧tab", "next / previous block"),
+    ("anywhere", "1-5", "targets, tests, history, dibs, problems"),
+    ("anywhere", "z", "hide / show the sidebar"),
+    ("anywhere", "j/k ↑/↓", "move in the focused list"),
+    ("anywhere", "r", "run, build or restart"),
+    ("anywhere", "F", "rerun the failed tests"),
+    ("anywhere", "s", "stop"),
+    ("anywhere", "o", "open its port or simulator"),
+    ("anywhere", "t", "a test run's report / logs"),
+    ("anywhere", "f", "filter the logs"),
+    ("anywhere", "/", "search the logs"),
+    ("anywhere", "v", "metadata columns"),
+    ("running, history", "←/→", "previous / next section"),
+    ("logs", "j/k ↑/↓", "move the cursor a record"),
+    ("logs", "enter", "expand / fold the record"),
+    ("logs", "esc", "back to the sidebar"),
+    ("logs, from anywhere", "m", "add a mark"),
+    ("logs, from anywhere", "[ ]", "older / newer mark"),
+    ("logs, from anywhere", "n N", "older / newer match"),
+    ("logs, from anywhere", "e", "expand all / none"),
+    ("logs, from anywhere", "c", "clear"),
+    ("logs, from anywhere", "g G", "top / end (home end)"),
+    ("logs, from anywhere", "pgup pgdn", "a page up / down"),
+    ("report", "j/k ↑/↓", "select a failure"),
+    ("report", "enter", "open it in the logs"),
+    ("report", "r", "rerun it"),
+    ("tests tab", "enter", "fold / open a failure"),
+    ("tests tab", "←/→", "fold / unfold"),
+    ("tests tab", "space", "mark a test or group"),
+    ("tests tab", "r", "run it, or the marked"),
+    ("tests tab", "esc", "unmark all"),
+    ("problems tab", "enter", "edit at the line / fold"),
+    ("problems tab", "←/→", "fold / unfold"),
+    ("problems tab", "b", "new only / all"),
+    ("problems tab", "w", "next kind"),
+    ("problems tab", "u", "rescan"),
+    ("dibs tab", "enter", "release (x) / renew (n)"),
+    ("simulator", "d", "pick a device"),
+    ("simulator", "i", "pick a runtime or device"),
+    ("simulator", "h", "head on / off"),
+    ("lists, prompts", "enter", "pick"),
+    ("lists, prompts", "esc", "close / cancel"),
+    ("lists, prompts", "type", "filter the devices"),
+    ("lists, prompts", "space", "flip a metadata column"),
+    ("lists, prompts", "y", "take over a held target"),
+    ("lists, prompts", "n", "don't take it over"),
+    ("mouse", "click", "a row, button or chip"),
+    ("mouse", "click", "a log line: the cursor"),
+    ("mouse", "click", "a long record: expand"),
+    ("mouse", "click", "outside a popup: close"),
+    ("mouse", "wheel", "move a list; scroll the help, logs"),
+];
+
+impl App {
     /// False to quit.
     pub(super) fn key(&mut self, k: KeyCode) -> bool {
         if self.list_open() {
@@ -575,6 +579,15 @@ impl App {
         }
         if self.input == Some(Input::Meta) {
             self.key_meta(k);
+            return true;
+        }
+        if self.input == Some(Input::Help) {
+            match k {
+                KeyCode::Char('?') | KeyCode::Esc => self.input = None,
+                KeyCode::Char('j') | KeyCode::Down => self.pick += 1,
+                KeyCode::Char('k') | KeyCode::Up => self.pick = self.pick.saturating_sub(1),
+                _ => {}
+            }
             return true;
         }
         if let Some(input) = self.input {
@@ -596,6 +609,7 @@ impl App {
         }
         match k {
             KeyCode::Char('q') => return false,
+            KeyCode::Char('?') => self.act(Act::Edit(Input::Help)),
             KeyCode::Char('z') => self.act(Act::Sidebar),
             KeyCode::Char(c @ '1'..='5') => {
                 self.act(Act::Tab(TABS["12345".find(c).unwrap_or_default()].0));
@@ -887,6 +901,10 @@ impl App {
         match m.kind {
             MouseEventKind::ScrollUp if self.list_open() => self.pick = self.pick.saturating_sub(3),
             MouseEventKind::ScrollDown if self.list_open() => self.pick = (self.pick + 3).min(last),
+            MouseEventKind::ScrollUp if self.input == Some(Input::Help) => {
+                self.pick = self.pick.saturating_sub(3);
+            }
+            MouseEventKind::ScrollDown if self.input == Some(Input::Help) => self.pick += 3,
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some((_, a)) = self.hits.iter().rev().find(|(r, _)| r.contains(at)).cloned()
                 {
@@ -908,27 +926,6 @@ impl App {
                 self.scroll = self.scroll.saturating_sub(3);
             }
             _ => {}
-        }
-    }
-
-    pub(super) fn is_hit(&self, l: &Line<'_>) -> bool {
-        !self.search.is_empty() && line_text(l).to_lowercase().contains(&self.search.to_lowercase())
-    }
-
-    /// Scrolls so the nearest row matching `pred` above (older) or below the current top row is at
-    /// the top.
-    fn jump(&mut self, older: bool, pred: impl Fn(&Self, &(Line<'static>, usize)) -> bool) {
-        let rows = self.rows(self.logs_width());
-        let (len, h) = (rows.len(), self.page.max(1));
-        let top = (len - self.scroll.min(len.saturating_sub(h))).saturating_sub(h);
-        let found = if older {
-            (0..top).rev().find(|&j| pred(self, &rows[j]))
-        } else {
-            (top + 1..len).find(|&j| pred(self, &rows[j]))
-        };
-        match found {
-            Some(j) => self.scroll = len.saturating_sub(j + h),
-            None => self.msg = "no further match".into(),
         }
     }
 }

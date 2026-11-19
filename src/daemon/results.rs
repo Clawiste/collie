@@ -152,10 +152,12 @@ pub(super) fn tests(
 mod tests {
     use super::*;
     use crate::builds::Slots;
-    use crate::daemon::leases::Leases;
+    use crate::daemon::exec::exec;
+    use crate::daemon::leases::{Lease, Leases};
+    use crate::daemon::output::Sink;
     use crate::daemon::testkit::*;
-    use crate::daemon::{Coded, Daemon, State};
-    use crate::eco::{self, Level, Source};
+    use crate::daemon::{Coded, Daemon, St, State};
+    use crate::eco::{self, Level, Resource, Source};
     use crate::logs::{LogFile, Record};
     use std::sync::{Arc, Mutex};
     use tokio::sync::broadcast;
@@ -303,5 +305,154 @@ mod tests {
             run(true, &[("a", "passed"), ("added", "failed")]),
         ];
         assert_eq!(ids(filtered), ["a=passed", "b=passed", "added=failed"]);
+    }
+
+    /// An ecosystem made of the trait alone, never registered in `ECOSYSTEMS`: what the daemon
+    /// needs from one.
+    struct Toy;
+
+    impl Ecosystem for Toy {
+        fn id(&self) -> &'static str {
+            "toy"
+        }
+        fn detect(&self, dir: &Path) -> Result<Vec<Target>> {
+            Ok(vec![Target {
+                name: "suite".into(),
+                ecosystem: "toy".into(),
+                dir: dir.into(),
+                kind: "test".into(),
+                package: None,
+                needs_port: false,
+                port: None,
+                cargo_target_dir: None,
+                offload: None,
+            }])
+        }
+        fn needs(&self, _: &Target) -> Vec<Resource> {
+            vec![]
+        }
+        fn build(&self, _: &Target, _: &Ctx) -> Option<std::process::Command> {
+            None
+        }
+        fn run(&self, _: &Target, _: &Ctx) -> std::process::Command {
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", "echo 'pass a'; echo 'fail b'; echo 'pass c'"]);
+            c
+        }
+        fn classify(&self, _: Source, line: &str) -> (Level, String) {
+            (Level::Info, line.into())
+        }
+        fn outcome(&self, line: &str) -> Option<&'static str> {
+            [("pass ", "passed"), ("fail ", "failed")]
+                .iter()
+                .find(|(p, _)| line.starts_with(p))
+                .map(|(_, o)| *o)
+        }
+        fn select(&self, _: &Target, ids: &[String], mut args: Vec<String>) -> Result<Vec<String>> {
+            args.extend(ids.iter().map(|id| format!("--only={id}")));
+            Ok(args)
+        }
+    }
+
+    /// `Toy` without its optional methods: the defaults.
+    struct Bare;
+
+    impl Ecosystem for Bare {
+        fn id(&self) -> &'static str {
+            "bare"
+        }
+        fn detect(&self, dir: &Path) -> Result<Vec<Target>> {
+            Toy.detect(dir)
+        }
+        fn needs(&self, t: &Target) -> Vec<Resource> {
+            Toy.needs(t)
+        }
+        fn build(&self, t: &Target, ctx: &Ctx) -> Option<std::process::Command> {
+            Toy.build(t, ctx)
+        }
+        fn run(&self, t: &Target, ctx: &Ctx) -> std::process::Command {
+            Toy.run(t, ctx)
+        }
+        fn classify(&self, src: Source, line: &str) -> (Level, String) {
+            Toy.classify(src, line)
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ecosystem_needs_only_the_trait_for_counts_only_and_args() {
+        let t = Toy.detect(Path::new("/w")).unwrap().remove(0);
+        let strings = |v: &[&str]| v.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            only_args(&Toy, &t, &strings(&["a", "c"]), strings(&["-v"])).unwrap(),
+            ["-v", "--only=a", "--only=c"],
+            "its own select"
+        );
+        assert_eq!(
+            only_args(&Toy, &t, &[], strings(&["-v"])).unwrap(),
+            ["-v"],
+            "none: the whole run"
+        );
+        let refused = only_args(&Bare, &t, &strings(&["a"]), vec![]).unwrap_err();
+        assert_eq!(
+            refused.downcast_ref::<Coded>().unwrap().0,
+            "bad_request",
+            "the default select refuses"
+        );
+        assert!(
+            Bare.check_args(&t, &strings(&["-v"])).is_ok(),
+            "the default check_args takes any args"
+        );
+        // Its outcome lines reach the live counts.
+        for (kind, want) in [
+            ("test", Some((2, 1, 0))),
+            ("exec", Some((2, 1, 0))),
+            ("app", None),
+        ] {
+            let mut ls = Leases::default();
+            let id = ls.reserve();
+            let l = ls.grant(Lease {
+                id,
+                holder: "w1:p1".into(),
+                run: true,
+                ..Default::default()
+            });
+            let mut p = my_app("TOY-1", vec![], &l, false);
+            (p.kind, p.device) = (kind.into(), None);
+            let d: D = Arc::new(Daemon {
+                st: Mutex::new(State {
+                    procs: vec![p],
+                    leases: ls,
+                    stopping: false,
+                    writing: HashSet::new(),
+                    pruned_at: 0,
+                    slots: Slots::default(),
+                }),
+                tx: broadcast::channel(64).0,
+                dir: scratch(),
+                logs: scratch(),
+                built: 0,
+                wake: tokio::sync::Notify::default(),
+            });
+            let log = Mutex::new(LogFile::open(&scratch().join("toy.log")).unwrap());
+            exec(
+                Sink { d: &d, id: "TOY-1", log: &log, e: &Toy },
+                Toy.run(&t, &Ctx::default()),
+                &HashMap::new(),
+                None,
+                St::Running,
+            )
+            .await;
+            let tests = d.lock().procs[0].tests.clone();
+            let count = |counts: &Value, k: &str| counts[k].as_u64().unwrap();
+            assert_eq!(
+                tests.map(|got| (
+                    count(&got, "passed"),
+                    count(&got, "failed"),
+                    count(&got, "skipped")
+                )),
+                want,
+                "{kind}"
+            );
+        }
     }
 }

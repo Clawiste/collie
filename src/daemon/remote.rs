@@ -237,8 +237,10 @@ pub(super) async fn remote_stop(d: &D, r: &builds::Remote, t: &Target, holder: &
         Duration::from_secs(5),
     )
     .await;
-    if let Err(e) = stopped {
-        elog!("collie: couldn't stop {} on {}: {e:#}", t.name, r.name());
+    match stopped {
+        Err(e) if e.downcast_ref::<Coded>().is_some_and(|c| c.0 == "not_found") => {}
+        Err(e) => elog!("collie: couldn't stop {} on {}: {e:#}", t.name, r.name()),
+        Ok(_) => {}
     }
 }
 

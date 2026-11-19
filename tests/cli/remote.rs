@@ -252,6 +252,33 @@ fn stopping_the_daemon_here_stops_its_runs_on_the_remote() {
 }
 
 #[test]
+fn a_run_stopped_on_the_remote_ends_stopped_here_without_problems() {
+    let (a, b) = pair("stopped-there");
+    let repo = work_repo(&a, "proj", None);
+    std::fs::write(repo.join("collie.toml"), "[tasks.test-long]\ncmd = \"sleep 300\"\n").unwrap();
+    let (ok, v) = a.collie_in(&repo, &["run", "--remote", "test-long"]);
+    assert!(ok && v["remote"]["id"].is_string(), "{v}");
+    until("B runs test-long", || proc_of(&status(&b), "test-long")["state"] == "running");
+    assert!(b.collie_in(&b.0.join("mirror/proj"), &["stop", "test-long"]).0);
+    let (ended_ok, ended) = a.collie_in(
+        &repo,
+        &[
+            "wait",
+            "--until",
+            "exited",
+            "--timeout",
+            "20000",
+            "test-long",
+        ],
+    );
+    assert_eq!(
+        (ended_ok, &ended["state"], &ended["problems"]),
+        (true, &"stopped".into(), &Value::Null),
+        "{ended}"
+    );
+}
+
+#[test]
 fn a_worktree_removed_here_is_deleted_on_the_remote_unless_something_runs_there() {
     let (a, b) = pair("cleanup");
     let (gone, busy) = (work_repo(&a, "gone", None), work_repo(&a, "busy", None));

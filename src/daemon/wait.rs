@@ -98,13 +98,17 @@ pub(super) async fn wait(d: &D, id: &str, until: &str, timeout: Option<u64>) -> 
             return Ok(json!(p));
         }
         if p.ended() {
+            let state = json!(p.state);
+            let why = match (p.code, p.signal) {
+                (Some(c), _) => format!(" (code {c})"),
+                (None, Some(sig)) => format!(" (signal {sig})"),
+                (None, None) => String::new(),
+            };
             bail!(coded(
                 "ended",
                 format!(
-                    "{id} is {} (code {}, signal {}), will never be {until}",
-                    json!(p.state),
-                    json!(p.code),
-                    json!(p.signal)
+                    "{id} is {}{why}, will never be {until}",
+                    state.as_str().unwrap_or_default()
                 )
             ));
         }
@@ -153,5 +157,38 @@ mod tests {
             }
         }
         assert_eq!(reached, [false, true, true, false, false, true]);
+    }
+
+    #[tokio::test]
+    async fn wait_on_an_ended_process_names_its_state_and_its_code_or_signal() {
+        let d: D = Arc::new(Daemon {
+            st: Mutex::new(state(Leases::default())),
+            tx: broadcast::channel(16).0,
+            dir: scratch(),
+            logs: scratch(),
+            built: 0,
+            wake: tokio::sync::Notify::default(),
+        });
+        for (id, state, code, signal) in [
+            ("e", St::Exited, Some(0), None),
+            ("k", St::Crashed, None, Some(9)),
+            ("t", St::TimedOut, None, None),
+        ] {
+            let mut p = my_app(id, vec![], &Lease::default(), true);
+            (p.state, p.code, p.signal) = (state, code, signal);
+            d.lock().procs.push(p);
+        }
+        let mut errors = vec![];
+        for id in ["e", "k", "t"] {
+            errors.push(format!("{:#}", wait(&d, id, "port-open", Some(0)).await.unwrap_err()));
+        }
+        assert_eq!(
+            errors,
+            [
+                "e is exited (code 0), will never be port-open",
+                "k is crashed (signal 9), will never be port-open",
+                "t is timed-out, will never be port-open",
+            ]
+        );
     }
 }

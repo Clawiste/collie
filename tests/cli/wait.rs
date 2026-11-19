@@ -54,6 +54,37 @@ fn stop_and_wait_take_several_targets_and_wait_defaults_to_exited() {
 }
 
 #[test]
+fn stop_fails_not_found_for_a_missing_name_stops_the_rest_and_a_repeated_name_once() {
+    let d = Daemon::new("stop-unknown");
+    let (ok, started) = d.collie("t:p1", &["exec", "--name", "a", "--", "sleep", "30"]);
+    assert!(ok, "{started}");
+    let (typo_ok, typo) = d.collie("t:p1", &["stop", "nope"]);
+    assert_eq!((typo_ok, &typo["error"]["code"]), (false, &"not_found".into()), "{typo}");
+    let out = d.cmd("t:p1", &["stop", "nope", "a"]).output().unwrap();
+    let stopped: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    let error: Value = serde_json::from_slice(&out.stderr).unwrap_or(Value::Null);
+    let (b_ok, b) = d.collie("t:p1", &["exec", "--name", "b", "--", "sleep", "30"]);
+    assert!(b_ok, "{b}");
+    let (twice_ok, twice) = d.collie("t:p1", &["stop", "b", "b"]);
+    let (bare_ok, bare) = d.collie("t:p1", &["stop"]);
+    drop(d);
+    assert_eq!(out.status.code(), Some(1));
+    let ids = |v: &Value| -> Vec<String> {
+        let ids = v["stopped"].as_array().into_iter().flatten();
+        ids.filter_map(|id| id.as_str().map(String::from)).collect()
+    };
+    let only_a = matches!(ids(&stopped).as_slice(), [id] if id.starts_with("a-"));
+    assert!(only_a, "a is stopped: {stopped}");
+    assert_eq!(error["error"]["code"], "not_found", "{error}");
+    let only_b = matches!(ids(&twice).as_slice(), [id] if id.starts_with("b-"));
+    assert!(twice_ok && only_b, "a name given twice is stopped once: {twice}");
+    assert!(
+        bare_ok && bare["stopped"] == Value::Array(vec![]),
+        "nothing held is no error: {bare}"
+    );
+}
+
+#[test]
 fn exec_wait_prints_a_verdict_and_exits_by_it() {
     let d = Daemon::new("verdict");
     let plain = |args: &[&str]| {

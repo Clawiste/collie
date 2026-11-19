@@ -181,6 +181,8 @@ mod tests {
     use crate::daemon::{D, Daemon, St};
     use serde_json::json;
     use std::collections::HashSet;
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::process::ExitStatus;
     use std::sync::{Arc, Mutex};
     use tokio::sync::{broadcast, mpsc};
 
@@ -251,6 +253,62 @@ mod tests {
         rx.try_recv().unwrap_err();
         st.leases.release(s.id, 0);
         assert_eq!(rx.try_recv().unwrap(), "U1");
+    }
+
+    #[test]
+    fn unlaunched_failure_keeps_the_simulator_but_an_app_exit_retires_it() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut ls = Leases { retire: Some(tx), ..Default::default() };
+        let mut sim_lease = |udid: &str| {
+            let id = ls.reserve();
+            let sim = Sim {
+                udid: udid.into(),
+                name: format!("collie {id}"),
+                device: "iPhone 18 Pro".into(),
+                runtime: "iOS 27.0".into(),
+                slim: None,
+                platform: "ios".into(),
+            };
+            ls.grant(Lease {
+                id,
+                holder: "w1:p1".into(),
+                simulator: Some(sim),
+                run: true,
+                ..Default::default()
+            })
+        };
+        let (failed, exited) = (sim_lease("FAILED"), sim_lease("EXITED"));
+        let mut building = my_app("APP-1", vec![failed.id], &failed, false);
+        building.state = St::Building;
+        let running = my_app("APP-2", vec![exited.id], &exited, true);
+        let d: D = Arc::new(Daemon {
+            st: Mutex::new(State {
+                procs: vec![building, running],
+                leases: ls,
+                stopping: false,
+                writing: HashSet::new(),
+                pruned_at: 0,
+                slots: Slots::default(),
+            }),
+            tx: broadcast::channel(1).0,
+            dir: scratch(),
+            logs: scratch(),
+            built: 0,
+            wake: tokio::sync::Notify::default(),
+        });
+        finish(&d, "APP-1", Some(ExitStatus::from_raw(1 << 8)));
+        finish(&d, "APP-2", Some(ExitStatus::from_raw(0)));
+        assert_eq!(rx.try_recv().unwrap(), "EXITED");
+        assert!(rx.try_recv().is_err(), "the build failure's device stays");
+        let mut st = d.lock();
+        assert_eq!(st.procs[0].state, St::Crashed);
+        let carried = carry(
+            &mut st,
+            |p| p.id == "APP-1" && p.holder == "w1:p1",
+            sim_fits(&kind("iPhone 18 Pro"), None),
+        );
+        drop(st);
+        assert_eq!(carried.map(|l| l.id), Some(failed.id));
     }
 
     #[test]

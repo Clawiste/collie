@@ -3,7 +3,7 @@ use super::methods::send;
 use super::output::{emit, emit_line};
 use super::problems::save_problems;
 use super::remote::{map_paths, remote_call, remote_sock, remote_stop, start_remote};
-use super::{D, St, Stage, State};
+use super::{D, St, Stage, State, now_ms};
 use crate::builds;
 use crate::eco::Level;
 use crate::logs::{self, LogFile, Record};
@@ -31,24 +31,33 @@ fn exit_status(code: Option<i64>, signal: Option<i64>) -> Option<ExitStatus> {
 }
 
 /// How a remote process's `end` ends its mirror: whether its build failed (as `lifecycle` reads
-/// its own: the build's records only, for targets with a build step), and its `ending`.
+/// its own: the build's records only, for targets with a build step; not when stopped there), and
+/// its `ending`.
 fn remote_end(end: &Value) -> (bool, Option<St>) {
-    let failed = end["stage"] == "unbuilt"
-        && (end["code"].as_i64().is_some_and(|c| c != 0) || end["signal"].is_i64());
     let ending = serde_json::from_value(end["state"].clone())
         .ok()
         .filter(|s| matches!(s, St::TimedOut | St::Stopped));
+    let failed = ending.is_none()
+        && end["stage"] == "unbuilt"
+        && (end["code"].as_i64().is_some_and(|c| c != 0) || end["signal"].is_i64());
     (failed, ending)
 }
 
 /// Copies remote process `rp` (as the remote's `status` shows it) into proxy `id`: what it shows
-/// while it runs. Its end (state, code, signal) waits for `finish`, which comes after its test
-/// results are written. False once `id` is gone here.
-fn copy_remote(d: &D, id: &str, rp: &Value) -> bool {
+/// while it runs, its output stamped here once its `output_at` moves on from `seen`, the one last
+/// copied. Its end (state, code, signal) waits for `finish`, which comes after its test results are
+/// written. False once `id` is gone here.
+fn copy_remote(d: &D, id: &str, rp: &Value, seen: &mut Option<u64>) -> bool {
     let mut st = d.lock();
     let Some(p) = st.procs.iter_mut().find(|p| p.id == id) else {
         return false;
     };
+    // In this clock: `quiet` measures it against this one, which the remote's needn't match.
+    if let Some(at) = rp["output_at"].as_u64()
+        && Some(at) != *seen
+    {
+        (*seen, p.output_at) = (Some(at), Some(now_ms()));
+    }
     if let Ok(s) = serde_json::from_value::<St>(rp["state"].clone())
         && !matches!(s, St::Exited | St::Crashed | St::TimedOut | St::Stopped)
     {
@@ -67,14 +76,15 @@ fn copy_remote(d: &D, id: &str, rp: &Value) -> bool {
 }
 
 /// How far `mirror` has followed remote process `rid`: its log's `cursor`, each pulled record's
-/// offset there and here (`offsets`), whether the remote answered (`contact`), and the pulls that
-/// failed in a row.
+/// offset there and here (`offsets`), whether the remote answered (`contact`), the pulls that
+/// failed in a row, and its `output_at` there as last copied.
 struct Follow<'a> {
     rid: &'a str,
     cursor: String,
     offsets: Vec<(u64, u64)>,
     contact: bool,
     failed_pulls: u32,
+    output_at: Option<u64>,
 }
 
 /// Appends remote process `rid`'s log records since `cursor` to `id`'s log, with paths mapped back,
@@ -156,7 +166,7 @@ async fn follow_remote(
                                 json!({"state": "crashed", "code": null, "signal": null})
                             })
                         };
-                        if !copy_remote(d, id, &rp) {
+                        if !copy_remote(d, id, &rp, &mut follow.output_at) {
                             return Ok(None);
                         }
                         d.changed();
@@ -325,6 +335,7 @@ pub(super) async fn mirror(d: D, id: String, rid: Option<String>, log: Mutex<Log
         offsets: vec![],
         contact: false,
         failed_pulls: 0,
+        output_at: None,
     };
     let end = loop {
         if !d.lock().procs.iter().any(|p| p.id == id) {
@@ -371,7 +382,14 @@ pub(super) async fn mirror(d: D, id: String, rid: Option<String>, log: Mutex<Log
         pull_results(&d, &id, &rid, &sock, &r, &follow.offsets).await;
     }
     let (failed, ending) = remote_end(&end);
-    save_problems(&d, &id, &t, !matches!(t.ecosystem.as_str(), "node" | "task"), failed).await;
+    // Only where its twin saved them: where `lifecycle` saves none (stopped first, a build-only
+    // run with no build step), neither does this one.
+    if !end["problems"].is_null() {
+        // As `lifecycle`: the build's records only for a target with a build step (cargo, Xcode),
+        // and for a failed build or prepare.
+        let builds = failed || !matches!(t.ecosystem.as_str(), "node" | "task");
+        save_problems(&d, &id, &t, builds, failed).await;
+    }
     if let Some(p) = d.lock().procs.iter_mut().find(|p| p.id == id) {
         p.ending = ending;
     }
@@ -408,6 +426,18 @@ mod tests {
         assert_eq!(end("unbuilt", "crashed", 1), (true, None), "its build failed");
         assert_eq!(end("unbuilt", "exited", 0), (false, None));
         assert_eq!(remote_end(&json!({"stage": "unbuilt", "signal": 9})), (true, None));
+        assert_eq!(
+            remote_end(
+                &json!({"stage": "unbuilt", "state": "stopped", "code": null, "signal": 15})
+            ),
+            (false, Some(St::Stopped)),
+            "stopped there while it built: not a failed build"
+        );
+        assert_eq!(
+            remote_end(&json!({"stage": "unbuilt", "state": "crashed", "code": null, "signal": 9})),
+            (true, None),
+            "its build killed by a signal there, as one killed here"
+        );
     }
 
     #[test]
@@ -424,13 +454,38 @@ mod tests {
         p.stage = Stage::Unbuilt;
         d.lock().procs.push(p);
         let copy = |stage: Value| {
-            assert!(copy_remote(&d, "m", &json!({"state": "running", "stage": stage})));
+            assert!(copy_remote(&d, "m", &json!({"state": "running", "stage": stage}), &mut None));
             d.lock().procs[0].stage
         };
         assert_eq!(copy(json!("built")), Stage::Built, "ahead: taken");
         assert_eq!(copy(json!("unbuilt")), Stage::Built, "behind: ignored");
         assert_eq!(copy(Value::Null), Stage::Built, "unreadable: kept");
         assert_eq!(copy(json!("launched")), Stage::Launched);
-        assert!(!copy_remote(&d, "gone", &json!({})), "false once it is gone here");
+        assert!(!copy_remote(&d, "gone", &json!({}), &mut None), "false once it is gone here");
+    }
+
+    #[test]
+    fn a_mirror_stamps_its_twins_output_in_this_clock() {
+        let d: D = Arc::new(Daemon {
+            st: Mutex::new(state(Leases::default())),
+            tx: broadcast::channel(16).0,
+            dir: scratch(),
+            logs: scratch(),
+            built: 0,
+            wake: tokio::sync::Notify::default(),
+        });
+        d.lock().procs.push(my_app("m", vec![], &Lease::default(), false));
+        let mut seen = None;
+        let mut copy = |at: Value| {
+            assert!(copy_remote(&d, "m", &json!({"state": "running", "output_at": at}), &mut seen));
+            d.lock().procs[0].output_at
+        };
+        let t0 = now_ms();
+        let first = copy(json!(1));
+        assert!(first.is_some_and(|t| t >= t0), "a remote 50 years behind: {first:?}");
+        d.lock().procs[0].output_at = Some(0);
+        assert_eq!(copy(json!(1)), Some(0), "unchanged there: not stamped again");
+        assert_eq!(copy(Value::Null), Some(0), "none there: kept");
+        assert!(copy(json!(2)).is_some_and(|t| t >= t0), "moved on there: stamped");
     }
 }

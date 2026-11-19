@@ -1,11 +1,12 @@
 use super::fmt::{ago, level_style, text};
-use super::sidebar::{badge, heads, remote_slots};
-use super::{Act, App, Focus, Input, Item, NARROW, Prompt, WIDE};
+use super::sidebar::{badge, heads, quiet_text, remote_slots};
+use super::{Act, App, Focus, Input, Item, MSG_FOR, NARROW, Prompt, WIDE};
 use crate::daemon::{now_ms, who};
 use crate::eco::{Level, Source};
 use ratatui::prelude::*;
 use ratatui::widgets::Block;
 use serde_json::Value;
+use std::time::Instant;
 
 impl App {
     /// Lays `spans` out left to right in `area`; spans with an action become click targets.
@@ -105,6 +106,7 @@ impl App {
         self.draw_bottom(f, bottom);
         self.draw_list(f, bottom.y);
         self.draw_meta(f, bottom.y);
+        self.draw_help(f, bottom.y);
     }
 
     /// The open runtime or device list, as a popup under its field that ends above `bottom_y`.
@@ -200,7 +202,9 @@ impl App {
             first.push(("  ".into(), None));
         }
         let Some(it) = self.current() else {
-            first.push(("no targets here".dim(), None));
+            if !self.sidebar || self.tab != Focus::Targets {
+                first.push((self.no_targets.clone().dim(), None));
+            }
             self.strip(f, Rect { height: 1, ..area }, first);
             return;
         };
@@ -211,6 +215,12 @@ impl App {
                 info.push(badge(p));
                 if let Some(s) = progress_text(&p["progress"], narrow) {
                     info.push(format!(" {s}").dim());
+                }
+                if p["scope"] == "build-only" {
+                    info.push(" (build only)".dim());
+                }
+                if let Some(q) = quiet_text(p, now_ms()) {
+                    info.push(format!(" {q}").yellow());
                 }
                 info.push(format!("  {}", who(text(&p["holder"]), p["agent"].as_str())).into());
                 let since = p["since"].as_u64().unwrap_or_default();
@@ -506,6 +516,14 @@ impl App {
     }
 
     fn draw_bottom(&mut self, f: &mut Frame<'_>, area: Rect) {
+        match &self.msg_since {
+            Some((m, at)) if *m == self.msg => {
+                if at.elapsed() >= MSG_FOR {
+                    self.msg.clear();
+                }
+            }
+            _ => self.msg_since = Some((self.msg.clone(), Instant::now())),
+        }
         let key = |s: &str| Span::styled(format!(" {s} "), Style::new().reversed());
         let spans: Vec<(Span<'static>, Option<Act>)> = match &self.prompt {
             Some(Prompt::Take(it, by, only)) => vec![
@@ -523,85 +541,95 @@ impl App {
                 (key("esc cancel"), Some(Act::Cancel)),
             ],
             None => {
-                let sim = match self.sim_choice() {
-                    Some((_, c)) if c["physical"].is_object() => "i destination  ",
-                    Some(_) => "d device  i runtime  h head  ",
-                    None => "",
-                };
-                let exec = self.shown_exec();
-                let run = match (exec, self.current().is_some_and(|it| self.only_builds(&it))) {
-                    (true, _) => "",
-                    (false, true) => "r build  ",
-                    (false, false) => "r run  ",
-                };
-                let z = if self.sidebar { "z hide sidebar" } else { "z sidebar" };
-                let help = match self.input {
-                    Some(Input::Runtime) => "↑/↓ move  enter pick  esc close".into(),
-                    Some(Input::Device) => "type to filter  ↑/↓ move  enter pick  esc close".into(),
-                    Some(Input::Meta) => "↑/↓ move  space toggle  esc close".into(),
-                    _ if self.focus == Focus::Logs && self.report_on() => {
-                        let r = if self.report_failures().is_empty() {
-                            run
-                        } else {
-                            "r rerun it  F rerun failed  "
-                        };
-                        format!("↑/↓ failure  enter open in logs  {r}t logs  s stop  {z}  q quit")
-                    }
-                    _ if self.focus == Focus::Logs && !self.sidebar => {
-                        format!(
-                            "↑/↓ line  enter expand  {z}  1-5 tabs  {run}s stop  v meta  \
-                             n/N match  g/G top/end  q quit"
-                        )
-                    }
-                    _ if self.focus == Focus::Logs => format!(
-                        "↑/↓ line  enter expand  tab next  esc back  {run}s stop  {z}  v meta  \
-                         n/N match  g/G top/end  q quit"
-                    ),
-                    _ if self.focus == Focus::Running => {
-                        format!(
-                            "↑/↓ select  ←/→ section  tab next  1-5 tabs  {run}s stop  o open  \
-                             {z}  f filter  / search  v meta  q quit"
-                        )
-                    }
-                    _ if self.focus == Focus::History => format!(
-                        "↑/↓ run  ←/→ section  tab next  1-5 tabs  {run}{z}  f filter  \
-                         / search  v meta  q quit"
-                    ),
-                    _ if self.focus == Focus::Dibs => {
-                        format!("↑/↓ select  enter release/renew  tab next  1-5 tabs  {z}  q quit")
-                    }
-                    _ if self.focus == Focus::Problems => format!(
-                        "↑/↓ move  ←/→ fold  enter edit  b all/new  w kind  u rescan  tab next  \
-                         1-5 tabs  {z}  q quit"
-                    ),
-                    _ if self.focus == Focus::Tests => {
-                        let r = if self.marked().is_empty() {
-                            "r run it"
-                        } else {
-                            "r run marked  esc unmark"
-                        };
-                        format!(
-                            "↑/↓ select  ←/→ fold  enter fold/open failure  space mark  {r}  \
-                             F rerun failed  t report  tab next  1-5 tabs  {z}  q quit"
-                        )
-                    }
-                    _ => format!(
-                        "↑/↓ select  tab next  1-5 tabs  {run}s stop  o open  {sim}{z}  \
-                         f filter  / search  v meta  n/N match  [/] marks  e expand  c clear  \
-                         q quit"
-                    ),
-                };
                 let msg =
                     (!self.msg.is_empty()).then(|| (format!("{}  │  ", self.msg).into(), None));
                 let stale = crate::STALE
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .as_ref()
-                    .map(|(w, _)| (format!("{w}  │  ").yellow(), None));
-                stale.into_iter().chain(msg).chain([(help.dim(), None)]).collect()
+                    .is_some()
+                    .then(|| ("⚠ the daemon is an older build  │  ".yellow(), None));
+                let gone = self
+                    .status
+                    .is_null()
+                    .then(|| ("daemon gone — reconnecting…  │  ".yellow(), None));
+                gone.into_iter()
+                    .chain(stale)
+                    .chain(msg)
+                    .chain([(self.hint().dim(), None)])
+                    .collect()
             }
         };
-        self.strip(f, area, spans);
+        let mut line = area;
+        if self.prompt.is_none() && self.input.is_none() {
+            let keys: Span<'static> = "  ? keys".dim();
+            let w = u16::try_from(keys.width()).unwrap_or(u16::MAX).min(area.width);
+            line.width -= w;
+            let at = Rect { x: line.right(), width: w, ..area };
+            self.strip(f, at, vec![(keys, Some(Act::Edit(Input::Help)))]);
+        }
+        self.strip(f, line, spans);
+    }
+
+    /// Ends handling an event or a key, begun by taking `msg` as `before`: `before` again when it
+    /// set no message, else the new one, its `MSG_FOR` started over even when the text is the same.
+    pub(super) fn settle_msg(&mut self, before: String) {
+        if self.msg.is_empty() {
+            self.msg = before;
+        } else {
+            self.msg_since = None;
+        }
+    }
+
+    /// The bottom line's keys for where the focus is: the five most used there; `?` lists all.
+    fn hint(&self) -> String {
+        let builds = self.current().is_some_and(|it| self.only_builds(&it));
+        let run = match (self.shown_exec(), builds) {
+            (true, _) => "",
+            (false, true) => "r build  ",
+            (false, false) => "r run  ",
+        };
+        match self.input {
+            Some(Input::Runtime) => "↑/↓ move  enter pick  esc close".into(),
+            Some(Input::Device) => "type to filter  ↑/↓ move  enter pick  esc close".into(),
+            Some(Input::Meta) => "↑/↓ move  space toggle  esc close".into(),
+            Some(Input::Help) => "↑/↓ scroll  ? / esc close".into(),
+            _ if self.focus == Focus::Logs && self.report_on() => {
+                let r = if self.report_failures().is_empty() {
+                    run
+                } else {
+                    "r rerun it  "
+                };
+                format!("↑/↓ failure  enter open in logs  {r}t logs  s stop")
+            }
+            _ if self.focus == Focus::Logs => {
+                let back = if self.sidebar { "esc back" } else { "z sidebar" };
+                format!("↑/↓ line  enter expand  {run}s stop  {back}")
+            }
+            _ if self.focus == Focus::Running => {
+                format!("↑/↓ select  {run}s stop  o open  tab next")
+            }
+            _ if self.focus == Focus::History => format!("↑/↓ run  ←/→ section  {run}tab next"),
+            _ if self.focus == Focus::Dibs => "↑/↓ select  enter release/renew  tab next".into(),
+            _ if self.focus == Focus::Problems => {
+                "↑/↓ move  ←/→ fold  enter edit  b all/new  u rescan".into()
+            }
+            _ if self.focus == Focus::Tests => {
+                let r = if self.marked().is_empty() {
+                    "r run it  F rerun failed"
+                } else {
+                    "r run marked  esc unmark"
+                };
+                format!("↑/↓ select  enter fold/open failure  space mark  {r}")
+            }
+            _ => {
+                let sim = match self.sim_choice() {
+                    Some((_, c)) if c["physical"].is_object() => "i destination  tab next",
+                    Some(_) => "d device  i runtime",
+                    None => "o open  tab next",
+                };
+                format!("↑/↓ select  {run}s stop  {sim}")
+            }
+        }
     }
 }
 
@@ -628,4 +656,115 @@ pub(crate) fn progress_text(pr: &Value, narrow: bool) -> Option<String> {
         _ => String::new(),
     };
     Some(format!("{lead}{count}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use std::sync::mpsc;
+
+    #[test]
+    fn a_message_clears_itself_msg_for_after_it_shows() {
+        let mut app = App::new(mpsc::channel().0, "/w".into());
+        let mut term = Terminal::new(TestBackend::new(80, 1)).unwrap();
+        let mut bottom = |pane: &mut App| {
+            term.draw(|f| pane.draw_bottom(f, f.area())).unwrap();
+        };
+        app.msg = "stopped dev".into();
+        bottom(&mut app);
+        assert_eq!(app.msg, "stopped dev");
+        app.msg_since = app.msg_since.take().map(|(m, at)| (m, at.checked_sub(MSG_FOR).unwrap()));
+        bottom(&mut app);
+        assert_eq!(app.msg, "", "gone once MSG_FOR has passed");
+        app.msg = "started dev".into();
+        bottom(&mut app);
+        assert_eq!(app.msg, "started dev", "a new message starts the time over");
+    }
+
+    #[test]
+    fn a_message_set_again_shows_for_msg_for_again() {
+        let mut app = App::new(mpsc::channel().0, "/w".into());
+        let mut term = Terminal::new(TestBackend::new(80, 1)).unwrap();
+        let mut bottom = |pane: &mut App| {
+            term.draw(|f| pane.draw_bottom(f, f.area())).unwrap();
+        };
+        app.msg = "no further match".into();
+        bottom(&mut app);
+        app.msg_since = app.msg_since.take().map(|(m, at)| (m, at.checked_sub(MSG_FOR).unwrap()));
+        let said = std::mem::take(&mut app.msg);
+        app.msg = "no further match".into();
+        app.settle_msg(said);
+        bottom(&mut app);
+        assert_eq!(app.msg, "no further match", "the same text, set again, starts over");
+        let quiet = std::mem::take(&mut app.msg);
+        app.settle_msg(quiet);
+        assert!(app.msg_since.is_some() && app.msg == "no further match", "nothing set: kept");
+    }
+
+    #[test]
+    fn a_gone_daemon_says_so_until_its_next_status() {
+        let mut app = App::new(mpsc::channel().0, "/w".into());
+        let mut term = Terminal::new(TestBackend::new(100, 1)).unwrap();
+        let mut bottom = |pane: &mut App| {
+            term.draw(|f| pane.draw_bottom(f, f.area())).unwrap();
+            (0..100).map(|x| term.backend().buffer()[(x, 0)].symbol()).collect::<String>()
+        };
+        app.on_event(&serde_json::json!({"event": "gone"}));
+        assert!(bottom(&mut app).starts_with("daemon gone — reconnecting…"));
+        app.msg_since = Some((String::new(), Instant::now().checked_sub(MSG_FOR).unwrap()));
+        assert!(bottom(&mut app).starts_with("daemon gone"), "doesn't fade");
+        app.status = serde_json::json!({"processes": []});
+        assert!(!bottom(&mut app).contains("daemon gone"));
+    }
+
+    #[test]
+    fn the_header_says_why_there_are_no_targets_unless_the_targets_tab_does() {
+        let mut app = App::new(mpsc::channel().0, "/w".into());
+        app.no_targets = "Project.swift found, run `tuist generate`".into();
+        let mut term = Terminal::new(TestBackend::new(100, 2)).unwrap();
+        let mut header = |pane: &mut App| {
+            term.draw(|f| pane.draw_header(f, f.area(), false)).unwrap();
+            (0..100).map(|x| term.backend().buffer()[(x, 0)].symbol()).collect::<String>()
+        };
+        assert!(!header(&mut app).contains("Project.swift"), "the targets tab says it");
+        app.tab = Focus::History;
+        assert!(header(&mut app).contains("Project.swift found"), "another tab is open");
+        (app.tab, app.sidebar) = (Focus::Targets, false);
+        assert!(header(&mut app).contains("Project.swift found"), "the sidebar is hidden");
+    }
+
+    #[test]
+    fn the_header_of_a_pinned_run_says_build_only_and_quiet() {
+        let mut app = App::new(mpsc::channel().0, "/w".into());
+        let (min, now) = (60_000, now_ms());
+        app.status = serde_json::json!({"processes": [{
+            "id": "1", "target": "app", "dir": "/w", "kind": "app", "state": "building",
+            "scope": "build-only", "holder": "probe", "since": now - 13 * min,
+            "output_at": now - 12 * min - 1000
+        }]});
+        app.run = Some("1".into());
+        let mut term = Terminal::new(TestBackend::new(100, 2)).unwrap();
+        term.draw(|f| app.draw_header(f, f.area(), false)).unwrap();
+        let line: String = (0..100).map(|x| term.backend().buffer()[(x, 0)].symbol()).collect();
+        assert!(line.starts_with("app [building] (build only) quiet 12m  "), "{line}");
+    }
+
+    #[test]
+    fn the_hint_line_shows_at_most_five_keys() {
+        let mut app = App::new(mpsc::channel().0, "/w".into());
+        for f in [
+            Focus::Running,
+            Focus::Targets,
+            Focus::Tests,
+            Focus::History,
+            Focus::Dibs,
+            Focus::Problems,
+            Focus::Logs,
+        ] {
+            app.focus = f;
+            let hint = app.hint();
+            assert!(hint.split("  ").count() <= 5, "{hint}");
+        }
+    }
 }

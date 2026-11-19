@@ -1,4 +1,4 @@
-use super::fmt::{clock, level_style, text_form, wrap};
+use super::fmt::{clock, level_style, line_text, text_form, wrap};
 use super::{Act, App, Col, Expanded, Focus, Input};
 use crate::eco::{Level, Source};
 use crate::logs::{Filter, Record};
@@ -213,6 +213,86 @@ impl App {
             self.hits.push((row, Act::Meta(i)));
         }
     }
+
+    /// Scrolls the least that brings the log cursor's record into view: its first row, and all of
+    /// it when it fits.
+    pub(super) fn show_cursor(&mut self) {
+        let entries: Vec<usize> = self.rows(self.logs_width()).iter().map(|(_, i)| *i).collect();
+        let Some(at) = entries.len().checked_sub(self.cursor + 1) else {
+            return;
+        };
+        let (first, last) = record_span(&entries, at);
+        let len = entries.len();
+        self.scroll = reveal(self.scroll, self.page.max(1), len - 1 - first, len - 1 - last);
+    }
+
+    /// Moves the log cursor to the next (`down`) or previous record. It rests on the record's last
+    /// row, so the newest record is row 0 and keeps following new output.
+    pub(super) fn step_record(&mut self, down: bool) {
+        let entries: Vec<usize> = self.rows(self.logs_width()).iter().map(|(_, i)| *i).collect();
+        let Some(at) = entries.len().checked_sub(self.cursor + 1) else {
+            return;
+        };
+        let (first, last) = record_span(&entries, at);
+        let to = match down {
+            true if last + 1 < entries.len() => record_span(&entries, last + 1).1,
+            false if first > 0 => record_span(&entries, first - 1).1,
+            _ => last,
+        };
+        self.cursor = entries.len() - 1 - to;
+        self.show_cursor();
+    }
+
+    /// Moves the log cursor to its record's last row, as `step_record` leaves it.
+    pub(super) fn park_cursor(&mut self) {
+        let entries: Vec<usize> = self.rows(self.logs_width()).iter().map(|(_, i)| *i).collect();
+        if let Some(at) = entries.len().checked_sub(self.cursor + 1) {
+            self.cursor = entries.len() - 1 - record_span(&entries, at).1;
+        }
+    }
+
+    /// Expands or collapses the record under the log cursor, keeping the cursor on it.
+    pub(super) fn toggle_at_cursor(&mut self) {
+        let rows = self.rows(self.logs_width());
+        let Some(&(_, i)) = rows.len().checked_sub(self.cursor + 1).and_then(|j| rows.get(j))
+        else {
+            return;
+        };
+        if !self.view[i].as_ref().is_some_and(|r| r.line.contains('\n')) {
+            return;
+        }
+        self.act(Act::Toggle(i));
+        let toggled = self.rows(self.logs_width());
+        if let Some(last) = toggled.iter().rposition(|(_, j)| *j == i) {
+            self.cursor = toggled.len() - 1 - last;
+            self.show_cursor();
+        }
+    }
+
+    pub(super) fn is_hit(&self, l: &Line<'_>) -> bool {
+        !self.search.is_empty() && line_text(l).to_lowercase().contains(&self.search.to_lowercase())
+    }
+
+    /// Scrolls so the nearest row matching `pred` above (older) or below the current top row is at
+    /// the top.
+    pub(super) fn jump(
+        &mut self,
+        older: bool,
+        pred: impl Fn(&Self, &(Line<'static>, usize)) -> bool,
+    ) {
+        let rows = self.rows(self.logs_width());
+        let (len, h) = (rows.len(), self.page.max(1));
+        let top = (len - self.scroll.min(len.saturating_sub(h))).saturating_sub(h);
+        let found = if older {
+            (0..top).rev().find(|&j| pred(self, &rows[j]))
+        } else {
+            (top + 1..len).find(|&j| pred(self, &rows[j]))
+        };
+        match found {
+            Some(j) => self.scroll = len.saturating_sub(j + h),
+            None => self.msg = "no further match".into(),
+        }
+    }
 }
 
 /// The first and last of the log rows (top down) that show the same entry as row `at`; `entries`
@@ -242,7 +322,6 @@ pub(super) const fn reveal(scroll: usize, page: usize, top: usize, bottom: usize
 mod tests {
     use super::*;
     use crate::tui::Meta;
-    use crate::tui::fmt::line_text;
     use std::collections::BTreeSet;
     use std::path::Path;
     use std::sync::mpsc;

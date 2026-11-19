@@ -10,9 +10,6 @@ use tokio::io::{AsyncBufReadExt as _, AsyncRead, BufReader};
 
 pub(super) fn emit(d: &D, id: &str, log: &Mutex<LogFile>, rec: Record) {
     let off = log.lock().unwrap_or_else(std::sync::PoisonError::into_inner).append(&rec);
-    if let Some(p) = d.lock().procs.iter_mut().find(|p| p.id == id) {
-        p.output_at = Some(rec.ts);
-    }
     let mut v = serde_json::to_value(rec).expect("record serializes");
     v["process"] = id.into();
     v["cursor"] = logs::cursor(id, off).into();
@@ -125,38 +122,46 @@ fn emit_block(
 /// goes out when the next one starts, the stream ends, or 200 ms pass without a line, so live
 /// output lags by that at most. A build's (and an exec's) lines go through the adapter's `progress`
 /// first, which may leave some out; returns the stream's last progress, None once the build part of
-/// an exec is over.
+/// an exec is over. Once `cut` completes it stops reading, with what it read so far logged.
 pub(super) async fn pump(
     sink: Sink<'_>,
     r: impl AsyncRead + Unpin,
     src: Source,
     mut watch: bool,
+    cut: impl Future<Output = ()>,
 ) -> Option<eco::Progress> {
     let Sink { d, id, log, e } = sink;
-    let mut lines = BufReader::new(r).split(b'\n');
+    let mut r = BufReader::new(r);
+    // `read_until` keeps a line cut short in `buf`; once `cut`, `left` holds the rest `r` had read.
+    let (mut buf, mut left) = (vec![], None::<std::io::Cursor<Vec<u8>>>);
+    tokio::pin!(cut);
     let (mut counted_at, mut shown_at) = (0, 0);
     let mut block = Block::default();
     let tracks =
         src == Source::Build || d.lock().procs.iter().any(|p| p.id == id && p.kind == "exec");
     let (mut progress, mut shown, mut estimate) = (None::<eco::Progress>, None, None);
     loop {
-        let next = if block.head.is_some() {
-            if let Ok(next) =
-                tokio::time::timeout(Duration::from_millis(200), lines.next_segment()).await
-            {
-                next
-            } else {
-                if let Some(b) = block.take() {
-                    emit_block(d, id, log, e, src, b);
-                }
-                continue;
-            }
+        let next = if let Some(rest) = &mut left {
+            std::io::BufRead::read_until(rest, b'\n', &mut buf)
         } else {
-            lines.next_segment().await
+            tokio::select! {
+                next = r.read_until(b'\n', &mut buf) => next,
+                () = &mut cut => {
+                    left = Some(std::io::Cursor::new(r.buffer().to_vec()));
+                    continue;
+                }
+                () = tokio::time::sleep(Duration::from_millis(200)), if block.head.is_some() => {
+                    if let Some(b) = block.take() {
+                        emit_block(d, id, log, e, src, b);
+                    }
+                    continue;
+                }
+            }
         };
-        let Ok(Some(l)) = next else { break };
+        let l = next.ok().filter(|_| !buf.is_empty()).map(|_| std::mem::take(&mut buf));
+        let Some(l) = l else { break };
         let raw = String::from_utf8_lossy(&l);
-        let raw = raw.trim_end_matches('\r');
+        let raw = raw.trim_end_matches(['\r', '\n']);
         let raw = if tracks {
             let kept = e.progress(raw, &mut progress);
             let tests_started = e.outcome(raw).is_some();
@@ -177,13 +182,21 @@ pub(super) async fn pump(
                 }
                 d.changed();
             }
-            match kept {
-                Some(k) => k,
-                None => continue,
-            }
+            kept
         } else {
-            raw.into()
+            Some(raw.into())
         };
+        // Every line read is output; only a kept one (its text as `progress` kept it) says whether
+        // it waits on a lock.
+        let blocked = raw.as_deref().map(eco::waits_for_lock);
+        let flipped = d.lock().procs.iter_mut().find(|p| p.id == id).is_some_and(|p| {
+            p.output_at = Some(now_ms());
+            blocked.is_some_and(|b| std::mem::replace(&mut p.blocked, b) != b)
+        });
+        if flipped {
+            d.changed();
+        }
+        let Some(raw) = raw else { continue };
         let raw = raw.as_ref();
         let joins = block.head.as_ref().is_some_and(|(_, open)| e.continues(open, raw));
         let (starts, done) = block.push(now_ms(), raw, joins);
@@ -198,16 +211,6 @@ pub(super) async fn pump(
             if let Some(p) = d.lock().procs.iter_mut().find(|p| p.id == id) {
                 p.stage = Stage::Launched;
             }
-            d.changed();
-        }
-        let blocked = eco::waits_for_lock(raw);
-        let flipped = d
-            .lock()
-            .procs
-            .iter_mut()
-            .find(|p| p.id == id)
-            .is_some_and(|p| std::mem::replace(&mut p.blocked, blocked) != blocked);
-        if flipped {
             d.changed();
         }
         if let Some(outcome) = e.outcome(raw).filter(|_| src != Source::Build) {
@@ -251,9 +254,13 @@ fn last_steps(d: &D, id: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::Daemon;
+    use crate::daemon::leases::{Lease, Leases};
     use crate::daemon::problems::build_problems;
     use crate::daemon::testkit::*;
     use std::path::Path;
+    use std::sync::Arc;
+    use tokio::io::AsyncWriteExt as _;
 
     #[test]
     fn a_swift_diagnostic_is_one_record_with_its_excerpt_and_notes() {
@@ -335,5 +342,36 @@ mod tests {
             eco::diagnostic(lines[0]),
             "the same problem as its header line"
         );
+    }
+
+    #[tokio::test]
+    async fn a_cut_pump_logs_its_open_record_and_the_line_it_had_begun() {
+        let d: D = Arc::new(Daemon {
+            st: Mutex::new(state(Leases::default())),
+            tx: tokio::sync::broadcast::channel(16).0,
+            dir: scratch(),
+            logs: scratch(),
+            built: 0,
+            wake: tokio::sync::Notify::default(),
+        });
+        d.lock().procs.push(my_app("APP-1", vec![], &Lease::default(), true));
+        let path = scratch().join("cut.log");
+        let log = Mutex::new(LogFile::open(&path).unwrap());
+        // Still open, as a pipe a leftover process holds.
+        let (mut w, rd) = tokio::io::duplex(1024);
+        w.write_all(b"first\nsecond\nbegun").await.unwrap();
+        let sink = Sink {
+            d: &d,
+            id: "APP-1",
+            log: &log,
+            e: &eco::Task,
+        };
+        let cut = tokio::time::sleep(Duration::from_millis(100));
+        pump(sink, rd, Source::Stdout, false, cut).await;
+        let (recs, _) = logs::tail(&path, 10, &logs::Filter::default()).unwrap();
+        let lines: Vec<&str> = recs.iter().map(|r| r.line.as_str()).collect();
+        assert_eq!(lines, ["first", "second", "begun"]);
+        assert!(d.lock().procs[0].output_at.is_some(), "its lines count as output");
+        drop(w);
     }
 }
