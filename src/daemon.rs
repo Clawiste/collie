@@ -22,19 +22,28 @@ mod exec;
 mod herdr;
 mod history;
 mod leases;
+mod lifecycle;
 mod methods;
 mod output;
+mod prepare;
 mod problems;
 mod remote;
 mod remote_copy;
+mod remote_mirror;
+mod remote_watch;
 mod results;
 mod run;
+mod run_leases;
 mod serve;
 mod services;
+mod sim_devices;
+mod sim_templates;
 mod sims;
 mod slots;
+mod stop;
 #[cfg(test)]
 mod testkit;
+mod wait;
 
 use leases::Leases;
 

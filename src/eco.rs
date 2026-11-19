@@ -17,7 +17,10 @@ mod task;
 #[cfg(test)]
 mod testkit;
 mod xcode;
+mod xcode_build;
 mod xcode_device;
+mod xcode_launch;
+mod xcode_output;
 
 use config::config;
 

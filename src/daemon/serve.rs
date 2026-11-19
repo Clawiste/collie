@@ -1,12 +1,13 @@
-use super::exec::{kill_group, started, stop_where, survivors};
 use super::herdr::watch_herdr;
 use super::history::prune_soon;
 use super::leases::{Leases, expire_leases};
 use super::methods::conn;
-use super::remote::{end_forward, watch_remote};
+use super::remote_watch::{end_forward, watch_remote};
 use super::services::{docker, orphans, remove_containers};
-use super::sims::{drain_retirements, retire_sims, template_udids};
+use super::sim_devices::{drain_retirements, retire_sims};
+use super::sim_templates::template_udids;
 use super::slots::{seat_build_dibs, watch_builds};
+use super::stop::{kill_group, started, stop_where, survivors};
 use super::{D, Daemon, State, build_time, logs_dir, now_ms, socket_path, stamp, state_dir};
 use crate::builds::{self, Slots};
 use crate::eco;

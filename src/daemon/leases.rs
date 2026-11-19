@@ -1,9 +1,10 @@
-use super::exec::stop_where;
 use super::herdr::agent_name;
 use super::serve::background;
 use super::services::new_service;
-use super::sims::{SimSpec, new_sim, template_udids};
+use super::sim_devices::{SimSpec, new_sim};
+use super::sim_templates::template_udids;
 use super::slots::build_dib;
+use super::stop::stop_where;
 use super::{D, coded, now_ms, port_open, who};
 use crate::builds;
 use crate::eco::{self, Platform as _, Sim};

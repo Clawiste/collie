@@ -11,8 +11,11 @@
 - TUI: a view (sidebar tab, pane) is one file in `src/tui/` holding its `draw_*` and the `impl App`
   methods that build its rows; key/mouse/`act` stay in `tui/input.rs`; `App`'s fields stay in
   `src/tui.rs`.
+- CLI: `src/main.rs` keeps `main`, the clap definitions, the dispatch and the daemon client; each
+  `cmd_*` and its text output go in `src/cli/<topic>.rs`, shared output (`print`) in `src/cli.rs`.
 - Tests live in `#[cfg(test)] mod tests` of the file they test; helpers shared across files go in
-  `<area>/testkit.rs`; end-to-end CLI tests in `tests/cli.rs`.
+  `<area>/testkit.rs`; end-to-end CLI tests in `tests/cli/<topic>.rs`, declared from `tests/cli.rs`
+  with `#[path]`, their harness in `tests/cli/harness.rs`.
 - Visibility: `pub(super)` within an area; what other areas use is `pub(crate)` and re-exported
   from the area root, so callers keep `crate::<area>::X`.
 - A file nearing ~1000 lines is split by responsibility in its own move-only commit before the

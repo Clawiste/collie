@@ -1,0 +1,115 @@
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+
+/// Each test daemon leases from its own port pool, so two of them would hand out the same port at
+/// once.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+/// A daemon with its own state dir and no herdr; stopped on drop.
+pub(crate) struct Daemon(pub(crate) PathBuf, Option<MutexGuard<'static, ()>>);
+
+impl Daemon {
+    pub(crate) fn new(name: &str) -> Self {
+        let turn = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut d = Self::beside(name);
+        d.1 = Some(turn);
+        d
+    }
+
+    /// A second daemon within a test that holds `ONE_AT_A_TIME` already (its first one's).
+    pub(crate) fn beside(name: &str) -> Self {
+        let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let dir = tmp.join(name);
+        // A daemon an earlier, crashed run left here would outlive its deleted dir.
+        drop(
+            Command::new(env!("CARGO_BIN_EXE_collie"))
+                .args(["daemon", "stop"])
+                .env("COLLIE_STATE_DIR", &dir)
+                .env("HERDR_SOCKET_PATH", dir.join("no-herdr.sock"))
+                .env_remove("HERDR_PANE_ID")
+                .output(),
+        );
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Above every test's dir, which some tests list: their work repos never see the repo's own
+        // tasks.
+        std::fs::write(tmp.join("collie.toml"), "").unwrap();
+        Self(dir, None)
+    }
+
+    /// `collie --json <args>` in the node fixture as herdr pane `holder`.
+    pub(crate) fn cmd(&self, holder: &str, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_collie"));
+        cmd.arg("--json")
+            .args(args)
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/node-app"))
+            .env("COLLIE_STATE_DIR", &self.0)
+            .env("HERDR_SOCKET_PATH", self.0.join("no-herdr.sock"))
+            .env("HERDR_PANE_ID", holder)
+            // Inside a GitHub Actions job, it would stop the client starting a daemon.
+            .env_remove("RUNNER_TRACKING_ID");
+        cmd
+    }
+
+    pub(crate) fn collie(&self, holder: &str, args: &[&str]) -> (bool, Value) {
+        let out = self.cmd(holder, args).output().unwrap();
+        let text = if out.status.success() { out.stdout } else { out.stderr };
+        (out.status.success(), serde_json::from_slice(&text).unwrap_or(Value::Null))
+    }
+
+    /// `collie` as holder `t:p1`, in `dir` rather than the node fixture.
+    pub(crate) fn collie_in(&self, dir: &Path, args: &[&str]) -> (bool, Value) {
+        let out = self.cmd("t:p1", args).current_dir(dir).output().unwrap();
+        let text = if out.status.success() { out.stdout } else { out.stderr };
+        (out.status.success(), serde_json::from_slice(&text).unwrap_or(Value::Null))
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        self.collie("t:p0", &["daemon", "stop"]);
+        drop(self.1.take());
+    }
+}
+
+/// The log lines of `target`'s latest process (`logs --json` prints a record per line, then the
+/// cursor).
+pub(crate) fn lines(d: &Daemon, target: &str) -> Vec<String> {
+    let out = d.cmd("t:p1", &["logs", target]).output().unwrap();
+    let recs = out
+        .stdout
+        .split(|&b| b == b'\n')
+        .filter_map(|l| serde_json::from_slice::<Value>(l).ok());
+    recs.filter_map(|r| r["line"].as_str().map(String::from)).collect()
+}
+
+/// Polls `f` for up to 20 s: the remote is read every 5 s.
+pub(crate) fn until(what: &str, f: impl Fn() -> bool) {
+    let t0 = std::time::Instant::now();
+    while !f() {
+        assert!(t0.elapsed() < Duration::from_secs(20), "timed out waiting until {what}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// `<A>/work/<name>`, a git repo of its own (a worktree is synced from its git root), with
+/// `fixture`'s files.
+pub(crate) fn work_repo(a: &Daemon, name: &str, fixture: Option<&str>) -> PathBuf {
+    let dir = a.0.join("work").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    if let Some(f) = fixture {
+        let src = format!("{}/tests/fixtures/{f}/.", env!("CARGO_MANIFEST_DIR"));
+        assert!(Command::new("cp").args(["-R", &src]).arg(&dir).status().unwrap().success());
+    }
+    let git = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .status();
+    assert!(git.unwrap().success());
+    dir
+}
