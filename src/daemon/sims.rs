@@ -1,21 +1,24 @@
-use super::{At as _, D, coded, detect, repo_of};
+use super::{At as _, Shared, coded, detect, repo_of};
 use crate::eco::{self, Platform, Resource, Sim, SimKind, Target};
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::PoisonError;
+use tokio::task;
 
-/// `t`'s repo key in `sims.json`, and its stored choice there (`{"device": id, "runtime": id,
+/// `target`'s repo key in `sims.json`, and its stored choice there (`{"device": id, "runtime": id,
 /// "head": bool}`, just `{"head": bool}` before a kind is picked, or null; plus `"physical": udid`
 /// while a physical device is chosen).
-pub(super) fn stored(path: &Path, t: &Target) -> (String, Value) {
-    let repo = repo_of(&t.dir);
-    let all: Value = std::fs::read(path)
+pub(super) fn stored(path: &Path, target: &Target) -> (String, Value) {
+    let repo = repo_of(&target.dir);
+    let all: Value = fs::read(path)
         .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
-    let choice = all.at(&repo).at(&t.name).clone();
+    let choice = all.at(&repo).at(&target.name).clone();
     (repo, choice)
 }
 
@@ -24,59 +27,61 @@ pub(super) fn stored(path: &Path, t: &Target) -> (String, Value) {
 pub(super) static SIMS: Mutex<()> = Mutex::new(());
 
 pub(super) fn store(path: &Path, repo: &str, target: &str, choice: Option<Value>) -> Result<()> {
-    let mut all: Value = std::fs::read(path)
+    let mut all: Value = fs::read(path)
         .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
     match choice {
-        Some(c) => *all.at_mut(repo).at_mut(target) = c,
-        None => drop(all.at_mut(repo).as_object_mut().map(|m| m.remove(target))),
+        Some(picked) => *all.at_mut(repo).at_mut(target) = picked,
+        None => drop(all.at_mut(repo).as_object_mut().map(|map| map.remove(target))),
     }
     if all.at(repo).as_object().is_some_and(serde_json::Map::is_empty) {
-        drop(all.as_object_mut().map(|m| m.remove(repo)));
+        drop(all.as_object_mut().map(|map| map.remove(repo)));
     }
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&all)?)?;
-    Ok(std::fs::rename(&tmp, path)?)
+    fs::write(&tmp, serde_json::to_vec_pretty(&all)?)?;
+    Ok(fs::rename(&tmp, path)?)
 }
 
 /// What `sim.set` stores: `head`, plus the kind only once one has been picked, so `--head` alone
 /// keeps following the default kind; plus `physical` (the UDID `sim.set` resolved, else the stored
 /// one unless a kind is picked now). The kind is kept while a device is chosen, so switching back
-/// restores it. `k` is the kind resolved from `p`'s device or runtime; needed only when `p` picks
-/// one. `slim` (`p`'s `"on"`, `"off"` or an except list) is kept likewise.
+/// restores it. `kind` is the kind resolved from `params`'s device or runtime; needed only when
+/// `params` picks one. `slim` (`params`'s `"on"`, `"off"` or an except list) is kept likewise.
 pub(super) fn next_choice(
     choice: &Value,
-    p: &Value,
-    k: Option<&SimKind>,
+    params: &Value,
+    kind: Option<&SimKind>,
     physical: Option<&str>,
 ) -> Value {
-    let head = p["head"].as_bool().unwrap_or_else(|| choice["head"] == true);
-    let picked = p["device"].is_string() || p["runtime"].is_string();
-    let mut next = match (picked.then_some(k).flatten(), choice["device"].is_string()) {
-        (Some(k), _) => json!({"device": k.device, "runtime": k.runtime, "head": head}),
+    let head = params["head"].as_bool().unwrap_or_else(|| choice["head"] == true);
+    let picked = params["device"].is_string() || params["runtime"].is_string();
+    let mut next = match (picked.then_some(kind).flatten(), choice["device"].is_string()) {
+        (Some(picked_kind), _) => {
+            json!({"device": picked_kind.device, "runtime": picked_kind.runtime, "head": head})
+        }
         (None, true) => {
             json!({"device": choice["device"], "runtime": choice["runtime"], "head": head})
         }
         (None, false) => json!({"head": head}),
     };
-    if let Some(u) = physical.or_else(|| choice["physical"].as_str().filter(|_| !picked)) {
-        *next.at_mut("physical") = u.into();
+    if let Some(udid) = physical.or_else(|| choice["physical"].as_str().filter(|_| !picked)) {
+        *next.at_mut("physical") = udid.into();
     }
     // The template outlives any change of kind: a run of another kind just doesn't clone it.
     if choice["template"].is_object() {
         *next.at_mut("template") = choice["template"].clone();
     }
-    let slim = next_slim(choice, p);
+    let slim = next_slim(choice, params);
     if !slim.is_null() {
         *next.at_mut("slim") = slim;
     }
     next
 }
 
-/// The slim setting `sim.set` stores: `p`'s (`"off"`: none), else the stored one.
-pub(super) fn next_slim(choice: &Value, p: &Value) -> Value {
-    match p["slim"].as_str() {
+/// The slim setting `sim.set` stores: `params`'s (`"off"`: none), else the stored one.
+pub(super) fn next_slim(choice: &Value, params: &Value) -> Value {
+    match params["slim"].as_str() {
         Some("off") => Value::Null,
         Some(set) => json!(except_list(set)),
         None => choice["slim"].clone(),
@@ -85,15 +90,15 @@ pub(super) fn next_slim(choice: &Value, p: &Value) -> Value {
 
 /// An except list as typed (`on`: none, `icloud,web`), sorted so equal settings compare equal.
 pub(super) fn except_list(set: &str) -> Vec<String> {
-    let mut l: Vec<String> = set
+    let mut list: Vec<String> = set
         .split(',')
         .map(str::trim)
-        .filter(|c| !c.is_empty() && *c != "on")
+        .filter(|category| !category.is_empty() && *category != "on")
         .map(String::from)
         .collect();
-    l.sort();
-    l.dedup();
-    l
+    list.sort();
+    list.dedup();
+    list
 }
 
 /// A run's slim setting: its own `slim` param (`false`: stock; an array: slim but for those
@@ -113,22 +118,24 @@ pub(super) fn slim_for(
         }
         return Ok(None);
     }
-    let v = if param.is_null() { stored } else { param };
-    let list = v
-        .as_array()
-        .map(|a| a.iter().map(|c| c.as_str().map(String::from)).collect::<Option<Vec<_>>>());
-    match (v, list) {
+    let chosen = if param.is_null() { stored } else { param };
+    let parsed = chosen.as_array().map(|list| {
+        list.iter()
+            .map(|category| category.as_str().map(String::from))
+            .collect::<Option<Vec<_>>>()
+    });
+    match (chosen, parsed) {
         (Value::Null | Value::Bool(false), _) => Ok(None),
-        (_, Some(Some(mut l))) => {
-            l.sort();
-            l.dedup();
-            Ok(Some(l))
+        (_, Some(Some(mut list))) => {
+            list.sort();
+            list.dedup();
+            Ok(Some(list))
         }
         _ => bail!(coded(
             "bad_request",
             format!(
-                "slim is {v}: it takes false (stock) or an array of categories to keep ([]: slim \
-                everything)"
+                "slim is {chosen}: it takes false (stock) or an array of categories to keep \
+                ([]: slim everything)"
             )
         )),
     }
@@ -138,7 +145,7 @@ pub(super) fn slim_for(
 /// an unknown one, `simslim_missing` when it isn't installed.
 pub(super) fn check_slim(pf: &dyn Platform, except: &[String]) -> Result<()> {
     let known = pf.slim_categories()?;
-    if let Some(bad) = except.iter().find(|c| !known.contains(c)) {
+    if let Some(bad) = except.iter().find(|category| !known.contains(category)) {
         bail!(coded(
             "bad_request",
             format!("no simslim category {bad}; there are: {}", known.join(", "))
@@ -150,23 +157,24 @@ pub(super) fn check_slim(pf: &dyn Platform, except: &[String]) -> Result<()> {
 /// `targets`' and `sim.set`'s `physical`: the chosen device as `sims` lists it, or a stand-in when
 /// it isn't listed.
 pub(super) fn physical_json(list: &[eco::Physical], udid: &str) -> Value {
-    list.iter()
-        .find(|d| d.udid == udid)
-        .map_or_else(|| json!({"udid": udid, "name": udid, "state": "unavailable"}), |d| json!(d))
+    list.iter().find(|device| device.udid == udid).map_or_else(
+        || json!({"udid": udid, "name": udid, "state": "unavailable"}),
+        |device| json!(device),
+    )
 }
 
 /// `targets`' `sim`: the kind a run without overrides uses. Names fall back to ids when it isn't
 /// installed.
 pub(super) fn sim_json(pf: &dyn Platform, rts: &Result<Vec<Value>>, choice: &Value) -> Value {
-    match rts.as_ref().map(|r| pf.resolve(r, choice, None, None)) {
-        Ok(Ok(k)) => {
-            let mut v = json!(k);
-            *v.at_mut("default") = choice["device"].is_null().into();
-            *v.at_mut("installed") = true.into();
-            *v.at_mut("head") = (choice["head"] == true).into();
-            *v.at_mut("template") = choice["template"].is_object().into();
-            *v.at_mut("slim") = choice["slim"].clone();
-            v
+    match rts.as_ref().map(|runtimes| pf.resolve(runtimes, choice, None, None)) {
+        Ok(Ok(kind)) => {
+            let mut shown = json!(kind);
+            *shown.at_mut("default") = choice["device"].is_null().into();
+            *shown.at_mut("installed") = true.into();
+            *shown.at_mut("head") = (choice["head"] == true).into();
+            *shown.at_mut("template") = choice["template"].is_object().into();
+            *shown.at_mut("slim") = choice["slim"].clone();
+            shown
         }
         _ if choice["device"].is_null() => Value::Null,
         _ => {
@@ -185,29 +193,32 @@ pub(super) fn sim_json(pf: &dyn Platform, rts: &Result<Vec<Value>>, choice: &Val
     }
 }
 
-/// Where a run of `t` goes: the stored physical device (checked ready) unless the run overrides the
-/// simulator kind, else the simulator kind (the overrides, else the stored choice, else the
-/// default) and whether it shows. Also the target's template, for a new simulator to clone.
+/// Where a run of `target` goes: the stored physical device (checked ready) unless the run
+/// overrides the simulator kind, else the simulator kind (the overrides, else the stored choice,
+/// else the default) and whether it shows. Also the target's template, for a new simulator to
+/// clone.
 pub(super) async fn destination(
-    d: &D,
+    daemon: &Shared,
     pf: &'static dyn Platform,
-    t: &Target,
+    target: &Target,
     device: Option<&str>,
     runtime: Option<&str>,
     dev: Option<String>,
 ) -> Result<(Option<SimKind>, Option<Sim>, bool, Option<Sim>)> {
-    let (path, t, device, runtime) = (
-        d.dir.join("sims.json"),
-        t.clone(),
+    let (path, target_owned, device_owned, runtime_owned) = (
+        daemon.dir.join("sims.json"),
+        target.clone(),
         device.map(String::from),
         runtime.map(String::from),
     );
-    tokio::task::spawn_blocking(move || {
-        let choice = stored(&path, &t).1;
-        if let (Some(u), None, None) = (choice.at("physical").as_str(), &device, &runtime) {
+    task::spawn_blocking(move || {
+        let choice = stored(&path, &target_owned).1;
+        if let (Some(udid), None, None) =
+            (choice.at("physical").as_str(), &device_owned, &runtime_owned)
+        {
             return Ok((
                 None,
-                Some(pf.find_physical(&pf.physical_devices()?, u, true)?.sim()),
+                Some(pf.find_physical(&pf.physical_devices()?, udid, true)?.sim()),
                 false,
                 None,
             ));
@@ -215,8 +226,8 @@ pub(super) async fn destination(
         let kind = pf.resolve(
             &pf.runtimes(dev.as_deref())?,
             &choice,
-            device.as_deref(),
-            runtime.as_deref(),
+            device_owned.as_deref(),
+            runtime_owned.as_deref(),
         )?;
         Ok((
             Some(kind),
@@ -228,39 +239,40 @@ pub(super) async fn destination(
     .await?
 }
 
-/// `targets`: the targets in `cwd`, each with what it needs and, unless `p["sims"]` is false, its
-/// simulator choice.
-pub(super) async fn targets(d: &D, cwd: &Path, p: &Value) -> Result<Value> {
-    let ts = detect(cwd).await?;
-    let path = d.dir.join("sims.json");
-    let sims = p["sims"] != false;
-    let ts = tokio::task::spawn_blocking(move || {
+/// `targets`: the targets in `cwd`, each with what it needs and, unless `params["sims"]` is false,
+/// its simulator choice.
+pub(super) async fn targets(daemon: &Shared, cwd: &Path, params: &Value) -> Result<Value> {
+    let detected = detect(cwd).await?;
+    let path = daemon.dir.join("sims.json");
+    let sims = params["sims"] != false;
+    let ts = task::spawn_blocking(move || {
         // Each platform's lists, read once.
         let (mut rts, mut phys) = (HashMap::new(), HashMap::new());
-        ts.iter()
-            .map(|t| {
-                let e = eco::get(&t.ecosystem)?;
-                let needs = e.needs(t);
-                let mut v = json!(t);
+        detected
+            .iter()
+            .map(|target| {
+                let eco = eco::get(&target.ecosystem)?;
+                let needs = eco.needs(target);
+                let mut shown = json!(target);
                 if let (true, true, Some(pf)) =
-                    (sims, needs.contains(&Resource::Simulator), e.platform())
+                    (sims, needs.contains(&Resource::Simulator), eco.platform())
                 {
-                    let choice = stored(&path, t).1;
-                    *v.at_mut("sim") = sim_json(
+                    let choice = stored(&path, target).1;
+                    *shown.at_mut("sim") = sim_json(
                         pf,
                         rts.entry(pf.id()).or_insert_with(|| pf.runtimes(None)),
                         &choice,
                     );
-                    if let Some(u) = choice.at("physical").as_str() {
-                        *v.at_mut("sim").at_mut("physical") = physical_json(
+                    if let Some(udid) = choice.at("physical").as_str() {
+                        *shown.at_mut("sim").at_mut("physical") = physical_json(
                             phys.entry(pf.id())
                                 .or_insert_with(|| pf.physical_devices().unwrap_or_default()),
-                            u,
+                            udid,
                         );
                     }
                 }
-                *v.at_mut("needs") = json!(needs);
-                Ok(v)
+                *shown.at_mut("needs") = json!(needs);
+                Ok(shown)
             })
             .collect::<Result<Vec<_>>>()
     });
@@ -268,22 +280,22 @@ pub(super) async fn targets(d: &D, cwd: &Path, p: &Value) -> Result<Value> {
 }
 
 /// `sims`: the simulator runtimes and kinds, the physical devices, and every stored template.
-pub(super) async fn sims(d: &D) -> Result<Value> {
-    let path = d.dir.join("sims.json");
-    let sims = tokio::task::spawn_blocking(move || {
+pub(super) async fn sims(daemon: &Shared) -> Result<Value> {
+    let path = daemon.dir.join("sims.json");
+    let sims = task::spawn_blocking(move || {
         // iOS's lists, in iOS's shape; a second platform would give `sims` a `platform` param.
         let pf = &eco::Ios;
-        let mut v = eco::sims_json(&pf.runtimes(None)?);
+        let mut sims = eco::sims_json(&pf.runtimes(None)?);
         match pf.physical_devices() {
-            Ok(ds) => *v.at_mut("physical") = json!(ds),
-            Err(e) => {
-                *v.at_mut("physical") = json!([]);
-                *v.at_mut("physical_error") = format!("{e:#}").into();
+            Ok(ds) => *sims.at_mut("physical") = json!(ds),
+            Err(err) => {
+                *sims.at_mut("physical") = json!([]);
+                *sims.at_mut("physical_error") = format!("{err:#}").into();
             }
         }
-        let all: Value = std::fs::read(&path)
+        let all: Value = fs::read(&path)
             .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
         let mut templates = vec![];
         for (repo, targets) in all.as_object().into_iter().flatten() {
@@ -291,7 +303,7 @@ pub(super) async fn sims(d: &D) -> Result<Value> {
                 .as_object()
                 .into_iter()
                 .flatten()
-                .filter(|(_, c)| c["template"].is_object())
+                .filter(|(_, choice)| choice["template"].is_object())
             {
                 let mut tm = choice["template"].clone();
                 *tm.at_mut("repo") = repo.as_str().into();
@@ -299,32 +311,40 @@ pub(super) async fn sims(d: &D) -> Result<Value> {
                 templates.push(tm);
             }
         }
-        *v.at_mut("templates") = templates.into();
-        Ok::<_, anyhow::Error>(v)
+        *sims.at_mut("templates") = templates.into();
+        Ok::<_, anyhow::Error>(sims)
     });
     sims.await?
 }
 
 /// `sim.set`: stores `target`'s simulator choice (kind, physical device, head, slim, or `reset`).
-pub(super) async fn set_sim(d: &D, cwd: &Path, target: Option<&str>, p: &Value) -> Result<Value> {
-    let name = target.context("missing target")?;
-    let t = detect(cwd).await?.into_iter().find(|t| t.name == name);
-    let t =
-        t.ok_or_else(|| coded("not_found", format!("no target {name} in {}", cwd.display())))?;
-    let e = eco::get(&t.ecosystem)?;
-    let (true, Some(pf)) = (e.needs(&t).contains(&Resource::Simulator), e.platform()) else {
+pub(super) async fn set_sim(
+    daemon: &Shared,
+    cwd: &Path,
+    target_name: Option<&str>,
+    params: &Value,
+) -> Result<Value> {
+    let name = target_name.context("missing target")?;
+    let found = detect(cwd).await?.into_iter().find(|candidate| candidate.name == name);
+    let target = found
+        .ok_or_else(|| coded("not_found", format!("no target {name} in {}", cwd.display())))?;
+    let eco = eco::get(&target.ecosystem)?;
+    let (true, Some(pf)) = (eco.needs(&target).contains(&Resource::Simulator), eco.platform())
+    else {
         bail!(coded("bad_request", format!("{name} does not run on a simulator")));
     };
-    if p.at("physical").is_string()
-        && (p.at("device").is_string() || p.at("runtime").is_string() || p.at("reset") == true)
+    if params.at("physical").is_string()
+        && (params.at("device").is_string()
+            || params.at("runtime").is_string()
+            || params.at("reset") == true)
     {
         bail!(coded(
             "bad_request",
             "physical picks a device instead of a simulator kind: pass it alone"
         ));
     }
-    if let Some(set) = p.at("slim").as_str() {
-        if p.at("physical").is_string() {
+    if let Some(set) = params.at("slim").as_str() {
+        if params.at("physical").is_string() {
             bail!(coded(
                 "bad_request",
                 "simslim is simulator-only: --slim doesn't go with --physical"
@@ -332,16 +352,16 @@ pub(super) async fn set_sim(d: &D, cwd: &Path, target: Option<&str>, p: &Value) 
         }
         if set != "off" {
             let except = except_list(set);
-            tokio::task::spawn_blocking(move || check_slim(pf, &except)).await??;
+            task::spawn_blocking(move || check_slim(pf, &except)).await??;
         }
     }
-    let (path, p) = (d.dir.join("sims.json"), p.clone());
-    let set = tokio::task::spawn_blocking(move || {
+    let (path, owned) = (daemon.dir.join("sims.json"), params.clone());
+    let set = task::spawn_blocking(move || {
         // Resolved only when a kind is picked, so choosing a physical device needs no simulator
         // runtime.
         let rts = pf.runtimes(None);
         let mut list = None;
-        let physical = match p.at("physical").as_str() {
+        let physical = match owned.at("physical").as_str() {
             Some(wanted) => Some(
                 pf.find_physical(list.insert(pf.physical_devices()?), wanted, false)?
                     .udid
@@ -349,41 +369,41 @@ pub(super) async fn set_sim(d: &D, cwd: &Path, target: Option<&str>, p: &Value) 
             ),
             None => None,
         };
-        let _sims = SIMS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (repo, choice) = stored(&path, &t);
-        let next = if p.at("reset") == true {
+        let _sims = SIMS.lock().unwrap_or_else(PoisonError::into_inner);
+        let (repo, choice) = stored(&path, &target);
+        let next = if owned.at("reset") == true {
             // Back to the default kind; the template (`sims template --rm` deletes it) and slim
             // stay, unless this call sets slim too.
             let mut kept = serde_json::Map::new();
-            for (k, v) in [
+            for (key, value) in [
                 ("template", choice.at("template").clone()),
-                ("slim", next_slim(&choice, &p)),
+                ("slim", next_slim(&choice, &owned)),
             ] {
-                if !v.is_null() {
-                    drop(kept.insert(k.into(), v));
+                if !value.is_null() {
+                    drop(kept.insert(key.into(), value));
                 }
             }
-            let kept = (!kept.is_empty()).then_some(Value::Object(kept));
-            store(&path, &repo, &t.name, kept.clone())?;
-            kept.unwrap_or(Value::Null)
+            let kept_value = (!kept.is_empty()).then_some(Value::Object(kept));
+            store(&path, &repo, &target.name, kept_value.clone())?;
+            kept_value.unwrap_or(Value::Null)
         } else {
-            let picked = match (p.at("device").as_str(), p.at("runtime").as_str(), &rts) {
+            let picked = match (owned.at("device").as_str(), owned.at("runtime").as_str(), &rts) {
                 (None, None, _) => None,
-                (dev, rt, Ok(rts)) => Some(pf.resolve(rts, &choice, dev, rt)?),
+                (dev, rt, Ok(listed)) => Some(pf.resolve(listed, &choice, dev, rt)?),
                 (_, _, Err(err)) => bail!(coded("no_xcode", format!("{err:#}"))),
             };
-            let next = next_choice(&choice, &p, picked.as_ref(), physical.as_deref());
-            store(&path, &repo, &t.name, Some(next.clone()))?;
+            let next = next_choice(&choice, &owned, picked.as_ref(), physical.as_deref());
+            store(&path, &repo, &target.name, Some(next.clone()))?;
             next
         };
         let mut sim = sim_json(pf, &rts, &next);
-        if let Some(u) = next.at("physical").as_str() {
+        if let Some(udid) = next.at("physical").as_str() {
             *sim.at_mut("physical") = physical_json(
                 &list.take().unwrap_or_else(|| pf.physical_devices().unwrap_or_default()),
-                u,
+                udid,
             );
         }
-        Ok::<_, anyhow::Error>(json!({"target": t.name, "sim": sim}))
+        Ok::<_, anyhow::Error>(json!({"target": target.name, "sim": sim}))
     });
     set.await?
 }
@@ -399,34 +419,35 @@ mod tests {
     #[test]
     fn head_alone_keeps_following_the_default_kind() {
         let iphone = |id: &str| json!({"identifier": id, "name": id, "productFamily": "iPhone"});
-        let rt = |v: &str, devices: Vec<Value>| {
+        let rt = |version: &str, devices: Vec<Value>| {
             json!({
-                "identifier": v, "name": v, "version": v, "supportedDeviceTypes": devices
+                "identifier": version, "name": version, "version": version,
+                "supportedDeviceTypes": devices
             })
         };
         let rts = vec![rt("27.0", vec![iphone("18 Pro"), iphone("17 Pro")])];
-        let k = eco::resolve(&rts, &Value::Null, None, None).unwrap();
-        let next = next_choice(&Value::Null, &json!({"head": true}), Some(&k), None);
+        let kind = eco::resolve(&rts, &Value::Null, None, None).unwrap();
+        let next = next_choice(&Value::Null, &json!({"head": true}), Some(&kind), None);
         assert_eq!(next, json!({"head": true}));
-        let v = sim_json(&eco::Ios, &Ok(rts.clone()), &next);
+        let shown = sim_json(&eco::Ios, &Ok(rts.clone()), &next);
         assert_eq!(
-            (&v["default"], &v["head"], &v["device_name"]),
+            (&shown["default"], &shown["head"], &shown["device_name"]),
             (&json!(true), &json!(true), &json!("18 Pro"))
         );
         // A newer runtime installed later becomes the kind, since nothing was pinned.
         let newer = vec![rt("28.0", vec![iphone("19 Pro")]), rts[0].clone()];
         assert_eq!(sim_json(&eco::Ios, &Ok(newer), &next)["device_name"], "19 Pro");
         let picked = eco::resolve(&rts, &next, Some("17 Pro"), None).unwrap();
-        let next = next_choice(&next, &json!({"device": "17 Pro"}), Some(&picked), None);
-        assert_eq!(next, json!({"device": "17 Pro", "runtime": "27.0", "head": true}));
-        assert_eq!(sim_json(&eco::Ios, &Ok(rts), &next)["default"], false);
+        let again = next_choice(&next, &json!({"device": "17 Pro"}), Some(&picked), None);
+        assert_eq!(again, json!({"device": "17 Pro", "runtime": "27.0", "head": true}));
+        assert_eq!(sim_json(&eco::Ios, &Ok(rts), &again)["default"], false);
     }
 
     #[test]
     fn a_runs_slim_flag_beats_the_stored_setting_and_carry_keeps_to_it() {
-        let some = |v: &[&str]| Some(v.iter().map(ToString::to_string).collect::<Vec<_>>());
-        let code = |r: Result<Option<Vec<String>>>| {
-            r.unwrap_err().downcast_ref::<Coded>().unwrap().0.clone()
+        let some = |words: &[&str]| Some(words.iter().map(ToString::to_string).collect::<Vec<_>>());
+        let code = |result: Result<Option<Vec<String>>>| {
+            result.unwrap_err().downcast_ref::<Coded>().unwrap().0.clone()
         };
         assert_eq!(slim_for(&Value::Null, &Value::Null, false).unwrap(), None, "neither: stock");
         assert_eq!(
@@ -537,9 +558,9 @@ mod tests {
             "U",
             "head leaves it"
         );
-        let k = eco::resolve(&rts, &next, None, Some("27.0")).unwrap();
+        let kind = eco::resolve(&rts, &next, None, Some("27.0")).unwrap();
         assert_eq!(
-            next_choice(&next, &json!({"runtime": "27.0"}), Some(&k), None),
+            next_choice(&next, &json!({"runtime": "27.0"}), Some(&kind), None),
             json!({"device": "17 Pro", "runtime": "27.0", "head": true})
         );
         let alone = next_choice(&Value::Null, &json!({"physical": "Test iPhone"}), None, Some("U"));

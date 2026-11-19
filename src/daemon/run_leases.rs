@@ -14,24 +14,30 @@ pub(super) fn carry(
     fits: impl Fn(&Lease) -> bool,
 ) -> Option<Lease> {
     let State { procs, leases, .. } = st;
-    procs.iter_mut().filter(|p| from(p)).find_map(|p| {
-        let id = leases.held.iter().find(|l| p.leases.contains(&l.id) && fits(l))?.id;
-        p.leases.retain(|l| *l != id);
+    procs.iter_mut().filter(|proc| from(proc)).find_map(|proc| {
+        let id = leases
+            .held
+            .iter()
+            .find(|lease| proc.leases.contains(&lease.id) && fits(lease))?
+            .id;
+        proc.leases.retain(|lease_id| *lease_id != id);
         leases.renew(id, now_ms())
     })
 }
 
-/// `carry`'s `from` for a simulator run of `t` by `holder`: the holder's own process of `t`, and
-/// for a test also its ended test processes in `t`'s dir (any test target), so a worktree's test
-/// runs share one booted device in turn. Never another test target's running process.
+/// `carry`'s `from` for a simulator run of `target` by `holder`: the holder's own process of
+/// `target`, and for a test also its ended test processes in `target`'s dir (any test target), so a
+/// worktree's test runs share one booted device in turn. Never another test target's running
+/// process.
 pub(super) fn sim_source<'run>(
-    t: &'run Target,
+    target: &'run Target,
     holder: &'run str,
 ) -> impl Fn(&Proc) -> bool + 'run {
-    move |p| {
-        p.holder == holder
-            && p.t.dir == t.dir
-            && (p.t.name == t.name || t.kind == "test" && p.t.kind == "test" && p.ended())
+    move |proc| {
+        proc.holder == holder
+            && proc.spec.dir == target.dir
+            && (proc.spec.name == target.name
+                || target.kind == "test" && proc.spec.kind == "test" && proc.ended())
     }
 }
 
@@ -44,13 +50,13 @@ pub(super) fn sim_fits<'want>(
     kind: &'want SimKind,
     slim: Option<&'want [String]>,
 ) -> impl Fn(&Lease) -> bool + 'want {
-    move |l| {
-        l.simulator.as_ref().is_some_and(|s| {
+    move |lease| {
+        lease.simulator.as_ref().is_some_and(|sim| {
             let persists =
-                || eco::platform(&s.platform).is_some_and(|pf| pf.slim_persists(&s.runtime));
-            s.device == kind.device_name
-                && s.runtime == kind.runtime_name
-                && s.slim.as_deref() == slim
+                || eco::platform(&sim.platform).is_some_and(|pf| pf.slim_persists(&sim.runtime));
+            sim.device == kind.device_name
+                && sim.runtime == kind.runtime_name
+                && sim.slim.as_deref() == slim
                 && (slim.is_none() || persists())
         })
     }
@@ -76,30 +82,32 @@ fn lease_device(
     claim: DeviceClaim<'_>,
 ) -> Result<Lease> {
     let DeviceClaim { holder, agent, take, dev, name } = claim;
-    let on = |l: &Lease| l.device.as_ref().is_some_and(|s| s.udid == dev.udid);
-    if let Some(l) = carry(st, |p| same(p) && (take || p.holder == holder), on) {
+    let on = |lease: &Lease| lease.device.as_ref().is_some_and(|device| device.udid == dev.udid);
+    if let Some(lease) = carry(st, |proc| same(proc) && (take || proc.holder == holder), on) {
         // A take-over hands the device over with the target, so no waiter gets it while the old
         // process stops.
-        let Some(x) = st.leases.held.iter_mut().find(|x| x.id == l.id && x.holder != holder) else {
-            return Ok(l);
+        let Some(x) = st.leases.held.iter_mut().find(|x| x.id == lease.id && x.holder != holder)
+        else {
+            return Ok(lease);
         };
         (x.holder, x.agent) = (holder.into(), agent);
-        let x = x.clone();
+        let saved = x.clone();
         st.leases.save();
-        return Ok(x);
+        return Ok(saved);
     }
     let State { procs, leases, .. } = st;
-    let free_standing =
-        |l: &Lease| l.holder == holder && !procs.iter().any(|p| p.leases.contains(&l.id));
-    if let Some(l) = leases.held.iter_mut().find(|l| on(l) && free_standing(l)) {
+    let free_standing = |lease: &Lease| {
+        lease.holder == holder && !procs.iter().any(|proc| proc.leases.contains(&lease.id))
+    };
+    if let Some(held) = leases.held.iter_mut().find(|lease| on(lease) && free_standing(lease)) {
         // Now the process's: released when it ends, and dropped by a daemon restart like any run
         // lease.
-        (l.run, l.expires_at) = (true, now_ms().saturating_add(TTL_MS));
-        let l = l.clone();
+        (held.run, held.expires_at) = (true, now_ms().saturating_add(TTL_MS));
+        let lease = held.clone();
         leases.save();
-        return Ok(l);
+        return Ok(lease);
     }
-    if let Some(l) = leases.device_lease(&dev.udid) {
+    if let Some(lease) = leases.device_lease(&dev.udid) {
         bail!(coded(
             "busy",
             format!(
@@ -107,7 +115,7 @@ fn lease_device(
                 --no-queue), or run on a simulator this once with `collie run \"{name}\" \
                 --runtime <version>`",
                 dev.name,
-                who(&l.holder, l.agent.as_deref())
+                who(&lease.holder, lease.agent.as_deref())
             )
         ));
     }
@@ -136,7 +144,10 @@ pub(super) fn claim_device(
 ) -> Result<Claimed> {
     let (holder, agent, dev) = (claim.holder, claim.agent.clone(), claim.dev);
     match lease_device(st, same, claim) {
-        Err(e) if queue.is_some() && e.downcast_ref::<Coded>().is_some_and(|c| c.0 == "busy") => {
+        Err(err)
+            if queue.is_some()
+                && err.downcast_ref::<Coded>().is_some_and(|coded| coded.0 == "busy") =>
+        {
             let (_, rx) = st.leases.enqueue(
                 Ask {
                     holder,
@@ -149,25 +160,25 @@ pub(super) fn claim_device(
             );
             Ok((None, Some(rx)))
         }
-        r => r.map(|l| (Some(l), None)),
+        granted => granted.map(|lease| (Some(lease), None)),
     }
 }
 
 /// Makes the lease a queued process `id` was handed its run lease (released with it, dropped by a
 /// daemon restart), renewed. False when the process is gone (the lease is released) or the lease is
 /// (it expired while the build ran).
-pub(super) fn adopt(st: &mut State, id: &str, l: &Lease) -> bool {
+pub(super) fn adopt(st: &mut State, id: &str, lease: &Lease) -> bool {
     let State { procs, leases, .. } = st;
-    let Some(p) = procs.iter_mut().find(|p| p.id == id) else {
-        drop(leases.release(l.id, now_ms()));
+    let Some(proc) = procs.iter_mut().find(|proc| proc.id == id) else {
+        drop(leases.release(lease.id, now_ms()));
         return false;
     };
-    let Some(x) = leases.held.iter_mut().find(|x| x.id == l.id) else {
+    let Some(x) = leases.held.iter_mut().find(|x| x.id == lease.id) else {
         return false;
     };
     (x.run, x.expires_at, x.process) = (true, now_ms().saturating_add(TTL_MS), None);
-    p.leases.push(l.id);
-    p.device.clone_from(&l.device);
+    proc.leases.push(lease.id);
+    proc.device.clone_from(&lease.device);
     leases.save();
     true
 }
@@ -180,12 +191,13 @@ mod tests {
     use crate::daemon::leases::Leases;
     use crate::daemon::stop::stop_where;
     use crate::daemon::testkit::*;
-    use crate::daemon::{D, Daemon, St};
+    use crate::daemon::{Daemon, Shared, St};
     use serde_json::json;
     use std::collections::HashSet;
     use std::os::unix::process::ExitStatusExt as _;
     use std::process::ExitStatus;
     use std::sync::{Arc, Mutex};
+    use tokio::sync::Notify;
     use tokio::sync::{broadcast, mpsc};
 
     #[test]
@@ -202,30 +214,35 @@ mod tests {
             slim: None,
             platform: "ios".into(),
         };
-        let s = ls.grant(Lease {
+        let sim_lease = ls.grant(Lease {
             id,
             holder: "w1:p1".into(),
             simulator: Some(sim),
             run: true,
             ..Default::default()
         });
-        assert!(s.run, "marked at grant, with no window before it");
-        let v = json!(s);
+        assert!(sim_lease.run, "marked at grant, with no window before it");
+        let lease_json = json!(sim_lease);
         assert_eq!(
-            (&v["resource"], &v["simulator"]["name"], v.get("port")),
+            (
+                &lease_json["resource"],
+                &lease_json["simulator"]["name"],
+                lease_json.get("port")
+            ),
             (&json!("simulator"), &json!(format!("collie {id}")), None)
         );
 
-        let p = my_app("APP-1", vec![port.id, s.id], &s, true);
+        let proc = my_app("APP-1", vec![port.id, sim_lease.id], &sim_lease, true);
         let mut st = State {
-            procs: vec![p],
+            procs: vec![proc],
             leases: ls,
             stopping: false,
             writing: HashSet::new(),
             pruned_at: 0,
             slots: Slots::default(),
         };
-        let mine = |h: &'static str| move |pr: &Proc| pr.target == "MyApp" && pr.holder == h;
+        let mine =
+            |holder: &'static str| move |pr: &Proc| pr.target == "MyApp" && pr.holder == holder;
         assert!(
             carry(&mut st, mine("w1:p2"), sim_fits(&kind("iPhone 18 Pro"), None)).is_none(),
             "another holder gets a fresh device"
@@ -236,24 +253,24 @@ mod tests {
         );
         let carried =
             carry(&mut st, mine("w1:p1"), sim_fits(&kind("iPhone 18 Pro"), None)).unwrap();
-        assert_eq!(carried.id, s.id);
+        assert_eq!(carried.id, sim_lease.id);
         assert!(carried.expires_at > TTL_MS, "the restart gets a fresh TTL");
         assert_eq!(
-            st.leases.held.iter().find(|l| l.id == s.id).unwrap().expires_at,
+            st.leases.held.iter().find(|lease| lease.id == sim_lease.id).unwrap().expires_at,
             carried.expires_at
         );
         // what stop_where releases for the restart
         let ids = st.procs[0].leases.clone();
         assert_eq!(
             st.leases
-                .remove(|l| ids.contains(&l.id), 0)
+                .remove(|lease| ids.contains(&lease.id), 0)
                 .iter()
-                .map(|l| l.id)
+                .map(|lease| lease.id)
                 .collect::<Vec<_>>(),
             [port.id]
         );
         _ = rx.try_recv().unwrap_err();
-        drop(st.leases.release(s.id, 0));
+        drop(st.leases.release(sim_lease.id, 0));
         assert_eq!(rx.try_recv().unwrap(), "U1");
     }
 
@@ -283,7 +300,7 @@ mod tests {
         let mut building = my_app("APP-1", vec![failed.id], &failed, false);
         building.state = St::Building;
         let running = my_app("APP-2", vec![exited.id], &exited, true);
-        let d: D = Arc::new(Daemon {
+        let daemon: Shared = Arc::new(Daemon {
             st: Mutex::new(State {
                 procs: vec![building, running],
                 leases: ls,
@@ -296,21 +313,21 @@ mod tests {
             dir: scratch(),
             logs: scratch(),
             built: 0,
-            wake: tokio::sync::Notify::default(),
+            wake: Notify::default(),
         });
-        finish(&d, "APP-1", Some(ExitStatus::from_raw(1 << 8)));
-        finish(&d, "APP-2", Some(ExitStatus::from_raw(0)));
+        finish(&daemon, "APP-1", Some(ExitStatus::from_raw(1 << 8)));
+        finish(&daemon, "APP-2", Some(ExitStatus::from_raw(0)));
         assert_eq!(rx.try_recv().unwrap(), "EXITED");
         assert!(rx.try_recv().is_err(), "the build failure's device stays");
-        let mut st = d.lock();
+        let mut st = daemon.lock();
         assert_eq!(st.procs[0].state, St::Crashed);
         let carried = carry(
             &mut st,
-            |p| p.id == "APP-1" && p.holder == "w1:p1",
+            |proc| proc.id == "APP-1" && proc.holder == "w1:p1",
             sim_fits(&kind("iPhone 18 Pro"), None),
         );
         drop(st);
-        assert_eq!(carried.map(|l| l.id), Some(failed.id));
+        assert_eq!(carried.map(|lease| lease.id), Some(failed.id));
     }
 
     #[test]
@@ -338,17 +355,17 @@ mod tests {
             })
         };
         let (running, ended) = (lease("RUNNING"), lease("ENDED"));
-        let test = |id: &str, name: &str, l: &Lease, state: St| {
-            let mut p = my_app(id, vec![l.id], l, false);
-            (p.target, p.t.name, p.t.kind, p.state) =
+        let test = |id: &str, name: &str, held: &Lease, state: St| {
+            let mut proc = my_app(id, vec![held.id], held, false);
+            (proc.target, proc.spec.name, proc.spec.kind, proc.state) =
                 (name.into(), name.into(), "test".into(), state);
-            p
+            proc
         };
         let procs = vec![
             test("F-1", "ListCoreTests", &running, St::Running),
             test("D-1", "SyncCoreTests", &ended, St::Exited),
         ];
-        let t = procs[0].t.clone();
+        let target = procs[0].spec.clone();
         let mut st = State {
             procs,
             leases: ls,
@@ -357,11 +374,11 @@ mod tests {
             pruned_at: 0,
             slots: Slots::default(),
         };
-        let k = kind("iPhone 18 Pro");
-        let fits = || sim_fits(&k, None);
+        let sim_kind = kind("iPhone 18 Pro");
+        let fits = || sim_fits(&sim_kind, None);
         let search = Target {
             name: "SearchCoreTests".into(),
-            ..t.clone()
+            ..target.clone()
         };
         assert!(
             carry(&mut st, sim_source(&search, "w1:p2"), fits()).is_none(),
@@ -370,7 +387,7 @@ mod tests {
         let app = Target {
             name: "MyApp".into(),
             kind: "app".into(),
-            ..t
+            ..target
         };
         assert!(
             carry(&mut st, sim_source(&app, "w1:p1"), fits()).is_none(),
@@ -434,9 +451,9 @@ mod tests {
             st.leases.queue.iter().map(|w| w.process.as_deref()).collect::<Vec<_>>(),
             [Some("a-1"), None, Some("b-1")]
         );
-        let e = claim(&mut st, "w1:p9", None).unwrap_err();
+        let err = claim(&mut st, "w1:p9", None).unwrap_err();
         assert_eq!(
-            e.downcast_ref::<Coded>().unwrap().0,
+            err.downcast_ref::<Coded>().unwrap().0,
             "busy",
             "without `queue` (the pane's runs)"
         );
@@ -447,7 +464,7 @@ mod tests {
         st.procs.push(my_app("a-1", vec![], &held, false));
         assert!(adopt(&mut st, "a-1", &got));
         assert!(
-            st.leases.held.iter().any(|l| l.id == got.id && l.run)
+            st.leases.held.iter().any(|entry| entry.id == got.id && entry.run)
                 && st.procs[0].leases == [got.id]
         );
         drop(st.leases.release(got.id, 0));
@@ -492,40 +509,44 @@ mod tests {
                 .unwrap()
                 .1,
             );
-            let mut p = my_app(id, vec![], &held, false);
-            p.state = St::Building;
-            st.procs.push(p);
+            let mut proc = my_app(id, vec![], &held, false);
+            proc.state = St::Building;
+            st.procs.push(proc);
         }
         // Released during a-1's build: handed to it, though it doesn't take it (`adopt`) until its
         // run phase.
         drop(st.leases.release(held.id, 0));
         assert_eq!(
-            st.leases.device_lease(&phone().udid).and_then(|l| l.process.clone()).as_deref(),
+            st.leases
+                .device_lease(&phone().udid)
+                .and_then(|lease| lease.process.clone())
+                .as_deref(),
             Some("a-1")
         );
-        let d: D = Arc::new(Daemon {
+        let daemon: Shared = Arc::new(Daemon {
             st: Mutex::new(st),
             tx: broadcast::channel(16).0,
             dir: scratch(),
             logs: scratch(),
             built: 0,
-            wake: tokio::sync::Notify::default(),
+            wake: Notify::default(),
         });
-        finish(&d, "a-1", None); // its build failed
+        finish(&daemon, "a-1", None); // its build failed
         assert_eq!(
-            d.lock()
+            daemon
+                .lock()
                 .leases
                 .device_lease(&phone().udid)
-                .and_then(|l| l.process.clone())
+                .and_then(|lease| lease.process.clone())
                 .as_deref(),
             Some("b-1"),
             "back, to the next in line"
         );
-        drop(stop_where(&d, |p| p.id == "b-1").await); // stopped mid-build
-        assert!(d.lock().leases.device_lease(&phone().udid).is_none());
+        drop(stop_where(&daemon, |proc| proc.id == "b-1").await); // stopped mid-build
+        assert!(daemon.lock().leases.device_lease(&phone().udid).is_none());
         // A lease gone by the run phase (its TTL ran out) fails the run instead of using the device
         // anyway.
-        let mut locked = d.lock();
+        let mut locked = daemon.lock();
         locked.procs.push(my_app("c-1", vec![], &held, false));
         assert!(!adopt(&mut locked, "c-1", &held));
         drop(locked);
@@ -565,23 +586,26 @@ mod tests {
                 .unwrap()
                 .1,
             );
-            let mut p = my_app(id, vec![], &held, false);
-            p.state = St::Queued;
-            st.procs.push(p);
+            let mut proc = my_app(id, vec![], &held, false);
+            proc.state = St::Queued;
+            st.procs.push(proc);
         }
-        let d: D = Arc::new(Daemon {
+        let daemon: Shared = Arc::new(Daemon {
             st: Mutex::new(st),
             tx: broadcast::channel(16).0,
             dir: scratch(),
             logs: scratch(),
             built: 0,
-            wake: tokio::sync::Notify::default(),
+            wake: Notify::default(),
         });
-        finish(&d, "a-1", None); // its build failed
-        drop(stop_where(&d, |p| p.id == "b-1").await);
-        assert!(d.lock().leases.queue.is_empty());
-        drop(d.lock().leases.release(held.id, 0));
-        assert!(d.lock().leases.device_lease(&phone().udid).is_none(), "no ghost process got it");
+        finish(&daemon, "a-1", None); // its build failed
+        drop(stop_where(&daemon, |proc| proc.id == "b-1").await);
+        assert!(daemon.lock().leases.queue.is_empty());
+        drop(daemon.lock().leases.release(held.id, 0));
+        assert!(
+            daemon.lock().leases.device_lease(&phone().udid).is_none(),
+            "no ghost process got it"
+        );
         drop(rxs);
     }
 
@@ -589,7 +613,7 @@ mod tests {
     fn restart_carries_the_device_and_another_holder_is_busy() {
         let mut ls = Leases::default();
         let id = ls.reserve();
-        let l = ls.grant(Lease {
+        let lease = ls.grant(Lease {
             id,
             holder: "w1:p1".into(),
             device: Some(phone()),
@@ -597,15 +621,16 @@ mod tests {
             ..Default::default()
         });
         let mut st = State {
-            procs: vec![my_app("APP-1", vec![l.id], &l, true)],
+            procs: vec![my_app("APP-1", vec![lease.id], &lease, true)],
             leases: ls,
             stopping: false,
             writing: HashSet::new(),
             pruned_at: 0,
             slots: Slots::default(),
         };
-        let same = |p: &Proc| p.target == "MyApp";
-        let code = |r: Result<Lease>| r.unwrap_err().downcast_ref::<Coded>().unwrap().0.clone();
+        let same = |proc: &Proc| proc.target == "MyApp";
+        let code =
+            |result: Result<Lease>| result.unwrap_err().downcast_ref::<Coded>().unwrap().0.clone();
         assert_eq!(
             code(lease_device(
                 &mut st,
@@ -620,7 +645,7 @@ mod tests {
             )),
             "busy"
         );
-        assert_eq!(st.procs[0].leases, [l.id], "a refused run takes nothing");
+        assert_eq!(st.procs[0].leases, [lease.id], "a refused run takes nothing");
         let carried = lease_device(
             &mut st,
             same,
@@ -633,11 +658,11 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(carried.id, l.id);
+        assert_eq!(carried.id, lease.id);
         assert!(carried.expires_at > TTL_MS, "the restart gets a fresh TTL");
         assert!(st.procs[0].leases.is_empty(), "stopping the old process leaves it alone");
         // A take-over: the device moves to the new holder with the target, under the same lease.
-        st.procs[0].leases = vec![l.id];
+        st.procs[0].leases = vec![lease.id];
         let taken = lease_device(
             &mut st,
             same,
@@ -652,7 +677,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             (taken.id, taken.holder.as_str(), taken.agent.as_deref()),
-            (l.id, "w1:p2", Some("codex"))
+            (lease.id, "w1:p2", Some("codex"))
         );
         assert_eq!(st.leases.held[0].holder, "w1:p2");
         assert_eq!(st.procs[0].leases, Vec::<u64>::new());
@@ -681,8 +706,9 @@ mod tests {
             pruned_at: 0,
             slots: Slots::default(),
         };
-        let same = |p: &Proc| p.target == "MyApp";
-        let code = |r: Result<Lease>| r.unwrap_err().downcast_ref::<Coded>().unwrap().0.clone();
+        let same = |proc: &Proc| proc.target == "MyApp";
+        let code =
+            |result: Result<Lease>| result.unwrap_err().downcast_ref::<Coded>().unwrap().0.clone();
         assert_eq!(
             code(lease_device(
                 &mut st,

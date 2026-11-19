@@ -1,8 +1,12 @@
 use serde_json::Value;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::PoisonError;
 use std::sync::{Mutex, MutexGuard};
+use std::thread;
 use std::time::Duration;
+use std::time::Instant;
 
 /// Each test daemon leases from its own port pool, so two of them would hand out the same port at
 /// once.
@@ -13,10 +17,10 @@ pub(crate) struct Daemon(pub(crate) PathBuf, Option<MutexGuard<'static, ()>>);
 
 impl Daemon {
     pub(crate) fn new(name: &str) -> Self {
-        let turn = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut d = Self::beside(name);
-        d.1 = Some(turn);
-        d
+        let turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut daemon = Self::beside(name);
+        daemon.1 = Some(turn);
+        daemon
     }
 
     /// A second daemon within a test that holds `ONE_AT_A_TIME` already (its first one's).
@@ -32,11 +36,11 @@ impl Daemon {
                 .env_remove("HERDR_PANE_ID")
                 .output(),
         );
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir).unwrap();
+        drop(fs::remove_dir_all(&dir));
+        fs::create_dir_all(&dir).unwrap();
         // Above every test's dir, which some tests list: their work repos never see the repo's own
         // tasks.
-        std::fs::write(tmp.join("collie.toml"), "").unwrap();
+        fs::write(tmp.join("collie.toml"), "").unwrap();
         Self(dir, None)
     }
 
@@ -78,31 +82,31 @@ impl Drop for Daemon {
 
 /// The log lines of `target`'s latest process (`logs --json` prints a record per line, then the
 /// cursor).
-pub(crate) fn lines(d: &Daemon, target: &str) -> Vec<String> {
-    let out = d.cmd("t:p1", &["logs", target]).output().unwrap();
+pub(crate) fn lines(daemon: &Daemon, target: &str) -> Vec<String> {
+    let out = daemon.cmd("t:p1", &["logs", target]).output().unwrap();
     let recs = out
         .stdout
-        .split(|&b| b == b'\n')
-        .filter_map(|l| serde_json::from_slice::<Value>(l).ok());
-    recs.filter_map(|r| r["line"].as_str().map(String::from)).collect()
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok());
+    recs.filter_map(|record| record["line"].as_str().map(String::from)).collect()
 }
 
-/// Polls `f` for up to 20 s: the remote is read every 5 s.
-pub(crate) fn until(what: &str, f: impl Fn() -> bool) {
-    let t0 = std::time::Instant::now();
-    while !f() {
+/// Polls `done` for up to 20 s: the remote is read every 5 s.
+pub(crate) fn until(what: &str, done: impl Fn() -> bool) {
+    let t0 = Instant::now();
+    while !done() {
         assert!(t0.elapsed() < Duration::from_secs(20), "timed out waiting until {what}");
-        std::thread::sleep(Duration::from_millis(200));
+        thread::sleep(Duration::from_millis(200));
     }
 }
 
 /// `<A>/work/<name>`, a git repo of its own (a worktree is synced from its git root), with
 /// `fixture`'s files.
-pub(crate) fn work_repo(a: &Daemon, name: &str, fixture: Option<&str>) -> PathBuf {
-    let dir = a.0.join("work").join(name);
-    std::fs::create_dir_all(&dir).unwrap();
-    if let Some(f) = fixture {
-        let src = format!("{}/tests/fixtures/{f}/.", env!("CARGO_MANIFEST_DIR"));
+pub(crate) fn work_repo(daemon: &Daemon, name: &str, fixture: Option<&str>) -> PathBuf {
+    let dir = daemon.0.join("work").join(name);
+    fs::create_dir_all(&dir).unwrap();
+    if let Some(fixture_name) = fixture {
+        let src = format!("{}/tests/fixtures/{fixture_name}/.", env!("CARGO_MANIFEST_DIR"));
         assert!(Command::new("cp").args(["-R", &src]).arg(&dir).status().unwrap().success());
     }
     let git = Command::new("git")

@@ -22,8 +22,8 @@ const LAUNCH: &str = include_str!("xcode_launch.sh");
 const LAUNCH_DEVICE: &str = include_str!("xcode_launch_device.sh");
 
 impl Xcode {
-    pub(super) fn launch(t: &Target, ctx: &Ctx) -> Result<Command> {
-        let mut xb = Self::xcodebuild(t, ctx, Path::new("/Applications"))?;
+    pub(super) fn launch(target: &Target, ctx: &Ctx) -> Result<Command> {
+        let mut xb = Self::xcodebuild(target, ctx, Path::new("/Applications"))?;
         let out = xb.args(["-showBuildSettings", "-json"]).output()?;
         ensure!(
             out.status.success(),
@@ -31,24 +31,31 @@ impl Xcode {
             String::from_utf8_lossy(&out.stderr).trim()
         );
         let all: Value = serde_json::from_slice(&out.stdout)?;
-        let s = all
+        let found = all
             .as_array()
             .into_iter()
             .flatten()
-            .map(|e| &e["buildSettings"])
-            .find(|s| s["WRAPPER_EXTENSION"] == "app");
-        let s = s.context("scheme builds no .app")?;
-        Ok(Self::launch_script(t, ctx, s, &xb))
+            .map(|entry| &entry["buildSettings"])
+            .find(|settings| settings["WRAPPER_EXTENSION"] == "app");
+        let settings = found.context("scheme builds no .app")?;
+        Ok(Self::launch_script(target, ctx, settings, &xb))
     }
 
     /// The launch script for app `settings` (its build settings), with `xb`'s env.
-    pub(super) fn launch_script(t: &Target, ctx: &Ctx, s: &Value, xb: &Command) -> Command {
-        let get = |k: &str| s[k].as_str().unwrap_or_default().to_owned();
+    pub(super) fn launch_script(
+        target: &Target,
+        ctx: &Ctx,
+        settings: &Value,
+        xb: &Command,
+    ) -> Command {
+        let get = |key: &str| settings[key].as_str().unwrap_or_default().to_owned();
         let app = format!("{}/{}", get("TARGET_BUILD_DIR"), get("WRAPPER_NAME"));
         let mut cmd = Command::new("sh");
         let bundle = get("PRODUCT_BUNDLE_IDENTIFIER");
         if let Some(udid) = &ctx.device {
-            _ = cmd.args(["-c", LAUNCH_DEVICE, "sh", udid, &app, &bundle]).current_dir(&t.dir);
+            _ = cmd
+                .args(["-c", LAUNCH_DEVICE, "sh", udid, &app, &bundle])
+                .current_dir(&target.dir);
         } else {
             let udid = ctx.simulator.clone().unwrap_or_default();
             let head = if ctx.head { "1" } else { "0" };
@@ -63,11 +70,11 @@ impl Xcode {
                     &get("EXECUTABLE_NAME"),
                     head,
                 ])
-                .current_dir(&t.dir);
+                .current_dir(&target.dir);
         }
-        for (k, v) in xb.get_envs() {
-            if let Some(v) = v {
-                _ = cmd.env(k, v);
+        for (key, set) in xb.get_envs() {
+            if let Some(value) = set {
+                _ = cmd.env(key, value);
             }
         }
         if ctx.device.is_some() {

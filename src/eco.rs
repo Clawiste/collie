@@ -1,3 +1,5 @@
+use crate::daemon::Coded;
+use crate::daemon::coded;
 use crate::logs::Record;
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -6,6 +8,8 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
+use std::sync::PoisonError;
 
 mod cargo;
 mod classify;
@@ -138,11 +142,11 @@ pub(crate) struct Targets {
 pub(crate) trait Ecosystem: Sync {
     fn id(&self) -> &'static str;
     fn detect(&self, dir: &Path) -> Result<Vec<Target>>;
-    fn needs(&self, t: &Target) -> Vec<Resource>;
+    fn needs(&self, target: &Target) -> Vec<Resource>;
     /// None = no build step.
-    fn build(&self, t: &Target, ctx: &Ctx) -> Option<Command>;
+    fn build(&self, target: &Target, ctx: &Ctx) -> Option<Command>;
     /// The daemon adds the caller's env and `PORT` to the returned command.
-    fn run(&self, t: &Target, ctx: &Ctx) -> Command;
+    fn run(&self, target: &Target, ctx: &Ctx) -> Command;
     fn classify(&self, src: Source, line: &str) -> (Level, String);
     /// Whether this run-phase line shows the app has launched. Asked only for targets that need a
     /// simulator; for others `launched` is reached with `running`.
@@ -155,10 +159,10 @@ pub(crate) trait Ecosystem: Sync {
     fn results(&self, _t: &Target, _ctx: &Ctx, _recs: &[(String, Record)]) -> Option<Value> {
         None
     }
-    /// `args` that make `t` run only the tests `ids` (from `results`; a group's ends in its `sep`);
-    /// `ids` is never empty. Code `bad_request` when `t` can't.
-    fn select(&self, t: &Target, _ids: &[String], _args: Vec<String>) -> Result<Vec<String>> {
-        bail!(crate::daemon::coded("bad_request", only_refused(t)))
+    /// `args` that make `target` run only the tests `ids` (from `results`; a group's ends in its
+    /// `sep`); `ids` is never empty. Code `bad_request` when `target` can't.
+    fn select(&self, target: &Target, _ids: &[String], _args: Vec<String>) -> Result<Vec<String>> {
+        bail!(coded("bad_request", only_refused(target)))
     }
     /// Refuses (code `bad_request`) non-empty run `args` that `t`'s run phase wouldn't pass on.
     fn check_args(&self, _t: &Target, _args: &[String]) -> Result<()> {
@@ -191,10 +195,10 @@ pub(crate) trait Ecosystem: Sync {
     }
 }
 
-fn only_refused(t: &Target) -> String {
+fn only_refused(target: &Target) -> String {
     format!(
         "{} can't run some of its tests (`only`): only cargo and Xcode test targets can",
-        t.name
+        target.name
     )
 }
 
@@ -203,29 +207,26 @@ pub(crate) const ECOSYSTEMS: [&dyn Ecosystem; 4] = [&Cargo, &Node, &Xcode, &Task
 pub(crate) fn get(id: &str) -> Result<&'static dyn Ecosystem> {
     ECOSYSTEMS
         .into_iter()
-        .find(|e| e.id() == id)
+        .find(|eco| eco.id() == id)
         .with_context(|| format!("no ecosystem {id}"))
 }
 
 pub(crate) fn detect_all(dir: &Path) -> Result<Vec<Target>> {
     let (mut all, mut err) = (vec![], None);
-    for e in ECOSYSTEMS {
-        match e.detect(dir) {
+    for eco in ECOSYSTEMS {
+        match eco.detect(dir) {
             Ok(ts) => all.extend(ts),
             // The user's own file: they must see it's broken, not get targets with its overrides
             // quietly missing.
-            Err(x)
-                if x.downcast_ref::<crate::daemon::Coded>()
-                    .is_some_and(|c| c.0 == "bad_config") =>
-            {
+            Err(x) if x.downcast_ref::<Coded>().is_some_and(|coded| coded.0 == "bad_config") => {
                 return Err(x);
             }
             Err(x) => {
                 // Once per distinct warning: a pane polls `targets` every 2 s, which would fill
                 // daemon.log.
-                static WARNED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-                let line = format!("warn: {} detect in {}: {x:#}", e.id(), dir.display());
-                let mut warned = WARNED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                static WARNED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+                let line = format!("warn: {} detect in {}: {x:#}", eco.id(), dir.display());
+                let mut warned = WARNED.lock().unwrap_or_else(PoisonError::into_inner);
                 if !warned.contains(&line) {
                     crate::daemon::elog!("{line}");
                     warned.push(line);
@@ -238,26 +239,28 @@ pub(crate) fn detect_all(dir: &Path) -> Result<Vec<Target>> {
     if let (true, Some(x)) = (all.is_empty(), err) {
         return Err(x);
     }
-    for t in &mut all {
-        if let Some(o) = config(&t.dir)?.targets.get(&t.name) {
-            t.port = o.port.or(t.port);
-            t.needs_port = o.needs_port.unwrap_or(t.needs_port);
-            t.offload = o.offload.or(t.offload);
+    for target in &mut all {
+        if let Some(overrides) = config(&target.dir)?.targets.get(&target.name) {
+            target.port = overrides.port.or(target.port);
+            target.needs_port = overrides.needs_port.unwrap_or(target.needs_port);
+            target.offload = overrides.offload.or(target.offload);
         }
     }
     // `run` resolves by name, so a task shadowing a detected target would make it pick one of the
     // two silently.
-    for t in all.iter().filter(|t| t.ecosystem == "task") {
-        if let Some(o) = all.iter().find(|o| o.name == t.name && o.ecosystem != "task") {
-            let path = t.dir.join("collie.toml");
-            bail!(crate::daemon::coded(
+    for target in all.iter().filter(|target| target.ecosystem == "task") {
+        if let Some(other) =
+            all.iter().find(|other| other.name == target.name && other.ecosystem != "task")
+        {
+            let path = target.dir.join("collie.toml");
+            bail!(coded(
                 "bad_config",
                 format!(
                     "{}: task \"{}\" clashes with {} target \"{}\"",
                     path.display(),
-                    t.name,
-                    o.ecosystem,
-                    o.name
+                    target.name,
+                    other.ecosystem,
+                    other.name
                 )
             ));
         }
@@ -265,9 +268,9 @@ pub(crate) fn detect_all(dir: &Path) -> Result<Vec<Target>> {
     Ok(all)
 }
 
-fn port_need(t: &Target) -> Vec<Resource> {
-    if t.needs_port || t.port.is_some() {
-        vec![Resource::Port { preferred: t.port }]
+fn port_need(target: &Target) -> Vec<Resource> {
+    if target.needs_port || target.port.is_some() {
+        vec![Resource::Port { preferred: target.port }]
     } else {
         vec![]
     }
@@ -279,15 +282,15 @@ fn port_need(t: &Target) -> Vec<Resource> {
 // xcodebuild` don't match, so their output gets the generic heuristic; look inside `sh -c` too if
 // that misclassifies.
 pub(crate) fn runs_xcode(argv: &[String]) -> bool {
-    let base = |s: &String| {
-        Path::new(s)
+    let base = |word: &String| {
+        Path::new(word)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default()
     };
     match argv {
-        [a, ..] if matches!(base(a).as_str(), "xcodebuild" | "tuist") => true,
-        [a, b, ..] => base(a) == "xcrun" && b == "xcodebuild",
+        [first, ..] if matches!(base(first).as_str(), "xcodebuild" | "tuist") => true,
+        [first, second, ..] => base(first) == "xcrun" && second == "xcodebuild",
         _ => false,
     }
 }
@@ -296,20 +299,21 @@ pub(crate) fn runs_xcode(argv: &[String]) -> bool {
 /// reads.
 pub(crate) fn runs_cargo(argv: &[String]) -> bool {
     argv.first()
-        .is_some_and(|a| Path::new(a).file_name().is_some_and(|n| n == "cargo"))
+        .is_some_and(|first| Path::new(first).file_name().is_some_and(|n| n == "cargo"))
 }
 
-/// The command `t` runs, as words: an exec's own `args`; a task's `collie.toml` line split on
+/// The command `target` runs, as words: an exec's own `args`; a task's `collie.toml` line split on
 /// whitespace; else none.
-pub(crate) fn command_of(t: &Target, args: &[String]) -> Vec<String> {
-    match (t.ecosystem.as_str(), t.kind.as_str()) {
+pub(crate) fn command_of(target: &Target, args: &[String]) -> Vec<String> {
+    match (target.ecosystem.as_str(), target.kind.as_str()) {
         ("task", "exec") => args.to_vec(),
-        ("task", _) => config(&t.dir)
+        ("task", _) => config(&target.dir)
             .ok()
-            .and_then(|c| {
-                c.tasks
-                    .get(&t.name)
-                    .map(|d| d.cmd.split_whitespace().map(String::from).collect())
+            .and_then(|config| {
+                config
+                    .tasks
+                    .get(&target.name)
+                    .map(|task| task.cmd.split_whitespace().map(String::from).collect())
             })
             .unwrap_or_default(),
         _ => vec![],
@@ -323,7 +327,7 @@ mod tests {
 
     #[test]
     fn xcodebuild_and_tuist_commands_are_recognised() {
-        let argv = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        let argv = |line: &str| line.split_whitespace().map(String::from).collect::<Vec<_>>();
         for yes in [
             "xcodebuild -scheme X",
             "/usr/bin/xcodebuild",
@@ -356,7 +360,7 @@ mod tests {
         assert_eq!(
             targets
                 .iter()
-                .map(|t| (t.ecosystem.as_str(), t.name.as_str()))
+                .map(|target| (target.ecosystem.as_str(), target.name.as_str()))
                 .collect::<Vec<_>>(),
             [("node", "dev")]
         );

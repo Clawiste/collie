@@ -16,8 +16,17 @@ use cli::{
 };
 use daemon::{At as _, Coded, coded};
 use serde_json::{Value, json};
+use std::env;
+use std::fs;
+use std::io;
 use std::io::{BufRead as _, BufReader, Write as _};
+use std::mem;
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::parent_id;
+use std::process;
+use std::sync::Mutex;
+use std::sync::PoisonError;
 use std::time::{Duration, Instant};
 
 #[derive(Parser)]
@@ -407,36 +416,36 @@ fn main() {
         }
     }
     let res = run(&cli);
-    if let Err(e) = &res {
-        let code = e.downcast_ref::<Coded>().map_or("error", |c| &c.0);
+    if let Err(err) = &res {
+        let code = err.downcast_ref::<Coded>().map_or("error", |coded| &coded.0);
         if cli.json {
-            eprintln!("{}", json!({"error": {"code": code, "message": format!("{e:#}")}}));
+            eprintln!("{}", json!({"error": {"code": code, "message": format!("{err:#}")}}));
         } else {
-            eprintln!("error: {e:#}");
+            eprintln!("error: {err:#}");
         }
     }
     // After the result, so `--json` stderr still starts with the error object; the pane shows it
     // itself.
-    let stale = STALE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    let stale = STALE.lock().unwrap_or_else(PoisonError::into_inner).take();
     if let Some((w, built)) = stale.filter(|_| !matches!(cli.cmd, Cmd::Tui)) {
         let path = daemon::state_dir().join("stale-warned.json");
-        let mut holders = std::fs::read(&path)
+        let mut holders = fs::read(&path)
             .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .filter(|seen| seen.at("built") == built)
-            .and_then(|mut seen| seen.at_mut("holders").as_array_mut().map(std::mem::take))
+            .and_then(|mut seen| seen.at_mut("holders").as_array_mut().map(mem::take))
             .unwrap_or_default();
         let me = holder();
-        if !holders.iter().any(|h| h == me.as_str()) {
+        if !holders.iter().any(|holder| holder == me.as_str()) {
             holders.push(me.into());
             let keep = holders.len().saturating_sub(STALE_WARNED_HOLDERS);
             let seen = json!({"built": built, "holders": holders.split_off(keep)});
-            let tmp = path.with_extension(format!("json.{}", std::process::id()));
-            if std::fs::write(&tmp, seen.to_string())
-                .and_then(|()| std::fs::rename(&tmp, &path))
+            let tmp = path.with_extension(format!("json.{}", process::id()));
+            if fs::write(&tmp, seen.to_string())
+                .and_then(|()| fs::rename(&tmp, &path))
                 .is_err()
             {
-                drop(std::fs::remove_file(&tmp));
+                drop(fs::remove_file(&tmp));
             }
             if cli.json {
                 eprintln!("{}", json!({"warning": w}));
@@ -448,20 +457,22 @@ fn main() {
     let waits = matches!(cli.cmd, Cmd::Run { wait: Some(_), .. } | Cmd::Exec { wait: Some(_), .. });
     let code = match &res {
         Ok(code) => *code,
-        Err(e) if waits && e.downcast_ref::<Coded>().is_some_and(|c| c.0 == "timeout") => {
+        Err(err)
+            if waits && err.downcast_ref::<Coded>().is_some_and(|coded| coded.0 == "timeout") =>
+        {
             STILL_RUNNING_EXIT
         }
         Err(_) => 1_i32,
     };
     if code != 0_i32 {
-        std::process::exit(code);
+        process::exit(code);
     }
 }
 
 /// The command's exit code, when it has no error.
 fn run(cli: &Cli) -> Result<i32> {
     let started = Instant::now();
-    let out = |v: Value| print(cli.json, &v);
+    let out = |value: Value| print(cli.json, &value);
     match &cli.cmd {
         Cmd::Daemon { action: Some(DaemonCmd::Stop), .. } => {
             // A `cwd` spares `send_with` reading the current dir (unused by `daemon.stop`), which
@@ -471,8 +482,10 @@ fn run(cli: &Cli) -> Result<i32> {
                     daemon::wait_gone();
                     out(stopped);
                 }
-                Err(e) if e.is::<std::io::Error>() => out(json!({"stopped": [], "running": false})),
-                Err(e) => return Err(e),
+                Err(err) if err.is::<io::Error>() => {
+                    out(json!({"stopped": [], "running": false}));
+                }
+                Err(err) => return Err(err),
             }
         }
         Cmd::Daemon { foreground, .. } => {
@@ -486,31 +499,31 @@ fn run(cli: &Cli) -> Result<i32> {
         Cmd::Sims { cmd } => cmd_sims(cli.json, cmd.as_ref())?,
         Cmd::Stop { targets } => {
             let mut unique: Vec<&String> = vec![];
-            for t in targets {
-                if !unique.contains(&t) {
-                    unique.push(t);
+            for target in targets {
+                if !unique.contains(&target) {
+                    unique.push(target);
                 }
             }
             let (mut stopped, mut failed) = (vec![], vec![]);
-            for t in unique.iter().map(Some).chain(unique.is_empty().then_some(None)) {
-                match request("stop", json!({"target": t})) {
-                    Ok(v) => {
-                        stopped.extend(v.at("stopped").as_array().cloned().unwrap_or_default());
+            for target in unique.iter().map(Some).chain(unique.is_empty().then_some(None)) {
+                match request("stop", json!({"target": target})) {
+                    Ok(reply) => {
+                        stopped.extend(reply.at("stopped").as_array().cloned().unwrap_or_default());
                     }
-                    Err(e) => failed.push(e),
+                    Err(err) => failed.push(err),
                 }
             }
             if failed.is_empty() || !stopped.is_empty() {
                 out(json!({"stopped": stopped}));
             }
             if failed.len() > 1 {
-                let first = failed.first().and_then(|e| e.downcast_ref::<Coded>());
-                let code = first.map_or("error", |c| &c.0).to_owned();
-                let all: Vec<_> = failed.iter().map(|e| format!("{e:#}")).collect();
+                let first = failed.first().and_then(|err| err.downcast_ref::<Coded>());
+                let code = first.map_or("error", |coded| &coded.0).to_owned();
+                let all: Vec<_> = failed.iter().map(|err| format!("{err:#}")).collect();
                 bail!(coded(&code, all.join("; ")));
             }
-            if let Some(e) = failed.pop() {
-                return Err(e);
+            if let Some(err) = failed.pop() {
+                return Err(err);
             }
         }
         Cmd::Status { all } => cmd_status(cli.json, *all)?,
@@ -535,19 +548,19 @@ fn run(cli: &Cli) -> Result<i32> {
             tail,
             target,
         } => {
-            let p = json!({"since": since, "process": run, "follow": follow, "level": level,
+            let params = json!({"since": since, "process": run, "follow": follow, "level": level,
                 "source": source, "mark": mark, "all": all, "grep": grep, "tail": tail,
                 "target": target});
-            cmd_logs(cli.json, p, *follow, *mark)?;
+            cmd_logs(cli.json, params, *follow, *mark)?;
         }
         Cmd::Wait { until, timeout, targets } => {
             let deadline = timeout.and_then(|ms| started.checked_add(Duration::from_millis(ms)));
-            for t in targets.iter().map(Some).chain(targets.is_empty().then_some(None)) {
+            for target in targets.iter().map(Some).chain(targets.is_empty().then_some(None)) {
                 let left = deadline.map(|dl| {
                     let left = dl.saturating_duration_since(Instant::now()).as_millis();
                     u64::try_from(left).unwrap_or(u64::MAX)
                 });
-                cmd_wait(cli.json, json!({"until": until, "timeout_ms": left, "target": t}))?;
+                cmd_wait(cli.json, json!({"until": until, "timeout_ms": left, "target": target}))?;
             }
         }
         Cmd::Lease { cmd } => out(cmd_lease(cmd)?),
@@ -558,7 +571,7 @@ fn run(cli: &Cli) -> Result<i32> {
 }
 
 pub(crate) fn holder() -> String {
-    holder_from(|k| std::env::var(k).ok(), std::os::unix::process::parent_id())
+    holder_from(|key| env::var(key).ok(), parent_id())
 }
 
 /// The herdr pane first: herdr's pane-close release looks holders up by pane id, so an override
@@ -568,21 +581,21 @@ pub(crate) fn holder() -> String {
 // they can set COLLIE_HOLDER. CLAUDE_CODE_SESSION_ID is observed, not a documented Claude Code
 // contract: without it, holders fall back to `host:<ppid>` (per call).
 fn holder_from(env: impl Fn(&str) -> Option<String>, ppid: u32) -> String {
-    let set = |k| env(k).filter(|v: &String| !v.is_empty());
+    let set = |key| env(key).filter(|value: &String| !value.is_empty());
     env("HERDR_PANE_ID")
         .or_else(|| set("COLLIE_HOLDER"))
-        .or_else(|| set("CLAUDE_CODE_SESSION_ID").map(|s| format!("claude:{s}")))
+        .or_else(|| set("CLAUDE_CODE_SESSION_ID").map(|id| format!("claude:{id}")))
         .unwrap_or_else(|| format!("host:{ppid}"))
 }
 
 /// Set by the last response when the daemon that sent it runs an older build than this binary: what
 /// to tell the user, and the daemon's build time.
-pub(crate) static STALE: std::sync::Mutex<Option<(String, u64)>> = std::sync::Mutex::new(None);
+pub(crate) static STALE: Mutex<Option<(String, u64)>> = Mutex::new(None);
 
 /// The warning for a daemon built at `daemon` (Unix ms of its binary at its start; None: a build
 /// from before daemons reported it) talking to this binary, built at `me`.
 fn stale(daemon: Option<u64>, me: u64) -> Option<String> {
-    let older = daemon.is_none_or(|d| d < me);
+    let older = daemon.is_none_or(|built| built < me);
     older.then(|| {
         "the collie daemon runs an older build than this collie; restarting it (`collie daemon \
         stop`) stops every process it runs, so it's the user's call"
@@ -606,16 +619,16 @@ pub(crate) fn send_with(
     start: bool,
 ) -> Result<impl Iterator<Item = Result<Value>> + use<>> {
     if params.at("cwd").is_null() {
-        *params.at_mut("cwd") = std::env::current_dir()?.to_string_lossy().into();
+        *params.at_mut("cwd") = env::current_dir()?.to_string_lossy().into();
     }
     *params.at_mut("holder") = holder().into();
-    let mut s = match UnixStream::connect(daemon::socket_path()) {
-        Ok(s) => s,
-        Err(e) if !start => return Err(e.into()),
+    let mut stream = match UnixStream::connect(daemon::socket_path()) {
+        Ok(stream) => stream,
+        Err(err) if !start => return Err(err.into()),
         // Set in a GitHub Actions job: a daemon started here would be the job's child, which the
         // runner kills (and with it every process the daemon runs) when the job ends or is
         // cancelled.
-        Err(_) if std::env::var_os("RUNNER_TRACKING_ID").is_some() => {
+        Err(_) if env::var_os("RUNNER_TRACKING_ID").is_some() => {
             return Err(coded(
                 "unavailable",
                 "no collie daemon is running, and a CI job doesn't start one: run it as a \
@@ -634,28 +647,28 @@ pub(crate) fn send_with(
         const SOL_SOCKET: i32 = 0xffff;
         const SO_NOSIGPIPE: i32 = 0x1022;
         let on = 1_i32;
-        let fd = std::os::fd::AsRawFd::as_raw_fd(&s);
-        // SAFETY: `fd` is `s`'s open socket for the call, which only reads `on`'s 4 bytes.
+        let fd = AsRawFd::as_raw_fd(&stream);
+        // SAFETY: `fd` is `stream`'s open socket for the call, which only reads `on`'s 4 bytes.
         unsafe {
             _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &raw const on, 4);
         }
     }
-    writeln!(s, "{}", json!({"id": 1_i32, "method": method, "params": params}))?;
+    writeln!(stream, "{}", json!({"id": 1_i32, "method": method, "params": params}))?;
     let check = method != "daemon.stop";
-    Ok(BufReader::new(s).lines().map(move |l| {
-        let v: Value = serde_json::from_str(&l?)?;
-        if check && v.get("id").is_some() {
-            let built = v.get("built").and_then(Value::as_u64);
-            *STALE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+    Ok(BufReader::new(stream).lines().map(move |line| {
+        let msg: Value = serde_json::from_str(&line?)?;
+        if check && msg.get("id").is_some() {
+            let built = msg.get("built").and_then(Value::as_u64);
+            *STALE.lock().unwrap_or_else(PoisonError::into_inner) =
                 stale(built, daemon::build_time()).map(|w| (w, built.unwrap_or_default()));
         }
-        if let Some(e) = v.get("error") {
+        if let Some(error) = msg.get("error") {
             return Err(coded(
-                e["code"].as_str().unwrap_or("error"),
-                e["message"].as_str().unwrap_or_default(),
+                error["code"].as_str().unwrap_or("error"),
+                error["message"].as_str().unwrap_or_default(),
             ));
         }
-        Ok(v)
+        Ok(msg)
     }))
 }
 
@@ -685,21 +698,24 @@ mod tests {
 
     #[test]
     fn holder_precedence() {
-        let h = |vars: &[(&str, &str)]| {
-            holder_from(|k| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string()), 42)
+        let holder_of = |vars: &[(&str, &str)]| {
+            holder_from(
+                |key| vars.iter().find(|(n, _)| *n == key).map(|(_, value)| value.to_string()),
+                42,
+            )
         };
         let all = [
             ("HERDR_PANE_ID", "w1:p2"),
             ("COLLIE_HOLDER", "ci"),
             ("CLAUDE_CODE_SESSION_ID", "s1"),
         ];
-        assert_eq!(h(&all), "w1:p2");
-        assert_eq!(h(&all[1..]), "ci");
+        assert_eq!(holder_of(&all), "w1:p2");
+        assert_eq!(holder_of(&all[1..]), "ci");
         assert_eq!(
-            h(&[("COLLIE_HOLDER", ""), ("CLAUDE_CODE_SESSION_ID", "s1")]),
+            holder_of(&[("COLLIE_HOLDER", ""), ("CLAUDE_CODE_SESSION_ID", "s1")]),
             "claude:s1",
             "empty doesn't pin"
         );
-        assert_eq!(h(&[("CLAUDE_CODE_SESSION_ID", "")]), "host:42");
+        assert_eq!(holder_of(&[("CLAUDE_CODE_SESSION_ID", "")]), "host:42");
     }
 }

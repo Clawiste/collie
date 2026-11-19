@@ -8,7 +8,7 @@ use super::sim_templates::template;
 use super::sims::{set_sim, sims, targets};
 use super::stop::stop_where;
 use super::wait::wait;
-use super::{At as _, Coded, D, VERSION, coded, home, newest, now_ms, select, toplevel};
+use super::{At as _, Coded, Shared, VERSION, coded, home, newest, now_ms, select, toplevel};
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -17,51 +17,53 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::{broadcast, mpsc};
+use tokio::task;
 
-pub(super) async fn send(w: &mut OwnedWriteHalf, v: &Value) -> Result<()> {
-    Ok(w.write_all(format!("{v}\n").as_bytes()).await?)
+pub(super) async fn send(w: &mut OwnedWriteHalf, msg: &Value) -> Result<()> {
+    Ok(w.write_all(format!("{msg}\n").as_bytes()).await?)
 }
 
-async fn subscribe(d: &D, w: &mut OwnedWriteHalf) -> Result<Value> {
-    let mut rx = d.tx.subscribe();
-    send(w, &json!({"event": "status", "data": d.snapshot()})).await?;
+async fn subscribe(daemon: &Shared, w: &mut OwnedWriteHalf) -> Result<Value> {
+    let mut rx = daemon.tx.subscribe();
+    send(w, &json!({"event": "status", "data": daemon.snapshot()})).await?;
     loop {
         match rx.recv().await {
             Ok(ev) => send(w, &ev).await?,
             // `lagged`: the skipped events may include log lines, so clients reload what they show.
             Err(broadcast::error::RecvError::Lagged(_)) => {
-                send(w, &json!({"event": "status", "data": d.snapshot(), "lagged": true})).await?;
+                send(w, &json!({"event": "status", "data": daemon.snapshot(), "lagged": true}))
+                    .await?;
             }
             Err(broadcast::error::RecvError::Closed) => bail!("daemon shutting down"),
         }
     }
 }
 
-async fn call(d: &D, method: &str, p: &Value) -> Result<Value> {
-    let holder = p["holder"].as_str().unwrap_or_default();
-    let cwd = PathBuf::from(p["cwd"].as_str().unwrap_or_default());
-    let target = p["target"].as_str();
-    let id = || p["id"].as_u64().context("missing dibs id");
+async fn call(daemon: &Shared, method: &str, params: &Value) -> Result<Value> {
+    let holder = params["holder"].as_str().unwrap_or_default();
+    let cwd = PathBuf::from(params["cwd"].as_str().unwrap_or_default());
+    let target = params["target"].as_str();
+    let id = || params["id"].as_u64().context("missing dibs id");
     let scoped = matches!((method, target), ("stop" | "wait" | "logs" | "tests", Some(_)))
-        || method == "history" && p["here"] == true;
+        || method == "history" && params["here"] == true;
     let here = if scoped {
-        let c = cwd.clone();
-        tokio::task::spawn_blocking(move || toplevel(&c)).await?
+        let dir = cwd.clone();
+        task::spawn_blocking(move || toplevel(&dir)).await?
     } else {
         None
     };
     match method {
-        "targets" => targets(d, &cwd, p).await,
-        "sims" => sims(d).await,
-        "sim.template" => template(d, &cwd, target, holder, p).await,
-        "sim.set" => set_sim(d, &cwd, target, p).await,
-        "run" => run(d, &cwd, target.context("missing target")?, holder, p, false).await,
-        "build" => run(d, &cwd, target.context("missing target")?, holder, p, true).await,
-        "exec" => run_exec(d, &cwd, holder, p).await,
+        "targets" => targets(daemon, &cwd, params).await,
+        "sims" => sims(daemon).await,
+        "sim.template" => template(daemon, &cwd, target, holder, params).await,
+        "sim.set" => set_sim(daemon, &cwd, target, params).await,
+        "run" => run(daemon, &cwd, target.context("missing target")?, holder, params, false).await,
+        "build" => run(daemon, &cwd, target.context("missing target")?, holder, params, true).await,
+        "exec" => run_exec(daemon, &cwd, holder, params).await,
         "stop" => {
             let ids = match target {
                 Some(_) => {
-                    let st = d.lock();
+                    let st = daemon.lock();
                     select(&st.procs, &cwd, here.as_deref(), target, holder)
                         .iter()
                         .map(|pr| pr.id.clone())
@@ -70,87 +72,96 @@ async fn call(d: &D, method: &str, p: &Value) -> Result<Value> {
                 None => vec![],
             };
             if target.is_some() && ids.is_empty() {
-                drop(newest(d, &cwd, here.as_deref(), target, holder)?);
+                drop(newest(daemon, &cwd, here.as_deref(), target, holder)?);
             }
             let stopped = if target.is_some() {
-                stop_where(d, |pr| ids.contains(&pr.id)).await
+                stop_where(daemon, |pr| ids.contains(&pr.id)).await
             } else {
-                stop_where(d, |pr| pr.holder == holder).await
+                stop_where(daemon, |pr| pr.holder == holder).await
             };
             Ok(json!({"stopped": stopped}))
         }
-        "status" => Ok(d.snapshot()),
-        "logs" => read_logs(d, p, &cwd, here.as_deref(), holder),
+        "status" => Ok(daemon.snapshot()),
+        "logs" => read_logs(daemon, params, &cwd, here.as_deref(), holder),
         "problems" => {
-            let (d, cwd, rescan, new) =
-                (Arc::clone(d), cwd.clone(), p["rescan"] == true, p["new"] == true);
-            Ok(tokio::task::spawn_blocking(move || problems(&d, &cwd, rescan, new)).await?)
+            let (owned, dir, rescan, new) =
+                (Arc::clone(daemon), cwd.clone(), params["rescan"] == true, params["new"] == true);
+            Ok(task::spawn_blocking(move || problems(&owned, &dir, rescan, new)).await?)
         }
-        "history" => Ok(history(d, p, target, &cwd, here.as_deref())),
-        "tests" => tests(d, p, target, &cwd, here.as_deref()),
+        "history" => Ok(history(daemon, params, target, &cwd, here.as_deref())),
+        "tests" => tests(daemon, params, target, &cwd, here.as_deref()),
         "wait" => {
-            let proc_id = newest(d, &cwd, here.as_deref(), target, holder)?;
-            wait(d, &proc_id, p["until"].as_str().unwrap_or_default(), p["timeout_ms"].as_u64())
-                .await
+            let proc_id = newest(daemon, &cwd, here.as_deref(), target, holder)?;
+            wait(
+                daemon,
+                &proc_id,
+                params["until"].as_str().unwrap_or_default(),
+                params["timeout_ms"].as_u64(),
+            )
+            .await
         }
-        "lease.acquire" => acquire(d, p, holder).await,
-        "lease.release" => release(d, p).await,
+        "lease.acquire" => acquire(daemon, params, holder).await,
+        "lease.release" => release(daemon, params).await,
         "lease.renew" => {
-            let id = id()?;
-            let l = d
+            let lease_id = id()?;
+            let lease = daemon
                 .lock()
                 .leases
-                .renew(id, now_ms())
-                .ok_or_else(|| coded("not_found", format!("no dibs {id}")))?;
-            d.changed();
-            Ok(json!(l))
+                .renew(lease_id, now_ms())
+                .ok_or_else(|| coded("not_found", format!("no dibs {lease_id}")))?;
+            daemon.changed();
+            Ok(json!(lease))
         }
         "lease.list" => {
-            let s = d.snapshot();
-            Ok(json!({"leases": s.at("leases"), "queue": s.at("queue")}))
+            let snapshot = daemon.snapshot();
+            Ok(json!({"leases": snapshot.at("leases"), "queue": snapshot.at("queue")}))
         }
         // From another daemon's `watch_remote`; no CLI.
         "prune.dir" => {
             prune_dir(
-                d,
-                Path::new(p["path"].as_str().context("missing path")?),
+                daemon,
+                Path::new(params["path"].as_str().context("missing path")?),
                 &home().join("Library/Developer/Xcode/DerivedData"),
             )
             .await
         }
         "daemon.stop" => {
             // A run either claimed before this (and is stopped here) or sees the flag.
-            d.lock().stopping = true;
-            Ok(json!({"stopped": stop_where(d, |_| true).await}))
+            daemon.lock().stopping = true;
+            Ok(json!({"stopped": stop_where(daemon, |_| true).await}))
         }
         other => bail!(coded("unknown_method", format!("unknown method {other}"))),
     }
 }
 
-pub(super) async fn conn(d: D, stream: UnixStream, stop: mpsc::Sender<()>) {
+pub(super) async fn conn(daemon: Shared, stream: UnixStream, stop: mpsc::Sender<()>) {
     let (reader, mut w) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let req: Value = serde_json::from_str(&line).unwrap_or_default();
-        let (id, m, p) =
+        let (id, method, params) =
             (req.at("id"), req.at("method").as_str().unwrap_or_default(), req.at("params"));
-        let holder = p["holder"].as_str().unwrap_or_default();
-        let cwd = PathBuf::from(p["cwd"].as_str().unwrap_or_default());
-        let res = match m {
-            "subscribe" => subscribe(&d, &mut w).await,
-            "logs" if p["follow"] == true => follow(&d, p, &cwd, holder, &mut w).await,
-            _ => call(&d, m, p).await,
+        let holder = params["holder"].as_str().unwrap_or_default();
+        let cwd = PathBuf::from(params["cwd"].as_str().unwrap_or_default());
+        let res = match method {
+            "subscribe" => subscribe(&daemon, &mut w).await,
+            "logs" if params["follow"] == true => {
+                follow(&daemon, params, &cwd, holder, &mut w).await
+            }
+            _ => call(&daemon, method, params).await,
         };
         // `built` lets a client tell it talks to an older daemon than itself; `version`, another
         // daemon that it runs another commit.
         let frame = match res {
-            Ok(result) => json!({"id": id, "result": result, "built": d.built, "version": VERSION}),
+            Ok(result) => {
+                json!({"id": id, "result": result, "built": daemon.built, "version": VERSION})
+            }
             Err(err) => {
-                let code = err.downcast_ref::<Coded>().map_or("error", |c| &c.0);
+                let code = err.downcast_ref::<Coded>().map_or("error", |coded| &coded.0);
                 json!({
                     "id": id,
                     "error": {"code": code, "message": format!("{err:#}")},
-                    "built": d.built,
+                    "built": daemon.built,
                     "version": VERSION
                 })
             }
@@ -158,7 +169,7 @@ pub(super) async fn conn(d: D, stream: UnixStream, stop: mpsc::Sender<()>) {
         if send(&mut w, &frame).await.is_err() {
             return;
         }
-        if m == "daemon.stop" {
+        if method == "daemon.stop" {
             stop.send(()).await.unwrap_or_default();
             return;
         }
@@ -173,12 +184,14 @@ mod tests {
     use crate::daemon::testkit::*;
     use crate::daemon::{Daemon, State};
     use std::collections::HashSet;
+    use std::fs;
     use std::sync::Mutex;
+    use tokio::sync::Notify;
 
     #[tokio::test]
     async fn an_exec_named_after_the_test_target_leaves_its_tests_alone() {
         let (dir, logs) = (scratch(), scratch());
-        let d: D = Arc::new(Daemon {
+        let daemon: Shared = Arc::new(Daemon {
             st: Mutex::new(State {
                 procs: vec![],
                 leases: Leases::default(),
@@ -191,30 +204,32 @@ mod tests {
             dir: dir.clone(),
             logs: logs.clone(),
             built: 0,
-            wake: tokio::sync::Notify::default(),
+            wake: Notify::default(),
         });
         let run = |id: &str, kind: &str, since: u64| {
             json!({"id": id, "target": "cargo test", "kind": kind, "dir": "/w", "since": since})
                 .to_string()
         };
-        std::fs::write(
+        fs::write(
             dir.join("history.jsonl"),
             format!("{}\n", [run("t-1", "test", 1), run("x-2", "exec", 2)].join("\n")),
         )
         .unwrap();
         let results = |tests: &[&str]| {
-            let tests: Vec<_> =
+            let records: Vec<_> =
                 tests.iter().map(|id| json!({"id": id, "status": "passed"})).collect();
-            json!({"sep": "::", "only": false, "tests": tests}).to_string()
+            json!({"sep": "::", "only": false, "tests": records}).to_string()
         };
-        std::fs::write(logs.join("t-1.tests.json"), results(&["tests::a", "tests::b"])).unwrap();
-        std::fs::write(logs.join("x-2.tests.json"), results(&["tests::a"])).unwrap();
-        let v = call(&d, "tests", &json!({"target": "cargo test", "cwd": "/w"})).await.unwrap();
-        let ids: Vec<_> = v["tests"]
+        fs::write(logs.join("t-1.tests.json"), results(&["tests::a", "tests::b"])).unwrap();
+        fs::write(logs.join("x-2.tests.json"), results(&["tests::a"])).unwrap();
+        let reply = call(&daemon, "tests", &json!({"target": "cargo test", "cwd": "/w"}))
+            .await
+            .unwrap();
+        let ids: Vec<_> = reply["tests"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|t| t["id"].as_str().unwrap().to_owned())
+            .map(|test| test["id"].as_str().unwrap().to_owned())
             .collect();
         assert_eq!(
             ids,

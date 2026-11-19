@@ -9,6 +9,7 @@ use ratatui_core::terminal::Frame;
 use ratatui_core::text::{Line, Span};
 use ratatui_widgets::block::Block;
 use serde_json::{Value, json};
+use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -16,30 +17,32 @@ impl App {
     /// Whether the log area shows the report: for a test run, `t`'s choice, else whether it ended
     /// with failures.
     pub(super) fn report_on(&self) -> bool {
-        let Some(p) = self.shown().filter(|p| p.at("kind") == "test" || !p.at("tests").is_null())
+        let Some(proc) = self
+            .shown()
+            .filter(|proc| proc.at("kind") == "test" || !proc.at("tests").is_null())
         else {
             return false;
         };
-        if self.logs_for.as_deref() == p.at("id").as_str() {
+        if self.logs_for.as_deref() == proc.at("id").as_str() {
             return false;
         }
         self.report.unwrap_or_else(|| {
-            !p.at("ended_at").is_null()
-                && p.at("tests").at("failed").as_u64().unwrap_or_default() > 0
+            !proc.at("ended_at").is_null()
+                && proc.at("tests").at("failed").as_u64().unwrap_or_default() > 0
         })
     }
 
     /// The shown run's failed tests, from `report_data`.
     pub(super) fn report_failures(&self) -> Vec<Value> {
-        let Some((id, v)) = &self.report_data else {
+        let Some((id, results)) = &self.report_data else {
             return vec![];
         };
-        let tests = v["tests"]
+        let tests = results["tests"]
             .as_array()
             .into_iter()
             .flatten()
             .filter(|_| self.proc_id.as_ref() == Some(id));
-        tests.filter(|t| t["status"] == "failed").cloned().collect()
+        tests.filter(|test| test["status"] == "failed").cloned().collect()
     }
 
     /// Fetches the shown process's results once it is an ended test run.
@@ -47,48 +50,55 @@ impl App {
         let Some(id) = self.proc_id.clone() else {
             return;
         };
-        let ended_test = self.shown().is_some_and(|p| {
-            (p["kind"] == "test" || !p["tests"].is_null()) && !p["ended_at"].is_null()
+        let ended_test = self.shown().is_some_and(|proc| {
+            (proc["kind"] == "test" || !proc["tests"].is_null()) && !proc["ended_at"].is_null()
         });
-        if !ended_test || self.report_data.as_ref().is_some_and(|(r, _)| *r == id) {
+        if !ended_test || self.report_data.as_ref().is_some_and(|(shown_id, _)| *shown_id == id) {
             return;
         }
-        let v = request("tests", json!({"process": id})).unwrap_or_default();
-        (self.report_data, self.report_sel) = (Some((id, v)), 0);
+        let results = request("tests", json!({"process": id})).unwrap_or_default();
+        (self.report_data, self.report_sel) = (Some((id, results)), 0);
     }
 
     /// Refetches a local test target's results once a newer run of it has ended, unfolding the
     /// groups that now hold a failure.
     pub(super) fn refresh_tests(&mut self) {
-        for t in self.local.iter().filter(|t| t.kind == "test") {
-            let dir = t.dir.to_string_lossy();
+        for target in self.local.iter().filter(|target| target.kind == "test") {
+            let dir = target.dir.to_string_lossy();
             let Some(newest) = self
                 .runs
                 .iter()
-                .find(|r| {
-                    text(&r["target"]) == t.name && r["kind"] != "exec" && text(&r["dir"]) == dir
+                .find(|run| {
+                    text(&run["target"]) == target.name
+                        && run["kind"] != "exec"
+                        && text(&run["dir"]) == dir
                 })
-                .map(|r| text(&r["id"]).to_owned())
+                .map(|run| text(&run["id"]).to_owned())
             else {
                 continue;
             };
-            if self.results.get(&t.name).is_some_and(|(id, _)| *id == newest) {
+            if self.results.get(&target.name).is_some_and(|(id, _)| *id == newest) {
                 continue;
             }
-            let v = request("tests", json!({"target": t.name, "cwd": dir})).unwrap_or_default();
-            self.open.extend(failing_groups(&t.name, &v));
-            drop(self.results.insert(t.name.clone(), (newest, v)));
+            let results =
+                request("tests", json!({"target": target.name, "cwd": dir})).unwrap_or_default();
+            self.open.extend(failing_groups(&target.name, &results));
+            drop(self.results.insert(target.name.clone(), (newest, results)));
         }
     }
 
     /// What `run`'s `only` takes for a test's or group's row: the test's id, or the group's path
     /// and `sep` after it (`tests::`, `SumTests/Outer/`). None for a target's row.
     pub(super) fn row_id(&self, row: &TreeRow) -> Option<String> {
-        if let Some(t) = &row.item {
-            return t["id"].as_str().map(String::from);
+        if let Some(test) = &row.item {
+            return test["id"].as_str().map(String::from);
         }
         let (target, path) = row.key.split_once('\t')?;
-        let sep = self.results.get(target).and_then(|(_, v)| v["sep"].as_str()).unwrap_or("/");
+        let sep = self
+            .results
+            .get(target)
+            .and_then(|(_, results)| results["sep"].as_str())
+            .unwrap_or("/");
         Some(format!("{path}{sep}"))
     }
 
@@ -99,7 +109,7 @@ impl App {
         };
         self.marks
             .iter()
-            .filter_map(|m| m.strip_prefix(&format!("{}\t", it.name)))
+            .filter_map(|mark| mark.strip_prefix(&format!("{}\t", it.name)))
             .map(String::from)
             .collect()
     }
@@ -108,17 +118,21 @@ impl App {
     pub(super) fn failed_ids(&self) -> Vec<String> {
         self.report_failures()
             .iter()
-            .filter_map(|t| t["id"].as_str().map(String::from))
+            .filter_map(|test| test["id"].as_str().map(String::from))
             .collect()
     }
 
     /// The tests tab's rows: each local test target's `tree`.
     pub(super) fn tree_rows(&self) -> Vec<TreeRow> {
         let null = Value::Null;
-        let targets = self.local.iter().filter(|t| t.kind == "test");
+        let targets = self.local.iter().filter(|target| target.kind == "test");
         targets
-            .flat_map(|t| {
-                tree(&t.name, self.results.get(&t.name).map_or(&null, |(_, v)| v), &self.open)
+            .flat_map(|target| {
+                tree(
+                    &target.name,
+                    self.results.get(&target.name).map_or(&null, |(_, results)| results),
+                    &self.open,
+                )
             })
             .collect()
     }
@@ -126,36 +140,36 @@ impl App {
     /// Each local test target and, unfolded, its groups and tests from its ended runs; a target's
     /// results dim while it runs again and after a build that failed (stale). The window follows
     /// the selection.
-    pub(super) fn draw_tests(&mut self, f: &mut Frame<'_>, inner: Rect) {
+    pub(super) fn draw_tests(&mut self, frame: &mut Frame<'_>, inner: Rect) {
         let rows = self.tree_rows();
         if rows.is_empty() {
-            f.render_widget(
+            frame.render_widget(
                 Line::from(" no test targets here").dim(),
                 Rect { height: 1.min(inner.height), ..inner },
             );
             return;
         }
         self.test_sel = self.test_sel.min(rows.len().saturating_sub(1));
-        let (h, w) = (usize::from(inner.height), usize::from(inner.width));
-        let first = self.test_sel.saturating_add(1).saturating_sub(h);
+        let (height, w) = (usize::from(inner.height), usize::from(inner.width));
+        let first = self.test_sel.saturating_add(1).saturating_sub(height);
         let focused = self.focus == Focus::Tests;
         let mut dim = false;
-        for (k, row) in rows.iter().enumerate() {
+        for (index, row) in rows.iter().enumerate() {
             let status = self.test_status(row, &mut dim);
-            if k < first || k >= first.saturating_add(h) {
+            if index < first || index >= first.saturating_add(height) {
                 continue;
             }
             let arrow = match (&row.item, self.open.contains(&row.key)) {
                 (Some(_), _) => "  ",
-                (None, true) => "▾ ",
-                (None, false) => "▸ ",
+                (None, true) => "\u{25be} ",
+                (None, false) => "\u{25b8} ",
             };
             let indent = "  ".repeat(row.depth);
             let target = row.key.split('\t').next().unwrap_or_default();
             let slot = match self.row_id(row) {
                 Some(id) if row.depth > 0 => {
                     if self.marks.contains(&format!("{target}\t{id}")) {
-                        "●"
+                        "\u{25cf}"
                     } else {
                         " "
                     }
@@ -168,38 +182,38 @@ impl App {
                 lead.chars().count().saturating_add(status.width()).saturating_add(1),
             );
             let label: String = if row.label.chars().count() > room {
-                row.label.chars().take(room.saturating_sub(1)).chain(['…']).collect()
+                row.label.chars().take(room.saturating_sub(1)).chain(['\u{2026}']).collect()
             } else {
                 row.label.clone()
             };
-            let r = Rect::new(
+            let rect = Rect::new(
                 inner.x,
                 inner
                     .y
-                    .saturating_add(u16::try_from(k.saturating_sub(first)).unwrap_or(u16::MAX)),
+                    .saturating_add(u16::try_from(index.saturating_sub(first)).unwrap_or(u16::MAX)),
                 inner.width,
                 1,
             );
             let line = Line::from(format!("{lead}{label}"));
-            let line = if dim && row.depth > 0 { line.dim() } else { line };
-            f.render_widget(
-                if focused && k == self.test_sel {
-                    line.reversed()
+            let styled = if dim && row.depth > 0 { line.dim() } else { line };
+            frame.render_widget(
+                if focused && index == self.test_sel {
+                    styled.reversed()
                 } else {
-                    line
+                    styled
                 },
-                r,
+                rect,
             );
-            f.render_widget(Line::from(status).right_aligned(), r);
-            self.hits.push((r, Act::Test(k)));
+            frame.render_widget(Line::from(status).right_aligned(), rect);
+            self.hits.push((rect, Act::Test(index)));
             if !slot.is_empty() {
                 self.hits.push((
                     Rect {
-                        x: r.x.saturating_add(u16::try_from(indent.len()).unwrap_or(u16::MAX)),
+                        x: rect.x.saturating_add(u16::try_from(indent.len()).unwrap_or(u16::MAX)),
                         width: 1,
-                        ..r
+                        ..rect
                     },
-                    Act::Check(k),
+                    Act::Check(index),
                 ));
             }
         }
@@ -209,38 +223,39 @@ impl App {
     /// running again, or stale.
     fn test_status(&self, row: &TreeRow, dim: &mut bool) -> Span<'static> {
         match &row.item {
-            Some(t) => {
-                let took =
-                    t["duration_ms"].as_u64().map_or(String::new(), |ms| format!(" {}", secs(ms)));
-                match text(&t["status"]) {
-                    "passed" => format!("✓{took}").green(),
-                    "skipped" => "⊘".dim(),
-                    _ => format!("✗{took}").red(),
+            Some(test) => {
+                let took = test["duration_ms"]
+                    .as_u64()
+                    .map_or(String::new(), |ms| format!(" {}", secs(ms)));
+                match text(&test["status"]) {
+                    "passed" => format!("\u{2713}{took}").green(),
+                    "skipped" => "\u{2298}".dim(),
+                    _ => format!("\u{2717}{took}").red(),
                 }
             }
             None if row.depth > 0 => match row.failed {
-                0 => format!("✓ {}", row.total).green(),
-                n => format!("✗ {n}/{}", row.total).red(),
+                0 => format!("\u{2713} {}", row.total).green(),
+                n => format!("\u{2717} {n}/{}", row.total).red(),
             },
             None => {
                 let it = self.items.iter().find(|i| i.name == row.key);
-                let p = it.and_then(|i| self.proc_of(i));
+                let current = it.and_then(|i| self.proc_of(i));
                 let newest = self
                     .results
                     .get(&row.key)
-                    .and_then(|(id, _)| self.runs.iter().find(|r| text(&r["id"]) == id));
-                let live = p.is_some_and(|p| p["ended_at"].is_null());
-                let stale = newest.is_some_and(|r| r["stage"] == "unbuilt");
+                    .and_then(|(id, _)| self.runs.iter().find(|run| text(&run["id"]) == id));
+                let live = current.is_some_and(|proc| proc["ended_at"].is_null());
+                let stale = newest.is_some_and(|run| run["stage"] == "unbuilt");
                 *dim = live || stale;
                 match (live, row.total, row.failed) {
-                    (true, ..) => "⟳".yellow(),
-                    (false, 0, _) if newest.is_none() => "not run · r to run all".dim(),
-                    (false, 0, _) => p.map_or_else(|| "".into(), badge),
+                    (true, ..) => "\u{27f3}".yellow(),
+                    (false, 0, _) if newest.is_none() => "not run \u{b7} r to run all".dim(),
+                    (false, 0, _) => current.map_or_else(|| "".into(), badge),
                     (false, n, 0) => {
-                        format!("✓ {n}{}", if stale { " (stale)" } else { "" }).green()
+                        format!("\u{2713} {n}{}", if stale { " (stale)" } else { "" }).green()
                     }
                     (false, n, x) => {
-                        format!("✗ {x}/{n}{}", if stale { " (stale)" } else { "" }).red()
+                        format!("\u{2717} {x}/{n}{}", if stale { " (stale)" } else { "" }).red()
                     }
                 }
             }
@@ -250,25 +265,25 @@ impl App {
     /// The shown test run's report in the log area: its totals (live while it runs), its failures
     /// (each opens its logs), and its slowest tests when it has durations. The window follows the
     /// selected failure.
-    pub(super) fn draw_report(&mut self, f: &mut Frame<'_>, area: Rect) {
-        let Some(p) = self.shown().cloned() else {
+    pub(super) fn draw_report(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        let Some(proc) = self.shown().cloned() else {
             return;
         };
         let focused = self.focus == Focus::Logs;
         let block = Block::bordered()
-            .title(format!("{} report", text(p.at("target"))))
+            .title(format!("{} report", text(proc.at("target"))))
             .border_style(if focused { Style::new().cyan() } else { Style::new() });
         let inner = block.inner(area);
-        f.render_widget(block, area);
+        frame.render_widget(block, area);
         self.page = usize::from(inner.height);
-        let (id, tests, now) = (text(p.at("id")).to_owned(), p.at("tests"), now_ms());
-        let n = |k: &str| tests[k].as_u64().unwrap_or_default();
-        let since = p.at("since").as_u64().unwrap_or(now);
+        let (id, tests, now) = (text(proc.at("id")).to_owned(), proc.at("tests"), now_ms());
+        let n = |key: &str| tests[key].as_u64().unwrap_or_default();
+        let since = proc.at("since").as_u64().unwrap_or(now);
         let mut rows: Vec<(Line<'static>, Option<Act>)> = vec![];
-        rows.push(match p.at("ended_at").as_u64() {
+        rows.push(match proc.at("ended_at").as_u64() {
             None => (
                 format!(
-                    "⟳ {} done · {} failed so far · {}",
+                    "\u{27f3} {} done \u{b7} {} failed so far \u{b7} {}",
                     n("passed").saturating_add(n("failed")),
                     n("failed"),
                     ago(now.saturating_sub(since))
@@ -277,8 +292,8 @@ impl App {
                 .into(),
                 None,
             ),
-            Some(_) if p.at("stage") == "unbuilt" => (
-                Line::from("build failed — enter for its errors").red(),
+            Some(_) if proc.at("stage") == "unbuilt" => (
+                Line::from("build failed \u{2014} enter for its errors").red(),
                 Some(Act::Failure(id.clone(), None)),
             ),
             Some(_) if tests.is_null() => {
@@ -287,13 +302,13 @@ impl App {
             Some(end) => {
                 let took = tests["duration_ms"]
                     .as_u64()
-                    .map_or(String::new(), |ms| format!(" · {}", secs(ms)));
-                let ended = format!("{took} · ended {} ago", ago(now.saturating_sub(end)));
+                    .map_or(String::new(), |ms| format!(" \u{b7} {}", secs(ms)));
+                let ended = format!("{took} \u{b7} ended {} ago", ago(now.saturating_sub(end)));
                 (
                     Line::from(vec![
-                        format!("✗ {}  ", n("failed")).red(),
-                        format!("✓ {}  ", n("passed")).green(),
-                        format!("⊘ {}", n("skipped")).dim(),
+                        format!("\u{2717} {}  ", n("failed")).red(),
+                        format!("\u{2713} {}  ", n("passed")).green(),
+                        format!("\u{2298} {}", n("skipped")).dim(),
                         ended.dim(),
                     ]),
                     None,
@@ -306,19 +321,19 @@ impl App {
         let mut timed: Vec<&Value> = self
             .report_data
             .iter()
-            .filter(|(r, _)| *r == id)
-            .flat_map(|(_, v)| v["tests"].as_array().into_iter().flatten())
-            .filter(|t| t["duration_ms"].is_u64())
+            .filter(|(run_id, _)| *run_id == id)
+            .flat_map(|(_, results)| results["tests"].as_array().into_iter().flatten())
+            .filter(|test| test["duration_ms"].is_u64())
             .collect();
         if !timed.is_empty() {
-            timed.sort_by_key(|t| std::cmp::Reverse(t["duration_ms"].as_u64()));
+            timed.sort_by_key(|test| Reverse(test["duration_ms"].as_u64()));
             rows.push((Line::from("slowest").dim().italic(), None));
-            for t in timed.into_iter().take(5) {
+            for test in timed.into_iter().take(5) {
                 rows.push((
                     Line::from(format!(
                         "  {:>7}  {}",
-                        secs(t["duration_ms"].as_u64().unwrap_or_default()),
-                        text_form(text(&t["name"]))
+                        secs(test["duration_ms"].as_u64().unwrap_or_default()),
+                        text_form(text(&test["name"]))
                     ))
                     .dim(),
                     None,
@@ -327,18 +342,18 @@ impl App {
         }
         let height = usize::from(inner.height);
         let first = at.saturating_add(1).saturating_sub(height);
-        for (k, (line, act)) in rows.into_iter().enumerate().skip(first).take(height) {
-            let r = Rect::new(
+        for (index, (line, act)) in rows.into_iter().enumerate().skip(first).take(height) {
+            let rect = Rect::new(
                 inner.x,
                 inner
                     .y
-                    .saturating_add(u16::try_from(k.saturating_sub(first)).unwrap_or(u16::MAX)),
+                    .saturating_add(u16::try_from(index.saturating_sub(first)).unwrap_or(u16::MAX)),
                 inner.width,
                 1,
             );
-            f.render_widget(line, r);
-            if let Some(a) = act {
-                self.hits.push((r, a));
+            frame.render_widget(line, rect);
+            if let Some(hit) = act {
+                self.hits.push((rect, hit));
             }
         }
     }
@@ -352,19 +367,20 @@ impl App {
         rows: &mut Vec<(Line<'static>, Option<Act>)>,
     ) -> usize {
         let mut at = 0;
-        for (i, t) in failures.iter().enumerate() {
-            let fl = &t["failure"];
+        for (i, test) in failures.iter().enumerate() {
+            let fl = &test["failure"];
             let open = Some(Act::Failure(
-                text(&t["process"]).into(),
+                text(&test["process"]).into(),
                 fl["cursor"].as_str().map(String::from),
             ));
-            let took =
-                t["duration_ms"].as_u64().map_or(String::new(), |ms| format!("  {}", secs(ms)));
+            let took = test["duration_ms"]
+                .as_u64()
+                .map_or(String::new(), |ms| format!("  {}", secs(ms)));
             if i == self.report_sel {
                 at = rows.len().saturating_add(1);
             }
             let name = Line::from(vec![
-                format!("✗ {}", text_form(text(&t["name"]))).red(),
+                format!("\u{2717} {}", text_form(text(&test["name"]))).red(),
                 took.dim(),
             ]);
             rows.push((
@@ -375,7 +391,7 @@ impl App {
                 },
                 open.clone(),
             ));
-            let line = fl["line"].as_u64().map_or(String::new(), |l| format!(":{l}"));
+            let line = fl["line"].as_u64().map_or(String::new(), |num| format!(":{num}"));
             let loc = fl["file"].as_str().map_or(String::new(), |file| {
                 format!(
                     "{}{line}  ",
@@ -395,31 +411,43 @@ impl App {
     }
 }
 
-fn path_of(t: &Value) -> Vec<&str> {
-    t["path"].as_array().into_iter().flatten().filter_map(Value::as_str).collect()
+fn path_of(test: &Value) -> Vec<&str> {
+    test["path"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect()
 }
 
-/// The group keys (`TreeRow::key`) above each failed test in `target`'s results `v`, the target's
+/// The group keys (`TreeRow::key`) above each failed test in `target`'s `results`, the target's
 /// own included.
-fn failing_groups(target: &str, v: &Value) -> Vec<String> {
-    let sep = v["sep"].as_str().unwrap_or("/");
+fn failing_groups(target: &str, results: &Value) -> Vec<String> {
+    let sep = results["sep"].as_str().unwrap_or("/");
     let mut keys = vec![];
-    for t in v["tests"].as_array().into_iter().flatten().filter(|t| t["status"] == "failed") {
-        let p = path_of(t);
+    for test in results["tests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|test| test["status"] == "failed")
+    {
+        let path = path_of(test);
         keys.push(target.to_owned());
         keys.extend(
-            (1..p.len()).map(|k| format!("{target}\t{}", p.get(..k).unwrap_or_default().join(sep))),
+            (1..path.len()).map(|depth| {
+                format!("{target}\t{}", path.get(..depth).unwrap_or_default().join(sep))
+            }),
         );
     }
     keys
 }
 
-/// `target`'s rows given its results `v` (`tests`' target form, null for none): its own, then while
+/// `target`'s rows given its `results` (`tests`' target form, null for none): its own, then while
 /// it is in `open` its groups and tests, in result order; a level whose tests all go on into one
 /// group is one row with it.
-fn tree(target: &str, v: &Value, open: &HashSet<String>) -> Vec<TreeRow> {
-    let tests: Vec<&Value> = v["tests"].as_array().into_iter().flatten().collect();
-    let failed = tests.iter().filter(|t| t["status"] == "failed").count();
+fn tree(target: &str, results: &Value, open: &HashSet<String>) -> Vec<TreeRow> {
+    let tests: Vec<&Value> = results["tests"].as_array().into_iter().flatten().collect();
+    let failed = tests.iter().filter(|test| test["status"] == "failed").count();
     let mut rows = vec![TreeRow {
         depth: 0,
         key: target.into(),
@@ -431,7 +459,7 @@ fn tree(target: &str, v: &Value, open: &HashSet<String>) -> Vec<TreeRow> {
     if open.contains(target) {
         let tree = Tree {
             target,
-            sep: v["sep"].as_str().unwrap_or("/"),
+            sep: results["sep"].as_str().unwrap_or("/"),
             open,
         };
         level(&tree, &tests, 0, 1, &mut rows);
@@ -453,8 +481,8 @@ struct Tree<'tree> {
 fn level(tree: &Tree<'_>, tests: &[&Value], at: usize, depth: usize, rows: &mut Vec<TreeRow>) {
     let Tree { target, sep, open } = *tree;
     let mut names: Vec<&str> = vec![];
-    for t in tests {
-        if let Some(n) = path_of(t).get(at).filter(|n| !names.contains(n)) {
+    for test in tests {
+        if let Some(n) = path_of(test).get(at).filter(|n| !names.contains(n)) {
             names.push(n);
         }
     }
@@ -464,36 +492,36 @@ fn level(tree: &Tree<'_>, tests: &[&Value], at: usize, depth: usize, rows: &mut 
         let (leaves, ms): (Vec<&Value>, Vec<&Value>) = tests
             .iter()
             .copied()
-            .filter(|t| path_of(t).get(at) == Some(&name))
-            .partition(|t| path_of(t).len() == at.saturating_add(1));
-        for t in leaves {
-            let failed = usize::from(t["status"] == "failed");
-            let label = text_form(t["name"].as_str().unwrap_or(name));
+            .filter(|test| path_of(test).get(at) == Some(&name))
+            .partition(|test| path_of(test).len() == at.saturating_add(1));
+        for test in leaves {
+            let failed = usize::from(test["status"] == "failed");
+            let label = text_form(test["name"].as_str().unwrap_or(name));
             rows.push(TreeRow {
                 depth,
-                key: format!("{target}\t{}", path_of(t).join(sep)),
+                key: format!("{target}\t{}", path_of(test).join(sep)),
                 label,
-                item: Some(t.clone()),
+                item: Some(test.clone()),
                 failed,
                 total: 1,
             });
         }
         let Some(&first) = ms.first() else { continue };
-        let failed = ms.iter().filter(|t| t["status"] == "failed").count();
-        let p = path_of(first);
+        let failed = ms.iter().filter(|test| test["status"] == "failed").count();
+        let path = path_of(first);
         let mut end = at;
-        while ms.iter().all(|t| {
+        while ms.iter().all(|test| {
             let next = end.saturating_add(1);
-            path_of(t).len() > end.saturating_add(2) && path_of(t).get(next) == p.get(next)
+            path_of(test).len() > end.saturating_add(2) && path_of(test).get(next) == path.get(next)
         }) {
             end = end.saturating_add(1);
         }
-        let key = format!("{target}\t{}", p.get(..=end).unwrap_or_default().join(sep));
+        let key = format!("{target}\t{}", path.get(..=end).unwrap_or_default().join(sep));
         let open_now = open.contains(&key);
         rows.push(TreeRow {
             depth,
             key,
-            label: p.get(at..=end).unwrap_or_default().join(sep),
+            label: path.get(at..=end).unwrap_or_default().join(sep),
             item: None,
             failed,
             total: ms.len(),
@@ -511,21 +539,23 @@ mod tests {
 
     #[test]
     fn the_test_tree_unfolds_only_what_holds_a_failure() {
-        let t = |id: &str, status: &str| {
+        let make_test = |id: &str, status: &str| {
             let path: Vec<_> = id.split("::").collect();
             json!({"id": id, "path": path, "name": id.rsplit("::").next(), "status": status})
         };
-        let v = json!({"sep": "::", "tests": [
-            t("a::x::one", "failed"),
-            t("a::x::two", "passed"),
-            t("b::three", "passed"),
-            t("b::four", "passed"),
-            t("top", "passed")
+        let results = json!({"sep": "::", "tests": [
+            make_test("a::x::one", "failed"),
+            make_test("a::x::two", "passed"),
+            make_test("b::three", "passed"),
+            make_test("b::four", "passed"),
+            make_test("top", "passed")
         ]});
-        let open: HashSet<String> = failing_groups("t", &v).into_iter().collect();
-        let rows = tree("t", &v, &open);
-        let shown: Vec<_> =
-            rows.iter().map(|r| (r.depth, r.label.as_str(), r.failed, r.total)).collect();
+        let open: HashSet<String> = failing_groups("t", &results).into_iter().collect();
+        let rows = tree("t", &results, &open);
+        let shown: Vec<_> = rows
+            .iter()
+            .map(|row| (row.depth, row.label.as_str(), row.failed, row.total))
+            .collect();
         // `a` holds only `x`, so they are one row; `b` stays folded.
         assert_eq!(
             shown,
@@ -539,22 +569,22 @@ mod tests {
             ]
         );
         assert_eq!(rows[2].item.as_ref().map(|test| &test["id"]), Some(&json!("a::x::one")));
-        assert_eq!(tree("t", &v, &HashSet::new()).len(), 1, "a folded target is its row");
+        assert_eq!(tree("t", &results, &HashSet::new()).len(), 1, "a folded target is its row");
         assert_eq!(
-            tree("t", &Value::Null, &open).iter().map(|r| r.total).collect::<Vec<_>>(),
+            tree("t", &Value::Null, &open).iter().map(|row| row.total).collect::<Vec<_>>(),
             [0],
             "never run"
         );
         // A test whose path leads another's keeps a row of its own.
         let nested = json!({"sep": "::", "tests": [
-            t("foo", "passed"),
-            t("foo::bar", "failed"),
-            t("foo::baz", "passed")
+            make_test("foo", "passed"),
+            make_test("foo::bar", "failed"),
+            make_test("foo::baz", "passed")
         ]});
         let nested_open: HashSet<String> = failing_groups("t", &nested).into_iter().collect();
         let nested_shown: Vec<_> = tree("t", &nested, &nested_open)
             .iter()
-            .map(|r| (r.depth, r.label.clone(), r.item.is_some()))
+            .map(|row| (row.depth, row.label.clone(), row.item.is_some()))
             .collect();
         let want = [
             (0, "t", false),
@@ -563,13 +593,14 @@ mod tests {
             (2, "bar", true),
             (2, "baz", true),
         ]
-        .map(|(d, l, is_test)| (d, l.to_owned(), is_test));
+        .map(|(depth, label, is_test)| (depth, label.to_owned(), is_test));
         assert_eq!(nested_shown, want);
         // What `r` and marks run: a test's id, a group's path with a trailing `sep`, nothing for
         // the target.
         let mut app = App::new(mpsc::channel().0, "/w".into());
         drop(app.results.insert("t".into(), ("r1".into(), nested.clone())));
-        let ids: Vec<_> = tree("t", &nested, &nested_open).iter().map(|r| app.row_id(r)).collect();
+        let ids: Vec<_> =
+            tree("t", &nested, &nested_open).iter().map(|row| app.row_id(row)).collect();
         assert_eq!(
             ids,
             [

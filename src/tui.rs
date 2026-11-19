@@ -14,9 +14,16 @@ use ratatui_crossterm::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::env;
+use std::fs;
+use std::io;
+use std::mem;
+use std::panic;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 mod act;
@@ -316,7 +323,7 @@ struct App {
     /// The newest ended run of a target in this worktree when the problems were asked for.
     problems_after: Option<String>,
     /// `repo`'s answers, by dir.
-    repos: std::cell::RefCell<HashMap<PathBuf, Option<PathBuf>>>,
+    repos: RefCell<HashMap<PathBuf, Option<PathBuf>>>,
 }
 
 /// `targets` as an event for `App::on_event`. A broken collie.toml (`bad_config`) mustn't keep the
@@ -325,23 +332,70 @@ struct App {
 /// `start` as in `request_with`.
 fn targets_event(start: bool) -> Value {
     match request_with("targets", json!({}), start) {
-        Ok(v) => json!({"event": "targets", "data": v.at("targets"), "msg": ""}),
-        Err(e) => {
-            let fix = if e.downcast_ref::<Coded>().is_some_and(|c| c.0 == "bad_config") {
+        Ok(reply) => json!({"event": "targets", "data": reply.at("targets"), "msg": ""}),
+        Err(err) => {
+            let fix = if err.downcast_ref::<Coded>().is_some_and(|coded| coded.0 == "bad_config") {
                 " (fix it; the pane picks it up)"
             } else {
                 ""
             };
-            json!({"event": "targets", "data": [], "msg": format!("{e:#}{fix}").replace('\n', " ")})
+            json!({"event": "targets", "data": [],
+                "msg": format!("{err:#}{fix}").replace('\n', " ")})
         }
     }
 }
 
+/// Hands a batch of daemon `frames` to `app`: of its statuses only the newest, marked `lagged` or
+/// `dropped` for what the ones skipped carried.
+fn on_frames(app: &mut App, frames: Vec<Value>) {
+    // Each status replaces the one before, so only the newest of a batch is handled: handling
+    // every one let a busy daemon queue them faster than the pane got through them, at full CPU
+    // and ever more memory.
+    let newest = frames.iter().rposition(|frame| frame.at("event") == "status");
+    let lagged = frames
+        .iter()
+        .any(|frame| frame.at("event") == "status" && frame.at("lagged") == true);
+    // A process that came and went within the batch is in none but a skipped frame: `on_event`
+    // must still reload history for it.
+    let ids = |frame: &Value| {
+        frame
+            .at("data")
+            .at("processes")
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|proc| proc["id"].clone())
+            .collect::<Vec<_>>()
+    };
+    let dropped = newest.is_some_and(|n| {
+        let last = frames.get(n).map(ids).unwrap_or_default();
+        frames
+            .iter()
+            .filter(|frame| frame.at("event") == "status")
+            .flat_map(ids)
+            .any(|id| !last.contains(&id))
+    });
+    let before = mem::take(&mut app.msg);
+    for (i, mut frame) in frames.into_iter().enumerate() {
+        if frame.at("event") == "status" && Some(i) != newest {
+            continue;
+        }
+        if Some(i) == newest && lagged {
+            *frame.at_mut("lagged") = true.into();
+        }
+        if Some(i) == newest && dropped {
+            *frame.at_mut("dropped") = true.into();
+        }
+        app.on_event(&frame);
+    }
+    app.settle_msg(before);
+}
+
 pub(crate) fn run() -> Result<()> {
-    let root = worktree(&std::env::current_dir()?);
+    let root = worktree(&env::current_dir()?);
     // Resolved once, as process dirs are in `section`: a cwd reached through a symlink must still
     // match.
-    let root = std::fs::canonicalize(&root).unwrap_or(root);
+    let real_root = fs::canonicalize(&root).unwrap_or(root);
     let targets = targets_event(true);
     let (tx, rx) = mpsc::channel();
     let app_tx = tx.clone();
@@ -350,11 +404,11 @@ pub(crate) fn run() -> Result<()> {
     // Targets come and go without the daemon hearing of it: an Xcode project has none until its
     // workspace exists (a new worktree, before `tuist generate`), a scheme is added, collie.toml is
     // fixed or broken.
-    drop(std::thread::spawn(move || poll_targets(&poll_tx)));
-    drop(std::thread::spawn(move || {
-        let mut events = Some(events);
+    drop(thread::spawn(move || poll_targets(&poll_tx)));
+    drop(thread::spawn(move || {
+        let mut pending = Some(events);
         loop {
-            for frame in events.take().into_iter().flatten().map_while(Result::ok) {
+            for frame in pending.take().into_iter().flatten().map_while(Result::ok) {
                 if tx.send(frame).is_err() {
                     return;
                 }
@@ -365,16 +419,16 @@ pub(crate) fn run() -> Result<()> {
             // Waits for a daemon instead of starting one (as `send` would): the pane mustn't bring
             // back a daemon someone just stopped. Its first status frame, and a fresh `targets`,
             // replace the stale state.
-            while events.is_none() {
-                std::thread::sleep(Duration::from_secs(1));
-                events = send_with("subscribe", json!({}), false).ok();
+            while pending.is_none() {
+                thread::sleep(Duration::from_secs(1));
+                pending = send_with("subscribe", json!({}), false).ok();
             }
             if tx.send(targets_event(false)).is_err() {
                 return;
             }
         }
     }));
-    let mut app = App::new(app_tx, root);
+    let mut app = App::new(app_tx, real_root);
     (app.meta, app.sidebar) = load_ui(&state_dir().join("tui.json"));
     if !app.sidebar {
         app.focus = Focus::Logs;
@@ -383,59 +437,24 @@ pub(crate) fn run() -> Result<()> {
     restore_on_panic();
     let res = (|| -> Result<()> {
         let mut term = enter()?;
-        execute!(std::io::stdout(), EnableMouseCapture)?;
+        execute!(io::stdout(), EnableMouseCapture)?;
         loop {
-            // Each status replaces the one before, so only the newest of a batch is handled:
-            // handling every one let a busy daemon queue them faster than the pane got through
-            // them, at full CPU and ever more memory.
             let frames: Vec<Value> = rx.try_iter().collect();
-            let newest = frames.iter().rposition(|f| f.at("event") == "status");
-            let lagged = frames.iter().any(|f| f.at("event") == "status" && f.at("lagged") == true);
-            let redraw = frames.iter().any(|f| f.at("event") == "redraw");
-            // A process that came and went within the batch is in none but a skipped frame:
-            // `on_event` must still reload history for it.
-            let ids = |f: &Value| {
-                f.at("data")
-                    .at("processes")
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|p| p["id"].clone())
-                    .collect::<Vec<_>>()
-            };
-            let dropped = newest.is_some_and(|n| {
-                let last = frames.get(n).map(ids).unwrap_or_default();
-                frames
-                    .iter()
-                    .filter(|f| f.at("event") == "status")
-                    .flat_map(ids)
-                    .any(|id| !last.contains(&id))
-            });
-            let before = std::mem::take(&mut app.msg);
-            for (i, mut frame) in frames.into_iter().enumerate() {
-                if frame.at("event") == "status" && Some(i) != newest {
-                    continue;
-                }
-                if Some(i) == newest && lagged {
-                    *frame.at_mut("lagged") = true.into();
-                }
-                if Some(i) == newest && dropped {
-                    *frame.at_mut("dropped") = true.into();
-                }
-                app.on_event(&frame);
-            }
-            app.settle_msg(before);
+            let redraw = frames.iter().any(|frame| frame.at("event") == "redraw");
+            on_frames(&mut app, frames);
             if redraw {
                 term.clear()?;
             }
-            _ = term.draw(|f| app.draw(f))?;
+            _ = term.draw(|frame| app.draw(frame))?;
             if !event::poll(Duration::from_millis(100))? {
                 continue;
             }
-            let said = std::mem::take(&mut app.msg);
+            let said = mem::take(&mut app.msg);
             match event::read()? {
-                Event::Key(k) if k.kind == KeyEventKind::Press && !app.key(k.code) => return Ok(()),
-                Event::Mouse(m) => app.mouse(m),
+                Event::Key(key) if key.kind == KeyEventKind::Press && !app.key(key.code) => {
+                    return Ok(());
+                }
+                Event::Mouse(mouse) => app.mouse(mouse),
                 Event::Key(_)
                 | Event::FocusGained
                 | Event::FocusLost
@@ -445,29 +464,29 @@ pub(crate) fn run() -> Result<()> {
             app.settle_msg(said);
         }
     })();
-    drop(execute!(std::io::stdout(), DisableMouseCapture));
+    drop(execute!(io::stdout(), DisableMouseCapture));
     restore();
     res
 }
 
 fn restore_on_panic() {
-    let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
+    let hook = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
         restore();
         hook(info);
     }));
 }
 
-fn enter() -> std::io::Result<Terminal<CrosstermBackend<std::io::Stdout>>> {
+fn enter() -> io::Result<Terminal<CrosstermBackend<io::Stdout>>> {
     enable_raw_mode()?;
-    execute!(std::io::stdout(), EnterAlternateScreen)?;
-    Terminal::new(CrosstermBackend::new(std::io::stdout()))
+    execute!(io::stdout(), EnterAlternateScreen)?;
+    Terminal::new(CrosstermBackend::new(io::stdout()))
 }
 
 fn restore() {
-    let left = disable_raw_mode().and_then(|()| execute!(std::io::stdout(), LeaveAlternateScreen));
-    if let Err(e) = left {
-        eprintln!("Failed to restore terminal: {e}");
+    let left = disable_raw_mode().and_then(|()| execute!(io::stdout(), LeaveAlternateScreen));
+    if let Err(err) = left {
+        eprintln!("Failed to restore terminal: {err}");
     }
 }
 
@@ -475,11 +494,11 @@ fn restore() {
 fn poll_targets(tx: &mpsc::Sender<Value>) {
     let mut last = None;
     loop {
-        std::thread::sleep(Duration::from_secs(2));
+        thread::sleep(Duration::from_secs(2));
         // Without `sims`, which would rerun simctl on every ask.
         let now = match request_with("targets", json!({"sims": false}), false) {
-            Ok(v) => Some(v.at("targets").clone()),
-            Err(e) if e.downcast_ref::<Coded>().is_some() => Some(format!("{e:#}").into()),
+            Ok(reply) => Some(reply.at("targets").clone()),
+            Err(err) if err.downcast_ref::<Coded>().is_some() => Some(format!("{err:#}").into()),
             Err(_) => None,
         };
         // A daemon from before `sims` ignores it and runs simctl on each ask, so it's asked only
@@ -487,9 +506,9 @@ fn poll_targets(tx: &mpsc::Sender<Value>) {
         if now
             .as_ref()
             .and_then(Value::as_array)
-            .is_some_and(|ts| ts.iter().any(|t| t.get("sim").is_some()))
+            .is_some_and(|ts| ts.iter().any(|target| target.get("sim").is_some()))
         {
-            std::thread::sleep(Duration::from_secs(58));
+            thread::sleep(Duration::from_secs(58));
             continue;
         }
         if now.is_some() && now != last {
@@ -503,20 +522,20 @@ fn poll_targets(tx: &mpsc::Sender<Value>) {
 
 /// `tui.json` in `path`: the metadata columns and whether the sidebar shows (default: shown).
 fn load_ui(path: &Path) -> (Meta, bool) {
-    let v = std::fs::read(path)
+    let saved = fs::read(path)
         .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .unwrap_or_default();
     (
-        serde_json::from_value(v.at("meta").clone()).unwrap_or_default(),
-        v.at("sidebar").as_bool().unwrap_or(true),
+        serde_json::from_value(saved.at("meta").clone()).unwrap_or_default(),
+        saved.at("sidebar").as_bool().unwrap_or(true),
     )
 }
 
 /// Writes the whole file, so every save passes both keys.
-fn save_ui(path: &Path, meta: &Meta, sidebar: bool) -> std::io::Result<()> {
-    std::fs::create_dir_all(path.parent().unwrap_or_else(|| Path::new(".")))?;
-    std::fs::write(path, json!({"meta": meta, "sidebar": sidebar}).to_string())
+fn save_ui(path: &Path, meta: &Meta, sidebar: bool) -> io::Result<()> {
+    fs::create_dir_all(path.parent().unwrap_or_else(|| Path::new(".")))?;
+    fs::write(path, json!({"meta": meta, "sidebar": sidebar}).to_string())
 }
 
 impl App {
@@ -577,7 +596,7 @@ impl App {
             problems_kind: None,
             problems_sel: 0,
             problems_after: None,
-            repos: std::cell::RefCell::default(),
+            repos: RefCell::default(),
         }
     }
 }
@@ -589,13 +608,13 @@ mod tests {
     #[test]
     fn tui_json_keeps_meta_and_sidebar() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp/tui/tui.json");
-        drop(std::fs::remove_dir_all(path.parent().unwrap()));
+        drop(fs::remove_dir_all(path.parent().unwrap()));
         assert!(load_ui(&path).1, "shown without a file");
         let mut with_pid = Meta::default();
         _ = with_pid.shown.insert(Col::Pid);
         save_ui(&path, &with_pid, false).unwrap();
         assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
+            fs::read_to_string(&path).unwrap(),
             r#"{"meta":["time","level","source","pid"],"sidebar":false}"#
         );
         let (mut meta, sidebar) = load_ui(&path);
@@ -609,10 +628,10 @@ mod tests {
             "a meta save keeps the sidebar"
         );
         // A file from before the sidebar holds only `meta`.
-        std::fs::write(&path, r#"{"meta":["pid"]}"#).unwrap();
+        fs::write(&path, r#"{"meta":["pid"]}"#).unwrap();
         let (old_meta, old_sidebar) = load_ui(&path);
         assert!(old_meta.shown == [Col::Pid].into() && old_sidebar);
-        std::fs::write(&path, r#"{"meta":{"pid":true}}"#).unwrap();
+        fs::write(&path, r#"{"meta":{"pid":true}}"#).unwrap();
         assert_eq!(
             load_ui(&path).0.shown,
             Meta::default().shown,

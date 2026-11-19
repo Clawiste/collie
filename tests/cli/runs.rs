@@ -1,68 +1,71 @@
 use crate::harness::{Daemon, lines};
 use serde_json::Value;
+use std::fs;
 use std::path::Path;
+use std::thread;
 use std::time::Duration;
+use std::time::Instant;
 
 #[test]
 fn node_dev_reaches_port_open() {
-    let d = Daemon::new("port-open");
-    let (ok, run) = d.collie("t:p1", &["run", "dev"]);
+    let daemon = Daemon::new("port-open");
+    let (ok, run) = daemon.collie("t:p1", &["run", "dev"]);
     assert!(ok, "{run}");
     assert!(run["port"].as_u64().is_some(), "{run}");
     let (waited_ok, waited) =
-        d.collie("t:p1", &["wait", "--until", "port-open", "--timeout", "15000", "dev"]);
-    drop(d);
+        daemon.collie("t:p1", &["wait", "--until", "port-open", "--timeout", "15000", "dev"]);
+    drop(daemon);
     assert!(waited_ok, "{waited}");
     assert_eq!(waited["state"], "running");
 }
 
 #[test]
 fn second_holder_is_refused_unless_take() {
-    let d = Daemon::new("held");
-    let (ok, first) = d.collie("t:p1", &["run", "dev"]);
+    let daemon = Daemon::new("held");
+    let (ok, first) = daemon.collie("t:p1", &["run", "dev"]);
     assert!(ok, "{first}");
-    let logs = || std::fs::read_dir(d.0.join("logs")).unwrap().count();
+    let logs = || fs::read_dir(daemon.0.join("logs")).unwrap().count();
     let before = logs();
-    let (err_ok, err) = d.collie("t:p2", &["run", "dev"]);
+    let (err_ok, err) = daemon.collie("t:p2", &["run", "dev"]);
     assert!(!err_ok);
     assert_eq!(err["error"]["code"], "held", "{err}");
     assert_eq!(logs(), before, "a refused run leaves no log file");
-    let (taken_ok, taken) = d.collie("t:p2", &["run", "dev", "--take"]);
+    let (taken_ok, taken) = daemon.collie("t:p2", &["run", "dev", "--take"]);
     assert!(taken_ok, "{taken}");
-    let (_, status) = d.collie("t:p2", &["status"]);
-    drop(d);
+    let (_, status) = daemon.collie("t:p2", &["status"]);
+    drop(daemon);
     let holders: Vec<_> = status["processes"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|p| p["holder"].as_str().unwrap())
+        .map(|proc| proc["holder"].as_str().unwrap())
         .collect();
     assert_eq!(holders, ["t:p2"]);
 }
 
 #[test]
 fn prepare_runs_before_a_build_only_when_a_watched_path_changed() {
-    let d = Daemon::new("prepare");
-    let repo = d.0.join("repo");
-    std::fs::create_dir_all(repo.join("src")).unwrap();
+    let daemon = Daemon::new("prepare");
+    let repo = daemon.0.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
     // The generated "project" is a package.json: its script exists only once prepare has run.
     let prep = include_str!("../fixtures/prepare-collie.toml");
-    std::fs::write(repo.join("collie.toml"), prep).unwrap();
+    fs::write(repo.join("collie.toml"), prep).unwrap();
     let run = || {
-        let out = d.cmd("t:p1", &["run", "hi"]).current_dir(&repo).output().unwrap();
+        let out = daemon.cmd("t:p1", &["run", "hi"]).current_dir(&repo).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let (ok, waited) =
-            d.collie_in(&repo, &["wait", "--until", "exited", "--timeout", "10000", "hi"]);
+            daemon.collie_in(&repo, &["wait", "--until", "exited", "--timeout", "10000", "hi"]);
         assert!(ok, "{waited}");
-        std::fs::read_to_string(repo.join("generated.txt")).unwrap().lines().count()
+        fs::read_to_string(repo.join("generated.txt")).unwrap().lines().count()
     };
     assert_eq!(run(), 1, "a fresh checkout has no `hi` until prepare runs");
     assert_eq!(run(), 1, "nothing watched changed");
-    std::thread::sleep(Duration::from_millis(20));
-    std::fs::write(repo.join("src/new.swift"), "").unwrap();
+    thread::sleep(Duration::from_millis(20));
+    fs::write(repo.join("src/new.swift"), "").unwrap();
     assert_eq!(run(), 2, "a file added under a watched dir");
-    let out = d.cmd("t:p1", &["logs", "hi"]).current_dir(&repo).output().unwrap();
-    drop(d);
+    let out = daemon.cmd("t:p1", &["logs", "hi"]).current_dir(&repo).output().unwrap();
+    drop(daemon);
     assert!(
         String::from_utf8_lossy(&out.stdout).contains("collie: prepare"),
         "logged with the build: {}",
@@ -72,10 +75,10 @@ fn prepare_runs_before_a_build_only_when_a_watched_path_changed() {
 
 #[test]
 fn slimming_is_asked_for_a_simulator_only_and_needs_simslim() {
-    let d = Daemon::new("slim");
-    let code = |v: &Value| v["error"]["code"].clone();
+    let daemon = Daemon::new("slim");
+    let code = |reply: &Value| reply["error"]["code"].clone();
     // The daemon, started by this first call, sees a PATH without simslim (xcrun is in /usr/bin).
-    let out = d
+    let out = daemon
         .cmd("t:p1", &["exec", "--sim", "--slim", "--name", "slim", "--", "true"])
         .env("PATH", "/usr/bin:/bin")
         .output()
@@ -87,21 +90,21 @@ fn slimming_is_asked_for_a_simulator_only_and_needs_simslim() {
         }
         _ => assert_eq!(code(&err), "simslim_missing", "{err}"),
     }
-    let clap_out = d.cmd("t:p1", &["run", "dev", "--slim", "--stock"]).output().unwrap();
+    let clap_out = daemon.cmd("t:p1", &["run", "dev", "--slim", "--stock"]).output().unwrap();
     assert!(
         !clap_out.status.success()
             && String::from_utf8_lossy(&clap_out.stderr).contains("cannot be used with"),
         "a clap error"
     );
     let (physical_ok, physical_err) =
-        d.collie("t:p1", &["exec", "--physical", "x", "--slim", "--", "true"]);
+        daemon.collie("t:p1", &["exec", "--physical", "x", "--slim", "--", "true"]);
     assert_eq!(
         (physical_ok, code(&physical_err)),
         (false, "bad_request".into()),
         "{physical_err}"
     );
-    let (set_ok, set_err) = d.collie("t:p1", &["sims", "set", "dev", "--slim", "on"]);
-    drop(d);
+    let (set_ok, set_err) = daemon.collie("t:p1", &["sims", "set", "dev", "--slim", "on"]);
+    drop(daemon);
     assert_eq!(
         (set_ok, code(&set_err)),
         (false, "bad_request".into()),
@@ -111,31 +114,31 @@ fn slimming_is_asked_for_a_simulator_only_and_needs_simslim() {
 
 #[test]
 fn a_destination_is_asked_for_and_only_for_commands() {
-    let d = Daemon::new("dest");
-    let code = |v: &Value| v["error"]["code"].clone();
-    let (ok, err) = d.collie("t:p1", &["exec", "--", "echo", "{udid}"]);
+    let daemon = Daemon::new("dest");
+    let code = |value: &Value| value["error"]["code"].clone();
+    let (ok, err) = daemon.collie("t:p1", &["exec", "--", "echo", "{udid}"]);
     assert_eq!((ok, code(&err)), (false, "bad_request".into()), "{{udid}} without --sim: {err}");
     let (physical_ok, physical_err) =
-        d.collie("t:p1", &["exec", "--physical", "no-such-device", "--", "true"]);
+        daemon.collie("t:p1", &["exec", "--physical", "no-such-device", "--", "true"]);
     assert_eq!(
         (physical_ok, code(&physical_err)),
         (false, "not_found".into()),
         "{physical_err}"
     );
-    let (sim_ok, sim_err) = d.collie_in(
+    let (sim_ok, sim_err) = daemon.collie_in(
         Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/cargo-tests")),
         &["run", "--sim", "cargo test"],
     );
-    drop(d);
+    drop(daemon);
     assert_eq!((sim_ok, code(&sim_err)), (false, "bad_request".into()), "{sim_err}");
 }
 
 #[test]
 fn a_build_only_run_builds_without_dibs_and_ends_exited() {
-    let d = Daemon::new("build-only");
+    let daemon = Daemon::new("build-only");
     let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/cargo-ws"));
     let run = |args: &[&str]| {
-        let out = d
+        let out = daemon
             .cmd("t:p1", args)
             .current_dir(dir)
             .env("CARGO_TARGET_DIR", concat!(env!("CARGO_MANIFEST_DIR"), "/target/fixtures"))
@@ -150,12 +153,12 @@ fn a_build_only_run_builds_without_dibs_and_ends_exited() {
     let (ok, started) = run(&["run", "--build-only", "alpha"]);
     assert!(ok, "{started}");
     let (ended_ok, ended) = run(&["wait", "--timeout", "120000", "alpha"]);
-    let lint = d
+    let lint_out = daemon
         .cmd("t:p1", &["run", "--build-only", "--wait", "lint"])
         .current_dir(dir)
         .output();
-    let lint = lint.unwrap();
-    drop(d);
+    let lint = lint_out.unwrap();
+    drop(daemon);
     let task: Value = serde_json::from_slice(&lint.stdout).unwrap_or_default();
     assert!(ended_ok, "{ended}");
     assert_eq!(
@@ -184,8 +187,8 @@ fn a_build_only_run_builds_without_dibs_and_ends_exited() {
 
 #[test]
 fn exec_runs_in_the_callers_dir_and_env_and_ends_with_its_code() {
-    let d = Daemon::new("exec");
-    let out = d
+    let daemon = Daemon::new("exec");
+    let out = daemon
         .cmd(
             "t:p1",
             &[
@@ -209,11 +212,11 @@ fn exec_runs_in_the_callers_dir_and_env_and_ends_with_its_code() {
     );
     // A second name in the same dir runs alongside; the default name is the command's first two
     // words.
-    let (ok, other) = d.collie("t:p2", &["exec", "--", "sleep", "0.2"]);
+    let (ok, other) = daemon.collie("t:p2", &["exec", "--", "sleep", "0.2"]);
     assert!(ok, "{other}");
     assert_eq!(other["target"], "sleep 0.2");
     let (ended_ok, ended) =
-        d.collie("t:p1", &["wait", "--until", "exited", "--timeout", "15000", "env"]);
+        daemon.collie("t:p1", &["wait", "--until", "exited", "--timeout", "15000", "env"]);
     assert!(ended_ok, "{ended}");
     assert_eq!((&ended["state"], &ended["code"]), (&"crashed".into(), &3_i32.into()), "{ended}");
     assert!(
@@ -221,8 +224,8 @@ fn exec_runs_in_the_callers_dir_and_env_and_ends_with_its_code() {
         "{ended}"
     );
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/node-app");
-    assert_eq!(lines(&d, "env"), [format!("{dir} from-caller")]);
-    let (done_ok, done) = d.collie(
+    assert_eq!(lines(&daemon, "env"), [format!("{dir} from-caller")]);
+    let (done_ok, done) = daemon.collie(
         "t:p2",
         &[
             "wait",
@@ -238,17 +241,17 @@ fn exec_runs_in_the_callers_dir_and_env_and_ends_with_its_code() {
         (true, &"exited".into(), &0_i32.into()),
         "{done}"
     );
-    let (err_ok, err) = d.collie("t:p1", &["exec", "--name", "sleep 0.2", "--", "true"]);
-    drop(d);
+    let (err_ok, err) = daemon.collie("t:p1", &["exec", "--name", "sleep 0.2", "--", "true"]);
+    drop(daemon);
     assert!(err_ok, "an ended process holds nothing: {err}");
 }
 
 #[test]
 fn an_exec_past_its_kill_limit_ends_timed_out() {
-    let d = Daemon::new("timeout");
-    let t0 = std::time::Instant::now();
+    let daemon = Daemon::new("timeout");
+    let t0 = Instant::now();
     // Ignores the TERM, so it lives on through kill_group's 3 s grace until the KILL.
-    let (ok, started) = d.collie(
+    let (ok, started) = daemon.collie(
         "t:p1",
         &[
             "exec",
@@ -265,7 +268,7 @@ fn an_exec_past_its_kill_limit_ends_timed_out() {
     assert!(ok, "{started}");
     // wait's own --timeout only bounds the waiting; the kill limit ends the process.
     let (ended_ok, ended) =
-        d.collie("t:p1", &["wait", "--until", "exited", "--timeout", "10000", "hang"]);
+        daemon.collie("t:p1", &["wait", "--until", "exited", "--timeout", "10000", "hang"]);
     assert!(ended_ok, "{ended}");
     assert!(t0.elapsed() < Duration::from_secs(6), "{:?}", t0.elapsed());
     // `exited` returns only once it is really gone: ended_at set, killed by the KILL after the
@@ -280,38 +283,35 @@ fn an_exec_past_its_kill_limit_ends_timed_out() {
         "{ended}"
     );
     let (err_ok, err) =
-        d.collie("t:p1", &["wait", "--until", "crashed", "--timeout", "1000", "hang"]);
+        daemon.collie("t:p1", &["wait", "--until", "crashed", "--timeout", "1000", "hang"]);
     assert_eq!(
         (err_ok, &err["error"]["code"]),
         (false, &"ended".into()),
         "timed-out is no crash: {err}"
     );
-    assert!(
-        lines(&d, "hang")
-            .iter()
-            .any(|l| l
-                .starts_with("collie: killed: its run phase outlived its kill limit of 300 ms"))
-    );
-    drop(d);
+    assert!(lines(&daemon, "hang").iter().any(|line| {
+        line.starts_with("collie: killed: its run phase outlived its kill limit of 300 ms")
+    }));
+    drop(daemon);
 }
 
 #[test]
 fn run_args_reach_the_script_and_an_app_refuses_them() {
-    let d = Daemon::new("run-args");
-    let (ok, run) = d.collie("t:p1", &["run", "lint", "--", "--fix", "a b"]);
+    let daemon = Daemon::new("run-args");
+    let (ok, run) = daemon.collie("t:p1", &["run", "lint", "--", "--fix", "a b"]);
     assert!(ok, "{run}");
-    drop(d.collie("t:p1", &["wait", "--until", "exited", "--timeout", "30000", "lint"]));
+    drop(daemon.collie("t:p1", &["wait", "--until", "exited", "--timeout", "30000", "lint"]));
     assert!(
-        lines(&d, "lint").contains(&"lint ok --fix a b".into()),
+        lines(&daemon, "lint").contains(&"lint ok --fix a b".into()),
         "{:?}",
-        lines(&d, "lint")
+        lines(&daemon, "lint")
     );
-    let xcode = d
+    let xcode = daemon
         .cmd("t:p1", &["run", "My App", "--", "-x"])
         .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/xcode-ws"))
         .output()
         .unwrap();
-    drop(d);
+    drop(daemon);
     let err: Value = serde_json::from_slice(&xcode.stderr).unwrap();
     assert_eq!(err["error"]["code"], "bad_request", "{err}");
 }

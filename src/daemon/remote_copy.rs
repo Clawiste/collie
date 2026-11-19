@@ -1,16 +1,22 @@
 use super::stop::stop_where;
-use super::{At as _, D, coded, git, home, now_ms};
+use super::{At as _, Shared, coded, git, home, now_ms};
 use crate::builds;
 use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command, Stdio};
+use std::sync::PoisonError;
 use std::sync::{Arc, Mutex};
+use tokio::process::Command as AsyncCommand;
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::task;
 
 /// One lock per worktree here, held while its copy there is synced or deleted, so the two never
 /// overlap.
-static COPIES: Mutex<std::collections::BTreeMap<PathBuf, Arc<tokio::sync::Mutex<()>>>> =
-    Mutex::new(std::collections::BTreeMap::new());
+static COPIES: Mutex<BTreeMap<PathBuf, Arc<AsyncMutex<()>>>> = Mutex::new(BTreeMap::new());
 
 /// The file `sync` puts in each copy it makes: a dir without it is no copy of collie's, never
 /// synced over or deleted.
@@ -28,12 +34,13 @@ static LEDGER: Mutex<()> = Mutex::new(());
 /// of `prefixes`.
 pub(super) fn safe_dir(dir: &Path, prefixes: Option<&[PathBuf]>) -> bool {
     use std::path::Component;
-    let normal = dir.components().skip(1).all(|c| matches!(c, Component::Normal(_)));
+    let normal = dir.components().skip(1).all(|part| matches!(part, Component::Normal(_)));
     let a_home = dir
         .parent()
-        .is_some_and(|p| p == Path::new("/Users") || p == Path::new("/home"))
+        .is_some_and(|parent| parent == Path::new("/Users") || parent == Path::new("/home"))
         || dir == home();
-    let inside = prefixes.is_none_or(|ps| ps.iter().any(|p| dir.starts_with(p) && dir != p));
+    let inside =
+        prefixes.is_none_or(|ps| ps.iter().any(|prefix| dir.starts_with(prefix) && dir != prefix));
     dir.is_absolute() && normal && dir.components().count() > 2 && !a_home && inside
 }
 
@@ -45,8 +52,8 @@ pub(super) fn stale_copies(
     prefixes: &[PathBuf],
     gone: impl Fn(&Path) -> bool,
 ) -> Vec<(String, String)> {
-    let stale = |(root, e): (&String, &Value)| {
-        let path = e["path"].as_str()?;
+    let stale = |(root, entry): (&String, &Value)| {
+        let path = entry["path"].as_str()?;
         (gone(Path::new(root)) && safe_dir(Path::new(path), Some(prefixes)))
             .then(|| (root.clone(), path.to_owned()))
     };
@@ -54,20 +61,20 @@ pub(super) fn stale_copies(
 }
 
 /// Changes the copy ledger, `remote.json` in the state dir: `{<worktree here>: {"path": <its copy
-/// there>, "synced_at": ms}}`; written only when `f` changed it.
-pub(super) fn ledger(dir: &Path, f: impl FnOnce(&mut Value)) {
-    let _g = LEDGER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+/// there>, "synced_at": ms}}`; written only when `edit` changed it.
+pub(super) fn ledger(dir: &Path, edit: impl FnOnce(&mut Value)) {
+    let _g = LEDGER.lock().unwrap_or_else(PoisonError::into_inner);
     let path = dir.join("remote.json");
-    let mut l: Value = std::fs::read(&path)
+    let mut state: Value = fs::read(&path)
         .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_else(|| json!({}));
-    let before = l.clone();
-    f(&mut l);
-    if l != before {
+    let before = state.clone();
+    edit(&mut state);
+    if state != before {
         let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, l.to_string()).is_ok() {
-            drop(std::fs::rename(&tmp, &path));
+        if fs::write(&tmp, state.to_string()).is_ok() {
+            drop(fs::rename(&tmp, &path));
         }
     }
 }
@@ -90,16 +97,20 @@ fn protect_rules(root: &Path) -> Vec<String> {
     )
     .unwrap_or_default();
     let mut rules = vec![];
-    for f in files.split('\0').filter(|f| *f == ".gitignore" || f.ends_with("/.gitignore")) {
-        let dir = f.strip_suffix(".gitignore").unwrap_or_default();
-        let text = std::fs::read_to_string(root.join(f)).unwrap_or_default();
-        for l in text
+    for file in files
+        .split('\0')
+        .filter(|file| *file == ".gitignore" || file.ends_with("/.gitignore"))
+    {
+        let dir = file.strip_suffix(".gitignore").unwrap_or_default();
+        let text = fs::read_to_string(root.join(file)).unwrap_or_default();
+        for line in text
             .lines()
             .map(str::trim_end)
-            .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with('!'))
+            .filter(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with('!'))
         {
             rules.push(
-                l.strip_prefix('/').map_or_else(|| l.to_owned(), |rest| format!("/{dir}{rest}")),
+                line.strip_prefix('/')
+                    .map_or_else(|| line.to_owned(), |rest| format!("/{dir}{rest}")),
             );
         }
     }
@@ -109,11 +120,11 @@ fn protect_rules(root: &Path) -> Vec<String> {
 }
 
 /// The lock `sync` and the copy's deletion take for worktree `root`.
-pub(super) fn copy_lock(root: &Path) -> Arc<tokio::sync::Mutex<()>> {
+pub(super) fn copy_lock(root: &Path) -> Arc<AsyncMutex<()>> {
     Arc::clone(
         COPIES
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .entry(root.to_path_buf())
             .or_default(),
     )
@@ -122,16 +133,21 @@ pub(super) fn copy_lock(root: &Path) -> Arc<tokio::sync::Mutex<()>> {
 /// Whether `dest` may become (or stay) a copy: not a git checkout, and missing, empty or marked as
 /// one (`MARKER`). The same test as `sync`'s shell test on a host.
 fn copy_dest_ok(dest: &Path) -> bool {
-    let empty = || std::fs::read_dir(dest).is_ok_and(|mut d| d.next().is_none());
+    let empty = || fs::read_dir(dest).is_ok_and(|mut entries| entries.next().is_none());
     !dest.join(".git").exists() && (!dest.exists() || dest.join(MARKER).exists() || empty())
 }
 
-/// Copies worktree `root` to `dest` on `r`'s host (on this machine without one): what git tracks
-/// and what it doesn't ignore, never `.git`; files gone here go there too, but what it ignores
-/// there (build output) stays. Refuses a `dest` that `copy_dest_ok` refuses, which marks the copies
-/// it makes. Recorded in the ledger first, so even a copy cut short is cleaned up. Code
+/// Copies worktree `root` to `dest` on `remote`'s host (on this machine without one): what git
+/// tracks and what it doesn't ignore, never `.git`; files gone here go there too, but what it
+/// ignores there (build output) stays. Refuses a `dest` that `copy_dest_ok` refuses, which marks
+/// the copies it makes. Recorded in the ledger first, so even a copy cut short is cleaned up. Code
 /// `sync_failed` when rsync fails or stalls.
-pub(super) async fn sync(dir: &Path, r: &builds::Remote, root: &Path, dest: &Path) -> Result<()> {
+pub(super) async fn sync(
+    dir: &Path,
+    remote: &builds::Remote,
+    root: &Path,
+    dest: &Path,
+) -> Result<()> {
     let lock = copy_lock(root);
     let _g = lock.lock().await;
     let refused = || {
@@ -144,13 +160,13 @@ pub(super) async fn sync(dir: &Path, r: &builds::Remote, root: &Path, dest: &Pat
             ),
         )
     };
-    ensure!(r.host.is_some() || copy_dest_ok(dest), refused());
-    ledger(dir, |l| {
-        *l.at_mut(&root.to_string_lossy()) = json!({"path": dest, "synced_at": now_ms()});
+    ensure!(remote.host.is_some() || copy_dest_ok(dest), refused());
+    ledger(dir, |state| {
+        *state.at_mut(&root.to_string_lossy()) = json!({"path": dest, "synced_at": now_ms()});
     });
     let r2 = root.to_path_buf();
-    let protect = tokio::task::spawn_blocking(move || protect_rules(&r2)).await?;
-    let mut cmd = tokio::process::Command::new("rsync");
+    let protect = task::spawn_blocking(move || protect_rules(&r2)).await?;
+    let mut cmd = AsyncCommand::new("rsync");
     _ = cmd
         .args([
             "-a",
@@ -160,24 +176,26 @@ pub(super) async fn sync(dir: &Path, r: &builds::Remote, root: &Path, dest: &Pat
             "--filter=:- .gitignore",
         ])
         .arg(format!("--filter=P /{MARKER}"))
-        .args(protect.iter().map(|p| format!("--filter=P {p}")))
+        .args(protect.iter().map(|path| format!("--filter=P {path}")))
         .arg(format!("{}/", root.display()));
-    if let Some(h) = &r.host {
+    if let Some(host) = &remote.host {
         // `copy_dest_ok`, then the marker, in the shell `--rsync-path` runs in there; it also makes
         // the dir, as openrsync lacks `--mkpath`.
-        let q = format!("'{}'", dest.to_string_lossy().replace('\'', r"'\''"));
+        let quoted = format!("'{}'", dest.to_string_lossy().replace('\'', r"'\''"));
         let check = format!(
-            "if [ -e {q}/.git ] || {{ [ -e {q} ] && [ ! -e {q}/{MARKER} ] && \
-            [ -n \"$(ls -A {q})\" ]; }}; then echo 'collie: no copy of collie there (a git \
+            "if [ -e {quoted}/.git ] || {{ [ -e {quoted} ] && [ ! -e {quoted}/{MARKER} ] && \
+            [ -n \"$(ls -A {quoted})\" ]; }}; then echo 'collie: no copy of collie there (a git \
             checkout, or a dir that is not empty)' >&2; exit 1; fi"
         );
         _ = cmd
             .args(["-e", SSH])
-            .arg(format!("--rsync-path={check}; mkdir -p {q} && touch {q}/{MARKER} && rsync"))
-            .arg(format!("{h}:{}/", dest.display()));
+            .arg(format!(
+                "--rsync-path={check}; mkdir -p {quoted} && touch {quoted}/{MARKER} && rsync"
+            ))
+            .arg(format!("{host}:{}/", dest.display()));
     } else {
-        std::fs::create_dir_all(dest)?;
-        std::fs::write(dest.join(MARKER), "")?;
+        fs::create_dir_all(dest)?;
+        fs::write(dest.join(MARKER), "")?;
         _ = cmd.arg(format!("{}/", dest.display()));
     }
     let out = cmd.stdin(Stdio::null()).kill_on_drop(true).output().await.context("rsync")?;
@@ -196,39 +214,44 @@ pub(super) async fn sync(dir: &Path, r: &builds::Remote, root: &Path, dest: &Pat
 /// the Xcode `DerivedData` (under `derived`) built from it. Code `held` while a process runs there,
 /// `bad_request` for a path `safe_dir` refuses or that is no copy `sync` made (no `MARKER`, or a
 /// git checkout).
-pub(super) async fn prune_dir(d: &D, path: &Path, derived: &Path) -> Result<Value> {
+pub(super) async fn prune_dir(daemon: &Shared, path: &Path, derived: &Path) -> Result<Value> {
     let copy = !path.exists() || (path.join(MARKER).exists() && !path.join(".git").exists());
     ensure!(
         safe_dir(path, None) && copy,
         coded("bad_request", format!("{} is no dir collie deletes", path.display()))
     );
-    if let Some(p) = d.lock().procs.iter().find(|p| !p.ended() && p.t.dir.starts_with(path)) {
-        bail!(coded("held", format!("{} runs in {}", p.target, path.display())));
+    if let Some(proc) = daemon
+        .lock()
+        .procs
+        .iter()
+        .find(|proc| !proc.ended() && proc.spec.dir.starts_with(path))
+    {
+        bail!(coded("held", format!("{} runs in {}", proc.target, path.display())));
     }
-    drop(stop_where(d, |p| p.ended() && p.t.dir.starts_with(path)).await);
+    drop(stop_where(daemon, |proc| proc.ended() && proc.spec.dir.starts_with(path)).await);
     let (dir, root) = (path.to_path_buf(), derived.to_path_buf());
-    let pruned = tokio::task::spawn_blocking(move || {
-        if let Err(e) = std::fs::remove_dir_all(&dir)
-            && e.kind() != std::io::ErrorKind::NotFound
+    let pruned = task::spawn_blocking(move || {
+        if let Err(err) = fs::remove_dir_all(&dir)
+            && err.kind() != io::ErrorKind::NotFound
         {
-            bail!("deleting {}: {e}", dir.display());
+            bail!("deleting {}: {err}", dir.display());
         }
         // collie passes no -derivedDataPath, so builds of the copy sit here (GBs each) and outlive
         // it.
         let mut gone = vec![];
-        for e in std::fs::read_dir(&root).into_iter().flatten().flatten() {
-            let out = std::process::Command::new("plutil")
+        for entry in fs::read_dir(&root).into_iter().flatten().flatten() {
+            let out = Command::new("plutil")
                 .args(["-extract", "WorkspacePath", "raw", "-o", "-"])
-                .arg(e.path().join("info.plist"))
+                .arg(entry.path().join("info.plist"))
                 .output();
             let ws = out
                 .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
+                .filter(|output| output.status.success())
+                .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned());
             if ws.is_some_and(|w| Path::new(&w).starts_with(&dir))
-                && std::fs::remove_dir_all(e.path()).is_ok()
+                && fs::remove_dir_all(entry.path()).is_ok()
             {
-                gone.push(e.path());
+                gone.push(entry.path());
             }
         }
         Ok(gone)
@@ -242,13 +265,14 @@ mod tests {
     use crate::daemon::leases::{Lease, Leases};
     use crate::daemon::testkit::*;
     use crate::daemon::{Coded, Daemon, St};
+    use tokio::sync::Notify;
     use tokio::sync::broadcast;
 
     #[test]
     fn what_git_ignores_is_protected_in_the_copy() {
         let root = scratch();
         assert!(
-            std::process::Command::new("git")
+            Command::new("git")
                 .args(["init", "-q"])
                 .current_dir(&root)
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -256,9 +280,9 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        std::fs::create_dir_all(root.join("app")).unwrap();
-        std::fs::write(root.join(".gitignore"), "# build\ntarget/\n*.log\n!keep.log\n\n").unwrap();
-        std::fs::write(root.join("app/.gitignore"), "/Generated/\n*.xcodeproj\n").unwrap();
+        fs::create_dir_all(root.join("app")).unwrap();
+        fs::write(root.join(".gitignore"), "# build\ntarget/\n*.log\n!keep.log\n\n").unwrap();
+        fs::write(root.join("app/.gitignore"), "/Generated/\n*.xcodeproj\n").unwrap();
         assert_eq!(
             protect_rules(&root),
             ["*.log", "*.xcodeproj", "/app/Generated/", "target/"],
@@ -294,17 +318,17 @@ mod tests {
         ] {
             assert!(!safe_dir(Path::new(bad), Some(&prefixes)), "{why}");
         }
-        let d: D = Arc::new(Daemon {
+        let daemon: Shared = Arc::new(Daemon {
             st: Mutex::new(state(Leases::default())),
             tx: broadcast::channel(64).0,
             dir: scratch(),
             logs: scratch(),
             built: 0,
-            wake: tokio::sync::Notify::default(),
+            wake: Notify::default(),
         });
         let derived = scratch();
         let refused = async |path: &Path| {
-            prune_dir(&d, path, &derived)
+            prune_dir(&daemon, path, &derived)
                 .await
                 .unwrap_err()
                 .downcast_ref::<Coded>()
@@ -323,14 +347,14 @@ mod tests {
             assert_eq!(refused(Path::new(bad)).await, "bad_request", "{bad}");
         }
         let copy = scratch().join("copy");
-        std::fs::create_dir_all(copy.join("src")).unwrap();
+        fs::create_dir_all(copy.join("src")).unwrap();
         assert_eq!(refused(&copy).await, "bad_request", "unmarked: no copy collie made");
-        std::fs::write(copy.join(MARKER), "").unwrap();
-        std::fs::create_dir_all(copy.join(".git")).unwrap();
+        fs::write(copy.join(MARKER), "").unwrap();
+        fs::create_dir_all(copy.join(".git")).unwrap();
         assert_eq!(refused(&copy).await, "bad_request", "a git checkout, marked or not");
-        std::fs::remove_dir_all(copy.join(".git")).unwrap();
+        fs::remove_dir_all(copy.join(".git")).unwrap();
         let built = |name: &str, ws: &Path| {
-            std::fs::create_dir_all(derived.join(name)).unwrap();
+            fs::create_dir_all(derived.join(name)).unwrap();
             let plist = format!(
                 concat!(
                     r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>"#,
@@ -338,18 +362,21 @@ mod tests {
                 ),
                 ws.display()
             );
-            std::fs::write(derived.join(name).join("info.plist"), plist).unwrap();
+            fs::write(derived.join(name).join("info.plist"), plist).unwrap();
         };
         built("App-of-the-copy", &copy.join("src/App.xcodeproj"));
         built("App-elsewhere", Path::new("/elsewhere/App.xcodeproj"));
-        let mut p = my_app("live-1", vec![], &Lease::default(), false);
-        p.t.dir = copy.join("src");
-        d.lock().procs.push(p);
+        let mut proc = my_app("live-1", vec![], &Lease::default(), false);
+        proc.spec.dir = copy.join("src");
+        daemon.lock().procs.push(proc);
         assert_eq!(refused(&copy).await, "held");
         assert!(copy.exists());
-        d.lock().procs[0].state = St::Exited;
-        drop(prune_dir(&d, &copy, &derived).await.unwrap());
-        assert!(!copy.exists() && d.lock().procs.is_empty(), "the copy and its ended process go");
+        daemon.lock().procs[0].state = St::Exited;
+        drop(prune_dir(&daemon, &copy, &derived).await.unwrap());
+        assert!(
+            !copy.exists() && daemon.lock().procs.is_empty(),
+            "the copy and its ended process go"
+        );
         assert!(
             !derived.join("App-of-the-copy").exists() && derived.join("App-elsewhere").exists(),
             "only what was built from the copy"
@@ -359,28 +386,28 @@ mod tests {
     #[tokio::test]
     async fn a_copy_never_lands_on_a_checkout_or_a_dir_of_someone_elses() {
         let (state, root) = (scratch(), scratch());
-        std::fs::write(root.join("a.txt"), "a").unwrap();
-        let r = builds::Remote {
+        fs::write(root.join("a.txt"), "a").unwrap();
+        let remote = builds::Remote {
             host: None,
             socket: String::new(),
-            paths: std::collections::BTreeMap::default(),
+            paths: BTreeMap::default(),
         };
         let (fresh, checkout, other) = (scratch().join("copy"), scratch(), scratch());
-        std::fs::create_dir_all(checkout.join(".git")).unwrap();
-        std::fs::write(other.join("notes.txt"), "mine").unwrap();
-        sync(&state, &r, &root, &fresh).await.unwrap();
+        fs::create_dir_all(checkout.join(".git")).unwrap();
+        fs::write(other.join("notes.txt"), "mine").unwrap();
+        sync(&state, &remote, &root, &fresh).await.unwrap();
         assert!(
             fresh.join("a.txt").exists() && fresh.join(MARKER).exists(),
             "a new copy, marked as collie's"
         );
-        sync(&state, &r, &root, &fresh).await.unwrap();
+        sync(&state, &remote, &root, &fresh).await.unwrap();
         assert!(fresh.join(MARKER).exists(), "the marker survives --delete");
         for (dest, why) in [
             (&checkout, "a git checkout"),
             (&other, "a dir with someone's files"),
         ] {
-            let e = sync(&state, &r, &root, dest).await.unwrap_err();
-            assert_eq!(e.downcast_ref::<Coded>().unwrap().0, "sync_failed", "{why}");
+            let err = sync(&state, &remote, &root, dest).await.unwrap_err();
+            assert_eq!(err.downcast_ref::<Coded>().unwrap().0, "sync_failed", "{why}");
         }
         assert!(other.join("notes.txt").exists() && !other.join("a.txt").exists());
     }

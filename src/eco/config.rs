@@ -1,7 +1,13 @@
+use crate::daemon::coded;
 use anyhow::Result;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::fmt;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// `collie.toml`: `[targets.<name>]` overrides, `[tasks.<name>]` declared tasks and `[prepare]`.
 #[derive(Deserialize, Default)]
@@ -9,7 +15,7 @@ pub(super) struct Config {
     #[serde(default)]
     pub(super) targets: HashMap<String, Overrides>,
     #[serde(default)]
-    pub(super) tasks: std::collections::BTreeMap<String, TaskDef>,
+    pub(super) tasks: BTreeMap<String, TaskDef>,
     prepare: Option<Prepare>,
 }
 
@@ -29,25 +35,25 @@ pub(crate) struct Prepare {
 
 /// The `[prepare]` of the nearest `collie.toml` at or above `dir`, with that file's dir.
 pub(crate) fn prepare_of(dir: &Path) -> Result<Option<(PathBuf, Prepare)>> {
-    let Some(root) = dir.ancestors().find(|d| d.join("collie.toml").is_file()) else {
+    let Some(root) = dir.ancestors().find(|ancestor| ancestor.join("collie.toml").is_file()) else {
         return Ok(None);
     };
-    Ok(config(root)?.prepare.map(|p| (root.to_path_buf(), p)))
+    Ok(config(root)?.prepare.map(|prepare| (root.to_path_buf(), prepare)))
 }
 
 /// The newest modification time among `watch` (relative to `root`), recursing into directories;
 /// None when none exist.
-pub(crate) fn newest_change(root: &Path, watch: &[String]) -> Option<std::time::SystemTime> {
-    fn walk(p: &Path, newest: &mut Option<std::time::SystemTime>) {
-        let Ok(m) = std::fs::symlink_metadata(p) else {
+pub(crate) fn newest_change(root: &Path, watch: &[String]) -> Option<SystemTime> {
+    fn walk(path: &Path, newest: &mut Option<SystemTime>) {
+        let Ok(meta) = fs::symlink_metadata(path) else {
             return;
         };
-        if let Ok(t) = m.modified() {
-            *newest = (*newest).max(Some(t));
+        if let Ok(time) = meta.modified() {
+            *newest = (*newest).max(Some(time));
         }
-        if m.is_dir() {
-            for e in std::fs::read_dir(p).into_iter().flatten().flatten() {
-                walk(&e.path(), newest);
+        if meta.is_dir() {
+            for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+                walk(&entry.path(), newest);
             }
         }
     }
@@ -75,32 +81,31 @@ pub(super) struct TaskDef {
 /// parsed.
 pub(super) fn config(dir: &Path) -> Result<Config> {
     let path = dir.join("collie.toml");
-    let bad = |e: &dyn std::fmt::Display| {
-        crate::daemon::coded("bad_config", format!("{}: {e}", path.display()))
-    };
-    match std::fs::read_to_string(&path) {
-        Ok(s) => toml::from_str(&s).map_err(|e| bad(&e)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
-        Err(e) => Err(bad(&e)),
+    let bad = |err: &dyn fmt::Display| coded("bad_config", format!("{}: {err}", path.display()));
+    match fs::read_to_string(&path) {
+        Ok(text) => toml::from_str(&text).map_err(|err| bad(&err)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Config::default()),
+        Err(err) => Err(bad(&err)),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::Coded;
     use crate::eco::testkit::*;
     use crate::eco::{Cargo, Ecosystem as _, Resource, detect_all};
 
     #[test]
     fn a_broken_collie_toml_fails_detection_with_bad_config() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp/bad-config");
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("package.json"), r#"{"scripts": {"dev": "node x.js"}}"#).unwrap();
+        drop(fs::remove_dir_all(&dir));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("package.json"), r#"{"scripts": {"dev": "node x.js"}}"#).unwrap();
         let err = |toml: &str| {
-            std::fs::write(dir.join("collie.toml"), toml).unwrap();
-            let e = detect_all(&dir).unwrap_err();
-            (e.downcast_ref::<crate::daemon::Coded>().unwrap().0.clone(), e.to_string())
+            fs::write(dir.join("collie.toml"), toml).unwrap();
+            let err = detect_all(&dir).unwrap_err();
+            (err.downcast_ref::<Coded>().unwrap().0.clone(), err.to_string())
         };
         let (code, msg) = err("[tasks.lint]\ncmd = 'unterminated\n");
         assert_eq!(code, "bad_config", "even though node still has targets");
@@ -108,16 +113,20 @@ mod tests {
         let (mistyped_code, mistyped_msg) = err("[targets.dev]\nport = \"3000\"\n");
         assert_eq!(mistyped_code, "bad_config", "a mistyped override isn't skipped");
         assert!(mistyped_msg.contains("port"), "{mistyped_msg}");
-        std::fs::write(dir.join("collie.toml"), "[targets.dev]\nport = 3000\n").unwrap();
-        let dev = detect_all(&dir).unwrap().into_iter().find(|t| t.name == "dev").unwrap();
+        fs::write(dir.join("collie.toml"), "[targets.dev]\nport = 3000\n").unwrap();
+        let dev = detect_all(&dir)
+            .unwrap()
+            .into_iter()
+            .find(|target| target.name == "dev")
+            .unwrap();
         assert_eq!(dev.port, Some(3000));
-        std::fs::write(
+        fs::write(
             dir.join("collie.toml"),
             "[targets.dev]\noffload = false\n[tasks.check]\ncmd = \"true\"\noffload = true\n",
         )
         .unwrap();
         let ts = detect_all(&dir).unwrap();
-        let by = |n: &str| ts.iter().find(|t| t.name == n).unwrap().offload;
+        let by = |n: &str| ts.iter().find(|target| target.name == n).unwrap().offload;
         assert_eq!(
             (by("dev"), by("check")),
             (Some(false), Some(true)),
@@ -133,11 +142,11 @@ mod tests {
 
     #[test]
     fn collie_toml_overrides_port() {
-        let t = detect_all(&fixture("cargo-ws"))
+        let target = detect_all(&fixture("cargo-ws"))
             .unwrap()
             .into_iter()
-            .find(|t| t.name == "alpha")
+            .find(|target| target.name == "alpha")
             .unwrap();
-        assert_eq!(Cargo.needs(&t), [Resource::Port { preferred: Some(3999) }]);
+        assert_eq!(Cargo.needs(&target), [Resource::Port { preferred: Some(3999) }]);
     }
 }

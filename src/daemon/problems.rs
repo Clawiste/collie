@@ -1,20 +1,25 @@
 use super::history::{HISTORY, read_history, records};
-use super::{At as _, D, git, now_ms, repo_of, unix_ms, worktree};
+use super::{At as _, Shared, git, now_ms, repo_of, unix_ms, worktree};
 use crate::eco::{self, Level, Source, Target};
 use crate::logs::Record;
 use serde_json::{Value, json};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Mutex;
+use std::sync::PoisonError;
 use std::time::UNIX_EPOCH;
+use tokio::task;
 
 type Identity = (String, String, String);
 
 /// A problem across branches: its file, kind and message, not its line, which the branch's edits
 /// shift.
 fn identity(i: &Value) -> Identity {
-    let s = |k: &str| i[k].as_str().unwrap_or_default().to_owned();
-    (s("path"), s("kind"), s("message"))
+    let get = |key: &str| i[key].as_str().unwrap_or_default().to_owned();
+    (get("path"), get("kind"), get("message"))
 }
 
 /// A problem within a run and across targets, whose builds of one version of a file agree on lines:
@@ -35,23 +40,26 @@ fn resolve(
     root: &Path,
     tracked: &mut Option<Vec<String>>,
 ) -> Option<(String, bool)> {
-    let p = Path::new(raw);
-    for c in [dir.join(p), root.join(p)] {
-        if let Ok(c) = std::fs::canonicalize(&c) {
-            return c.strip_prefix(root).ok().map(|r| (r.to_string_lossy().into_owned(), true));
+    let path = Path::new(raw);
+    for candidate in [dir.join(path), root.join(path)] {
+        if let Ok(real) = fs::canonicalize(&candidate) {
+            return real
+                .strip_prefix(root)
+                .ok()
+                .map(|rel| (rel.to_string_lossy().into_owned(), true));
         }
     }
-    if p.is_absolute() {
+    if path.is_absolute() {
         return None;
     }
     let files = tracked.get_or_insert_with(|| {
         git(root, &["ls-files"])
-            .map(|s| s.lines().map(String::from).collect())
+            .map(|text| text.lines().map(String::from).collect())
             .unwrap_or_default()
     });
-    let mut hits = files.iter().filter(|f| *f == raw || f.ends_with(&format!("/{raw}")));
+    let mut hits = files.iter().filter(|file| *file == raw || file.ends_with(&format!("/{raw}")));
     match (hits.next(), hits.next()) {
-        (Some(f), None) => Some((f.clone(), true)),
+        (Some(file), None) => Some((file.clone(), true)),
         _ => Some((raw.into(), false)),
     }
 }
@@ -70,11 +78,10 @@ pub(super) fn build_problems(
     failed: bool,
 ) -> Vec<Value> {
     let (mut tracked, mut seen, mut items) = (None, HashSet::new(), vec![]);
-    for (cursor, r) in recs
-        .iter()
-        .filter(|(_, r)| r.level >= Level::Warn && (!build_only || r.source == Source::Build))
-    {
-        let Some(mut i) = eco::diagnostic(&r.line) else {
+    for (cursor, record) in recs.iter().filter(|(_, record)| {
+        record.level >= Level::Warn && (!build_only || record.source == Source::Build)
+    }) {
+        let Some(mut i) = eco::diagnostic(&record.line) else {
             continue;
         };
         let Some((path, resolved)) =
@@ -92,16 +99,19 @@ pub(super) fn build_problems(
     if failed && !items.iter().any(|i| i.at("kind") == "error") {
         let errors: Vec<&(String, Record)> = recs
             .iter()
-            .filter(|(_, r)| r.source == Source::Build && r.level == Level::Error)
+            .filter(|(_, record)| record.source == Source::Build && record.level == Level::Error)
             .collect();
         let first = errors
             .iter()
-            .find(|(_, r)| !eco::failed_banner(&r.line))
+            .find(|(_, record)| !eco::failed_banner(&record.line))
             .or_else(|| errors.first());
         let (cursor, message) = first.map_or_else(
             || (Value::Null, "the build failed".to_owned()),
-            |(c, r)| {
-                (c.as_str().into(), r.line.lines().next().unwrap_or_default().trim().to_owned())
+            |(cursor, record)| {
+                (
+                    cursor.as_str().into(),
+                    record.line.lines().next().unwrap_or_default().trim().to_owned(),
+                )
             },
         );
         items.push(json!({
@@ -117,36 +127,43 @@ pub(super) fn build_problems(
 /// warnings (`merge_problems`). Not for exec (targets only), nor a run already gone (stopped:
 /// incomplete). Drops the worktree's TODO scan too, so the next `problems` scans again after the
 /// build, as the pane does. `failed`: its build (or `[prepare]`) failed.
-pub(super) async fn save_problems(d: &D, id: &str, t: &Target, build_only: bool, failed: bool) {
-    if t.kind == "exec" {
+pub(super) async fn save_problems(
+    daemon: &Shared,
+    id: &str,
+    target: &Target,
+    build_only: bool,
+    failed: bool,
+) {
+    if target.kind == "exec" {
         return;
     }
-    let (log, pid, dir) = (d.log_path(id), id.to_owned(), t.dir.clone());
-    let found = tokio::task::spawn_blocking(move || {
+    let (log, pid, dir) = (daemon.log_path(id), id.to_owned(), target.dir.clone());
+    let found = task::spawn_blocking(move || {
         let root = worktree(&dir);
-        let root = std::fs::canonicalize(&root).unwrap_or(root);
+        let real_root = fs::canonicalize(&root).unwrap_or(root);
         SCANS
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|(r, _)| *r != root);
-        build_problems(&records(&log, &pid), &dir, &root, build_only, failed)
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(path, _)| *path != real_root);
+        build_problems(&records(&log, &pid), &dir, &real_root, build_only, failed)
     });
     let Ok(items) = found.await else { return };
     let mut counts = json!({"error": 0_i32, "warning": 0_i32, "lint": 0_i32});
     for i in &items {
-        let k = i["kind"].as_str().unwrap_or("warning");
-        *counts.at_mut(k) = counts.at(k).as_u64().unwrap_or_default().saturating_add(1).into();
+        let kind = i["kind"].as_str().unwrap_or("warning");
+        *counts.at_mut(kind) =
+            counts.at(kind).as_u64().unwrap_or_default().saturating_add(1).into();
     }
     {
-        let mut st = d.lock();
-        let Some(p) = st.procs.iter_mut().find(|p| p.id == id) else {
+        let mut st = daemon.lock();
+        let Some(proc) = st.procs.iter_mut().find(|proc| proc.id == id) else {
             return;
         };
-        p.problems = Some(counts);
+        proc.problems = Some(counts);
         drop(st);
     }
-    if let Err(x) = std::fs::write(
-        d.logs.join(format!("{id}.problems.json")),
+    if let Err(x) = fs::write(
+        daemon.logs.join(format!("{id}.problems.json")),
         json!({"process": id, "items": items}).to_string(),
     ) {
         elog!("collie: couldn't write {id}'s problems: {x}");
@@ -165,13 +182,13 @@ fn merge_problems(
     runs: &[(Value, Value)],
     mtime: impl Fn(&Value, &str) -> Option<u64>,
 ) -> Vec<Value> {
-    let s = |v: &Value| v.as_str().unwrap_or_default().to_owned();
-    let target = |r: &Value| (s(&r["target"]), s(&r["dir"]));
+    let text_of = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    let target = |run: &Value| (text_of(&run["target"]), text_of(&run["dir"]));
     let mut latest: BTreeMap<(String, String, String), usize> = BTreeMap::new();
-    for (i, (r, f)) in runs.iter().enumerate() {
-        for item in f["items"].as_array().into_iter().flatten() {
-            let (name, dir) = target(r);
-            _ = latest.insert((name, dir, s(item.at("path"))), i);
+    for (i, (run, saved)) in runs.iter().enumerate() {
+        for item in saved["items"].as_array().into_iter().flatten() {
+            let (name, dir) = target(run);
+            _ = latest.insert((name, dir, text_of(item.at("path"))), i);
         }
     }
     let (mut out, mut at): (Vec<Value>, HashMap<_, usize>) = (vec![], HashMap::new());
@@ -180,7 +197,9 @@ fn merge_problems(
             continue;
         };
         let later = || runs.iter().skip(i.saturating_add(1));
-        if path.is_empty() && later().any(|(r, _)| target(r) == (name.clone(), dir.clone())) {
+        if path.is_empty()
+            && later().any(|(later_run, _)| target(later_run) == (name.clone(), dir.clone()))
+        {
             continue;
         }
         let items: Vec<&Value> = file["items"]
@@ -191,16 +210,16 @@ fn merge_problems(
             .collect();
         if items.iter().any(|it| it["resolved"] == true) {
             let since = run["since"].as_u64().unwrap_or_default();
-            let rebuilt = |m: u64| {
-                later().any(|(r, _)| {
-                    target(r) == (name.clone(), dir.clone())
-                        && r["stage"] != "unbuilt"
-                        && r["since"].as_u64().is_some_and(|since_ms| since_ms > m)
+            let rebuilt = |edited: u64| {
+                later().any(|(later_run, _)| {
+                    target(later_run) == (name.clone(), dir.clone())
+                        && later_run["stage"] != "unbuilt"
+                        && later_run["since"].as_u64().is_some_and(|since_ms| since_ms > edited)
                 })
             };
             match mtime(run, &path) {
                 None => continue,
-                Some(m) if m > since && rebuilt(m) => continue,
+                Some(edited) if edited > since && rebuilt(edited) => continue,
                 _ => {}
             }
         }
@@ -211,9 +230,9 @@ fn merge_problems(
                 "cursor": it["cursor"],
                 "ended_at": run["ended_at"]
             });
-            if let Some(&k) = at.get(&spot(it)) {
+            if let Some(&index) = at.get(&spot(it)) {
                 if let Some(sources) =
-                    out.get_mut(k).and_then(|o| o.at_mut("sources").as_array_mut())
+                    out.get_mut(index).and_then(|item| item.at_mut("sources").as_array_mut())
                 {
                     sources.push(src);
                 }
@@ -229,9 +248,9 @@ fn merge_problems(
         }
     }
     for sources in out.iter_mut().filter_map(|item| item.at_mut("sources").as_array_mut()) {
-        sources.sort_by_key(|source| std::cmp::Reverse(source.at("ended_at").as_u64()));
+        sources.sort_by_key(|source| Reverse(source.at("ended_at").as_u64()));
     }
-    out.sort_by_key(|i| (s(&i["path"]), i["line"].as_u64()));
+    out.sort_by_key(|i| (text_of(&i["path"]), i["line"].as_u64()));
     out
 }
 
@@ -241,7 +260,7 @@ fn pick_base(origin_head: Option<String>, exists: impl Fn(&str) -> bool) -> Opti
     origin_head.or_else(|| {
         ["origin/main", "origin/master", "main", "master"]
             .into_iter()
-            .find(|b| exists(b))
+            .find(|candidate| exists(candidate))
             .map(String::from)
     })
 }
@@ -250,7 +269,7 @@ fn pick_base(origin_head: Option<String>, exists: impl Fn(&str) -> bool) -> Opti
 /// base's `short` name, or, detached, its HEAD is the base's (`head_is_base`). A fresh branch at
 /// the merge base isn't: its uncommitted edits are new.
 fn is_base(branch: Option<&str>, short: Option<&str>, head_is_base: impl FnOnce() -> bool) -> bool {
-    branch.map_or_else(head_is_base, |b| short == Some(b))
+    branch.map_or_else(head_is_base, |name| short == Some(name))
 }
 
 /// Line ranges (start, count) by path.
@@ -261,16 +280,16 @@ type Added = HashMap<String, Vec<(u64, u64)>>;
 fn added_lines(diff: &str) -> Added {
     let mut out: Added = HashMap::new();
     let mut path: Option<String> = None;
-    for l in diff.lines() {
-        if let Some(p) = l.strip_prefix("+++ ") {
-            path = p.strip_prefix("b/").map(String::from);
-        } else if let (Some(p), Some(h)) = (&path, l.strip_prefix("@@ ")) {
-            let Some(plus) = h.split(' ').find_map(|w| w.strip_prefix('+')) else {
+    for line in diff.lines() {
+        if let Some(file) = line.strip_prefix("+++ ") {
+            path = file.strip_prefix("b/").map(String::from);
+        } else if let (Some(file), Some(hunk)) = (&path, line.strip_prefix("@@ ")) {
+            let Some(plus) = hunk.split(' ').find_map(|w| w.strip_prefix('+')) else {
                 continue;
             };
             let (start, count) = plus.split_once(',').unwrap_or((plus, "1"));
-            if let (Ok(s), Ok(c)) = (start.parse(), count.parse()) {
-                out.entry(p.clone()).or_default().push((s, c));
+            if let (Ok(from), Ok(len)) = (start.parse(), count.parse()) {
+                out.entry(file.clone()).or_default().push((from, len));
             }
         }
     }
@@ -282,10 +301,11 @@ fn added_lines(diff: &str) -> Added {
 fn todo_item(hit: &str) -> Option<Value> {
     let (path, rest) = hit.split_once(':')?;
     let (line, text) = rest.split_once(':')?;
-    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let word =
+        |neighbour: Option<char>| neighbour.is_some_and(|ch| ch.is_alphanumeric() || ch == '_');
     let whole = |i: usize, tag: &str| {
-        !word(text.get(..i).and_then(|s| s.chars().next_back()))
-            && !word(text.get(i.saturating_add(tag.len())..).and_then(|s| s.chars().next()))
+        !word(text.get(..i).and_then(|before| before.chars().next_back()))
+            && !word(text.get(i.saturating_add(tag.len())..).and_then(|after| after.chars().next()))
     };
     let hits = ["TODO", "FIXME", "HACK"]
         .into_iter()
@@ -293,12 +313,12 @@ fn todo_item(hit: &str) -> Option<Value> {
     let (col, tag) = hits.min_by_key(|(i, _)| *i)?;
     let message = text
         .get(col.saturating_add(tag.len())..)?
-        .trim_start_matches(|c: char| c == ':' || c.is_whitespace())
+        .trim_start_matches(|ch: char| ch == ':' || ch.is_whitespace())
         .trim_end_matches("*/")
         .trim();
-    let line: u64 = line.parse().ok()?;
+    let line_no: u64 = line.parse().ok()?;
     Some(json!({
-        "kind": "todo", "tag": tag, "rule": null, "path": path, "resolved": true, "line": line,
+        "kind": "todo", "tag": tag, "rule": null, "path": path, "resolved": true, "line": line_no,
         "col": col.saturating_add(1), "message": message, "sources": "scan"
     }))
 }
@@ -306,20 +326,20 @@ fn todo_item(hit: &str) -> Option<Value> {
 /// `TODO`/`FIXME`/`HACK` in worktree `root`'s tracked text files: `{"scanned_at", "items",
 /// "error"}`.
 fn scan_todos(root: &Path) -> Value {
-    let out = std::process::Command::new("git")
+    let out = Command::new("git")
         .arg("-C")
         .arg(root)
         .args(["grep", "-n", "-I", "-w", "-E", "TODO|FIXME|HACK", "--"])
         .output();
     match out {
         // 1: no match.
-        Ok(o) if o.status.success() || o.status.code() == Some(1) => {
+        Ok(output) if output.status.success() || output.status.code() == Some(1) => {
             let items: Vec<Value> =
-                String::from_utf8_lossy(&o.stdout).lines().filter_map(todo_item).collect();
+                String::from_utf8_lossy(&output.stdout).lines().filter_map(todo_item).collect();
             json!({"scanned_at": now_ms(), "items": items, "error": null})
         }
-        Ok(o) => {
-            let why = String::from_utf8_lossy(&o.stderr)
+        Ok(output) => {
+            let why = String::from_utf8_lossy(&output.stderr)
                 .lines()
                 .next()
                 .unwrap_or_default()
@@ -327,7 +347,7 @@ fn scan_todos(root: &Path) -> Value {
                 .to_owned();
             json!({"scanned_at": now_ms(), "items": [], "error": why})
         }
-        Err(e) => json!({"scanned_at": now_ms(), "items": [], "error": e.to_string()}),
+        Err(err) => json!({"scanned_at": now_ms(), "items": [], "error": err.to_string()}),
     }
 }
 
@@ -341,18 +361,18 @@ static SCANS: Mutex<Vec<(PathBuf, Value)>> = Mutex::new(Vec::new());
 fn todo_scan(root: &Path, rescan: bool) -> Value {
     let cached = SCANS
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(PoisonError::into_inner)
         .iter()
-        .find(|(r, _)| *r == root)
-        .map(|(_, s)| s.clone());
+        .find(|(path, _)| *path == root)
+        .map(|(_, scan)| scan.clone());
     match cached {
-        Some(s) if !rescan => s,
+        Some(scan) if !rescan => scan,
         _ => {
-            let s = scan_todos(root);
-            let mut scans = SCANS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            scans.retain(|(r, _)| *r != root);
-            scans.push((root.to_path_buf(), s.clone()));
-            s
+            let scan = scan_todos(root);
+            let mut scans = SCANS.lock().unwrap_or_else(PoisonError::into_inner);
+            scans.retain(|(path, _)| *path != root);
+            scans.push((root.to_path_buf(), scan.clone()));
+            scan
         }
     }
 }
@@ -362,15 +382,18 @@ fn todo_scan(root: &Path, rescan: bool) -> Value {
 /// path: None on the default branch itself or without a merge base.
 fn added_since_base(root: &Path) -> (Value, Option<String>, Option<Added>) {
     let base =
-        pick_base(git(root, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]), |b| {
-            git(root, &["rev-parse", "--verify", "--quiet", b]).is_some()
+        pick_base(git(root, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]), |branch| {
+            git(root, &["rev-parse", "--verify", "--quiet", branch]).is_some()
         });
-    let merge_base = base.as_ref().and_then(|b| git(root, &["merge-base", b, "HEAD"]));
-    let short = base.as_deref().map(|b| b.strip_prefix("origin/").unwrap_or(b).to_owned());
+    let merge_base = base.as_ref().and_then(|name| git(root, &["merge-base", name, "HEAD"]));
+    let short = base
+        .as_deref()
+        .map(|name| name.strip_prefix("origin/").unwrap_or(name).to_owned());
     let branch = git(root, &["branch", "--show-current"]);
     let head_is_base = || {
-        base.as_ref()
-            .is_some_and(|b| git(root, &["rev-parse", "HEAD"]) == git(root, &["rev-parse", b]))
+        base.as_ref().is_some_and(|name| {
+            git(root, &["rev-parse", "HEAD"]) == git(root, &["rev-parse", name])
+        })
     };
     let on_base =
         merge_base.is_some() && is_base(branch.as_deref(), short.as_deref(), head_is_base);
@@ -404,14 +427,16 @@ fn added_since_base(root: &Path) -> (Value, Option<String>, Option<Added>) {
 /// Each item's `new`: on a line `added` has, or without a file; null for all without `added`.
 fn mark_new(items: &mut [Value], added: Option<&Added>) {
     for i in items {
-        let ranges = added.map(|a| a.get(i.at("path").as_str().unwrap_or_default()));
+        let ranges = added.map(|by_path| by_path.get(i.at("path").as_str().unwrap_or_default()));
         let line = i.at("line").as_u64().unwrap_or_default();
         let fileless = i.at("path") == "";
         *i.at_mut("new") = ranges
-            .map(|r| {
+            .map(|found| {
                 fileless
-                    || r.is_some_and(|r| {
-                        r.iter().any(|(s, c)| (*s..s.saturating_add(*c)).contains(&line))
+                    || found.is_some_and(|hunks| {
+                        hunks.iter().any(|(start, len)| {
+                            (*start..start.saturating_add(*len)).contains(&line)
+                        })
                     })
             })
             .into();
@@ -420,12 +445,13 @@ fn mark_new(items: &mut [Value], added: Option<&Added>) {
 
 /// `items`' totals by kind.
 fn count(items: &mut dyn Iterator<Item = &Value>) -> Value {
-    let mut t = json!({"error": 0_i32, "warning": 0_i32, "lint": 0_i32, "todo": 0_i32});
+    let mut totals = json!({"error": 0_i32, "warning": 0_i32, "lint": 0_i32, "todo": 0_i32});
     for i in items {
-        let k = i["kind"].as_str().unwrap_or("warning");
-        *t.at_mut(k) = t.at(k).as_u64().unwrap_or_default().saturating_add(1).into();
+        let kind = i["kind"].as_str().unwrap_or("warning");
+        *totals.at_mut(kind) =
+            totals.at(kind).as_u64().unwrap_or_default().saturating_add(1).into();
     }
-    t
+    totals
 }
 
 /// Target `name`'s problems here (`items`) against `newest`, its base branch's newest build, and
@@ -452,24 +478,26 @@ fn against_base(
         .iter()
         .filter(|i| {
             !linted(i)
-                && i["sources"].as_array().is_some_and(|s| s.iter().any(|s| s["target"] == name))
+                && i["sources"]
+                    .as_array()
+                    .is_some_and(|sources| sources.iter().any(|source| source["target"] == name))
         })
         .map(identity)
         .collect();
-    let there: HashSet<_> = there.iter().filter(|i| !linted(i)).map(identity).collect();
+    let unlinted: HashSet<_> = there.iter().filter(|i| !linted(i)).map(identity).collect();
     let tally = |ids: Vec<&(String, String, String)>| {
-        let mut t = serde_json::Map::new();
-        for (_, k, _) in ids {
-            let n = t.get(k).and_then(Value::as_u64).unwrap_or_default().saturating_add(1);
-            drop(t.insert(k.clone(), n.into()));
+        let mut counts = serde_json::Map::new();
+        for (_, kind, _) in ids {
+            let n = counts.get(kind).and_then(Value::as_u64).unwrap_or_default().saturating_add(1);
+            drop(counts.insert(kind.clone(), n.into()));
         }
-        Value::Object(t)
+        Value::Object(counts)
     };
     json!({
         "process": newest["id"],
         "ended_at": newest["ended_at"],
-        "added": tally(here.difference(&there).collect()),
-        "fixed": tally(there.difference(&here).collect())
+        "added": tally(here.difference(&unlinted).collect()),
+        "fixed": tally(unlinted.difference(&here).collect())
     })
 }
 
@@ -479,84 +507,84 @@ fn against_base(
 /// Per target, also what it reports here against the base branch's builds of it in this repo (any
 /// worktree), merged the same way and compared without lines, which the branch's edits shift; TODO
 /// lints, which the scan stands in for, on neither side.
-pub(super) fn problems(d: &D, cwd: &Path, rescan: bool, only_new: bool) -> Value {
+pub(super) fn problems(daemon: &Shared, cwd: &Path, rescan: bool, only_new: bool) -> Value {
     let root = worktree(cwd);
-    let root = std::fs::canonicalize(&root).unwrap_or(root);
+    let real_root = fs::canonicalize(&root).unwrap_or(root);
     let history = {
-        let _g = HISTORY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        read_history(&d.dir)
+        let _g = HISTORY.lock().unwrap_or_else(PoisonError::into_inner);
+        read_history(&daemon.dir)
     };
     let file = |id: &Value| -> Option<Value> {
         serde_json::from_slice(
-            &std::fs::read(d.logs.join(format!("{}.problems.json", id.as_str()?))).ok()?,
+            &fs::read(daemon.logs.join(format!("{}.problems.json", id.as_str()?))).ok()?,
         )
         .ok()
     };
-    let inside = |r: &Value| {
-        r["dir"]
+    let inside = |run: &Value| {
+        run["dir"]
             .as_str()
-            .is_some_and(|dir| std::fs::canonicalize(dir).is_ok_and(|dir| dir.starts_with(&root)))
+            .is_some_and(|dir| fs::canonicalize(dir).is_ok_and(|real| real.starts_with(&real_root)))
     };
     let runs: Vec<(Value, Value)> = history
         .iter()
-        .filter(|r| r["kind"] != "exec" && inside(r))
-        .filter_map(|r| Some((r.clone(), file(&r["id"])?)))
+        .filter(|run| run["kind"] != "exec" && inside(run))
+        .filter_map(|run| Some((run.clone(), file(&run["id"])?)))
         .collect();
-    let mtime = |p: &Path| {
+    let mtime = |path: &Path| {
         Some(unix_ms(
-            std::fs::metadata(p).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?,
+            fs::metadata(path).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?,
         ))
     };
-    let mut items = merge_problems(&runs, |_, path| mtime(&root.join(path)));
+    let mut items = merge_problems(&runs, |_, path| mtime(&real_root.join(path)));
 
-    let scan = todo_scan(&root, rescan);
+    let scan = todo_scan(&real_root, rescan);
     let todos = scan.at("items").as_array().cloned().unwrap_or_default();
     let at = |i: &Value| (i["path"].clone(), i["line"].clone());
     // SwiftLint's TODO rule, at a TODO the scan has: the scan's item stands.
     let linted = |i: &Value| {
         i["kind"] == "lint"
             && (i["rule"] == "todo"
-                || i["message"].as_str().is_some_and(|m| m.starts_with("Todo Violation")))
+                || i["message"].as_str().is_some_and(|msg| msg.starts_with("Todo Violation")))
     };
-    items.retain(|i| !(linted(i) && todos.iter().any(|t| at(t) == at(i))));
+    items.retain(|i| !(linted(i) && todos.iter().any(|todo| at(todo) == at(i))));
     items.extend(todos);
 
-    let (mut base, short, added) = added_since_base(&root);
+    let (mut base, short, added) = added_since_base(&real_root);
     mark_new(&mut items, added.as_ref());
     let mut builds = serde_json::Map::new();
-    let repo = repo_of(&root);
+    let repo = repo_of(&real_root);
     let mut repos: HashMap<String, String> = HashMap::new();
     let names: BTreeSet<String> = runs
         .iter()
-        .filter_map(|(r, _)| r["target"].as_str().map(String::from))
+        .filter_map(|(run, _)| run["target"].as_str().map(String::from))
         .collect();
     for name in names {
-        let on_base_branch = |r: &&Value| {
-            r["target"] == name.as_str()
-                && r["kind"] != "exec"
+        let on_base_branch = |run: &&Value| {
+            run["target"] == name.as_str()
+                && run["kind"] != "exec"
                 && short.is_some()
-                && r["branch"].as_str() == short.as_deref()
+                && run["branch"].as_str() == short.as_deref()
         };
         let mut there_runs = vec![];
-        for r in history.iter().filter(on_base_branch) {
-            let Some(dir) = r["dir"].as_str() else {
+        for run in history.iter().filter(on_base_branch) {
+            let Some(dir) = run["dir"].as_str() else {
                 continue;
             };
             if *repos.entry(dir.into()).or_insert_with(|| repo_of(Path::new(dir))) == repo
-                && let Some(f) = file(&r["id"])
+                && let Some(saved) = file(&run["id"])
             {
-                there_runs.push((r.clone(), f));
+                there_runs.push((run.clone(), saved));
             }
         }
         let newest = there_runs
             .iter()
             .rev()
-            .find(|(r, _)| r["stage"] != "unbuilt")
-            .map(|(r, _)| r.clone());
+            .find(|(run, _)| run["stage"] != "unbuilt")
+            .map(|(run, _)| run.clone());
         drop(builds.insert(
             name.clone(),
-            newest.map_or(Value::Null, |r| {
-                against_base(&r, &there_runs, &items, &name, linted, mtime)
+            newest.map_or(Value::Null, |run| {
+                against_base(&run, &there_runs, &items, &name, linted, mtime)
             }),
         ));
     }
@@ -568,7 +596,7 @@ pub(super) fn problems(d: &D, cwd: &Path, rescan: bool, only_new: bool) -> Value
     let new_totals = added.is_some().then(|| count(&mut items.iter().filter(|i| i["new"] == true)));
     *base.at_mut("builds") = builds.into();
     json!({
-        "root": root,
+        "root": real_root,
         "items": items,
         "totals": totals,
         "new_totals": new_totals,
@@ -584,7 +612,9 @@ mod tests {
     use crate::daemon::leases::{Lease, Leases};
     use crate::daemon::testkit::*;
     use crate::logs::LogFile;
+    use std::slice;
     use std::sync::Arc;
+    use tokio::sync::Notify;
     use tokio::sync::broadcast;
 
     #[test]
@@ -602,7 +632,7 @@ mod tests {
             })
         };
         let file = |items: Vec<Value>| json!({"items": items});
-        let at = |m: u64| move |_: &Value, _: &str| Some(m);
+        let at = |mtime: u64| move |_: &Value, _: &str| Some(mtime);
         let warned = (run("a-1", "app", 10, true), file(vec![item("A.swift", "warning", 3)]));
         // A later no-op build (Xcode re-emits nothing for files it didn't compile) keeps them.
         let noop = (run("a-2", "app", 20, true), file(vec![]));
@@ -610,12 +640,12 @@ mod tests {
         // The file changed (15) and a build started after that (20) without reporting it: fixed.
         assert_eq!(merge_problems(&[warned.clone(), noop], at(15)), Vec::<Value>::new());
         assert_eq!(
-            merge_problems(std::slice::from_ref(&warned), at(15)).len(),
+            merge_problems(slice::from_ref(&warned), at(15)).len(),
             1,
             "changed, not rebuilt yet"
         );
         assert!(
-            merge_problems(std::slice::from_ref(&warned), |_, _| None).is_empty(),
+            merge_problems(slice::from_ref(&warned), |_, _| None).is_empty(),
             "the file is gone"
         );
         // A failed build's errors show.
@@ -634,7 +664,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .map(|s| s["target"].clone())
+            .map(|source| source["target"].clone())
             .collect();
         assert_eq!(sources, [json!("tests"), json!("ui"), json!("app")]);
         // The same message on another line is another problem.
@@ -647,7 +677,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_runs_problems_are_its_builds_once_each_and_a_stopped_run_writes_none() {
-        let root = std::fs::canonicalize(scratch()).unwrap();
+        let root = fs::canonicalize(scratch()).unwrap();
         let rec = |source, line: &str| {
             (
                 "p@0".to_owned(),
@@ -686,15 +716,15 @@ mod tests {
         );
         // Stopped: the process is gone by the time its problems would be saved.
         let logs = scratch();
-        let d: D = Arc::new(Daemon {
+        let daemon: Shared = Arc::new(Daemon {
             st: Mutex::new(state(Leases::default())),
             tx: broadcast::channel(1).0,
             dir: scratch(),
             logs: logs.clone(),
             built: 0,
-            wake: tokio::sync::Notify::default(),
+            wake: Notify::default(),
         });
-        let t = Target {
+        let target = Target {
             name: "app".into(),
             ecosystem: "xcode".into(),
             dir: root.clone(),
@@ -705,13 +735,13 @@ mod tests {
             cargo_target_dir: None,
             offload: None,
         };
-        save_problems(&d, "gone", &t, true, false).await;
+        save_problems(&daemon, "gone", &target, true, false).await;
         assert!(!logs.join("gone.problems.json").exists());
     }
 
     #[tokio::test]
     async fn a_build_that_failed_without_a_file_has_one_error_item_until_the_next_run() {
-        let root = std::fs::canonicalize(scratch()).unwrap();
+        let root = fs::canonicalize(scratch()).unwrap();
         let rec = |at: &str, level, line: &str| {
             (
                 at.to_owned(),
@@ -766,15 +796,15 @@ mod tests {
             "a filed error already says why"
         );
         let logs = scratch();
-        let d: D = Arc::new(Daemon {
+        let daemon: Shared = Arc::new(Daemon {
             st: Mutex::new(state(Leases::default())),
             tx: broadcast::channel(1).0,
             dir: scratch(),
             logs: logs.clone(),
             built: 0,
-            wake: tokio::sync::Notify::default(),
+            wake: Notify::default(),
         });
-        let t = Target {
+        let target = Target {
             name: "app".into(),
             ecosystem: "xcode".into(),
             dir: root.clone(),
@@ -785,13 +815,13 @@ mod tests {
             cargo_target_dir: None,
             offload: None,
         };
-        let mut log = LogFile::open(&d.log_path("failed")).unwrap();
-        for (_, r) in &signing {
-            _ = log.append(r);
+        let mut log = LogFile::open(&daemon.log_path("failed")).unwrap();
+        for (_, record) in &signing {
+            _ = log.append(record);
         }
-        d.lock().procs.push(my_app("failed", vec![], &Lease::default(), false));
-        save_problems(&d, "failed", &t, true, true).await;
-        let problems = d.lock().procs[0].problems.clone();
+        daemon.lock().procs.push(my_app("failed", vec![], &Lease::default(), false));
+        save_problems(&daemon, "failed", &target, true, true).await;
+        let problems = daemon.lock().procs[0].problems.clone();
         assert_eq!(problems, Some(json!({"error": 1_i32, "warning": 1_i32, "lint": 0_i32})));
     }
 
@@ -827,7 +857,10 @@ mod tests {
             pick_base(Some("origin/develop".into()), |_| true).as_deref(),
             Some("origin/develop")
         );
-        assert_eq!(pick_base(None, |b| b == "master" || b == "main").as_deref(), Some("main"));
+        assert_eq!(
+            pick_base(None, |branch| branch == "master" || branch == "main").as_deref(),
+            Some("main")
+        );
         assert_eq!(pick_base(None, |_| false), None);
         assert!(is_base(Some("develop"), Some("develop"), || false));
         assert!(

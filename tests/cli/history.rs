@@ -4,26 +4,26 @@ use std::path::Path;
 
 #[test]
 fn an_earlier_runs_log_stays_readable_through_history() {
-    let d = Daemon::new("history");
+    let daemon = Daemon::new("history");
     for word in ["first", "second"] {
-        let (ok, started) = d.collie("t:p1", &["exec", "--name", "say", "--", "echo", word]);
+        let (ok, started) = daemon.collie("t:p1", &["exec", "--name", "say", "--", "echo", word]);
         assert!(ok, "{started}");
         let (waited_ok, waited) =
-            d.collie("t:p1", &["wait", "--until", "exited", "--timeout", "10000", "say"]);
+            daemon.collie("t:p1", &["wait", "--until", "exited", "--timeout", "10000", "say"]);
         assert!(waited_ok, "{waited}");
     }
-    let (ok, history) = d.collie("t:p1", &["history", "say"]);
+    let (ok, history) = daemon.collie("t:p1", &["history", "say"]);
     assert!(ok, "{history}");
     let ids: Vec<_> = history["runs"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|r| r["id"].as_str().unwrap().to_owned())
+        .map(|run| run["id"].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(ids.len(), 2, "{history}");
-    assert_eq!(lines(&d, "say"), ["second"]);
-    let out = d.cmd("t:p1", &["logs", "--run", &ids[1]]).output().unwrap();
-    drop(d);
+    assert_eq!(lines(&daemon, "say"), ["second"]);
+    let out = daemon.cmd("t:p1", &["logs", "--run", &ids[1]]).output().unwrap();
+    drop(daemon);
     assert!(
         String::from_utf8_lossy(&out.stdout).contains("\"first\""),
         "{}",
@@ -33,13 +33,13 @@ fn an_earlier_runs_log_stays_readable_through_history() {
 
 #[test]
 fn a_stopped_run_reaches_the_history() {
-    let d = Daemon::new("stopped");
-    let (ok, started) = d.collie("t:p1", &["exec", "--name", "nap", "--", "sleep", "30"]);
+    let daemon = Daemon::new("stopped");
+    let (ok, started) = daemon.collie("t:p1", &["exec", "--name", "nap", "--", "sleep", "30"]);
     assert!(ok, "{started}");
-    let (stopped_ok, stopped) = d.collie("t:p1", &["stop", "nap"]);
+    let (stopped_ok, stopped) = daemon.collie("t:p1", &["stop", "nap"]);
     assert!(stopped_ok, "{stopped}");
-    let (history_ok, history) = d.collie("t:p1", &["history", "nap"]);
-    drop(d);
+    let (history_ok, history) = daemon.collie("t:p1", &["history", "nap"]);
+    drop(daemon);
     assert!(history_ok, "{history}");
     let runs = history["runs"].as_array().unwrap();
     assert_eq!(runs.len(), 1, "{history}");
@@ -53,10 +53,10 @@ fn a_stopped_run_reaches_the_history() {
 
 #[test]
 fn a_cargo_test_runs_totals_reach_the_history_and_its_tests_are_listed() {
-    let d = Daemon::new("cargo-tests");
+    let daemon = Daemon::new("cargo-tests");
     let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/cargo-tests"));
     let run = |args: &[&str]| {
-        let out = d
+        let out = daemon
             .cmd("t:p1", args)
             .current_dir(dir)
             .env("CARGO_TARGET_DIR", concat!(env!("CARGO_MANIFEST_DIR"), "/target/fixtures"))
@@ -94,13 +94,13 @@ fn a_cargo_test_runs_totals_reach_the_history_and_its_tests_are_listed() {
     let (one_ok, one) = run(&["tests", "--run", started["id"].as_str().unwrap()]);
     assert!(one_ok && one["totals"] == *totals, "{one}");
     // Another project's `cargo test` is another target.
-    let (err_ok, err) = d.collie("t:p1", &["tests", "cargo test"]);
+    let (err_ok, err) = daemon.collie("t:p1", &["tests", "cargo test"]);
     assert_eq!(
         (err_ok, &err["error"]["code"]),
         (false, &"not_found".into()),
         "from the node fixture: {err}"
     );
-    let (path_ok, path_err) = d.collie("t:p1", &["tests", "--run", "../x"]);
+    let (path_ok, path_err) = daemon.collie("t:p1", &["tests", "--run", "../x"]);
     assert_eq!(
         (path_ok, &path_err["error"]["code"]),
         (false, &"bad_request".into()),
@@ -129,8 +129,8 @@ fn a_cargo_test_runs_totals_reach_the_history_and_its_tests_are_listed() {
     );
     let (_, merged_tests) = run(&["tests", "cargo test"]);
     assert_eq!(merged_tests["tests"].as_array().map(Vec::len), Some(3), "{merged_tests}");
-    let (npm_ok, npm_err) = d.collie("t:p1", &["run", "test", "--only", "x"]);
-    drop(d);
+    let (npm_ok, npm_err) = daemon.collie("t:p1", &["run", "test", "--only", "x"]);
+    drop(daemon);
     assert_eq!(
         (npm_ok, &npm_err["error"]["code"]),
         (false, &"bad_request".into()),

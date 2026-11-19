@@ -6,12 +6,13 @@ use ratatui_core::terminal::Frame;
 use ratatui_core::text::{Line, Span};
 use ratatui_widgets::block::Block;
 use ratatui_widgets::clear::Clear;
+use std::mem;
 
 impl App {
     /// The help screen: `KEYS` in as many columns as the pane's height needs and its width takes,
     /// centred above the bottom line at `bottom_y`, scrolled by `pick` rows when they don't fit.
     /// Drawn last, like `draw_list`: a click anywhere closes it.
-    pub(super) fn draw_help(&mut self, f: &mut Frame<'_>, bottom_y: u16) {
+    pub(super) fn draw_help(&mut self, frame: &mut Frame<'_>, bottom_y: u16) {
         if self.input != Some(Input::Help) {
             return;
         }
@@ -20,7 +21,7 @@ impl App {
             self.msg = "pane too short for the keys".into();
             return;
         }
-        let screen = f.area();
+        let screen = frame.area();
         let rows = usize::from(bottom_y.saturating_sub(2));
         let mut per_col = rows;
         let mut cols = help_columns(per_col);
@@ -48,28 +49,28 @@ impl App {
             width,
             height,
         );
-        f.render_widget(Clear, area);
+        frame.render_widget(Clear, area);
         let title = if tallest > rows {
-            " keys · ↑/↓ for more "
+            " keys \u{b7} \u{2191}/\u{2193} for more "
         } else {
             " keys "
         };
         let block = Block::bordered().title(title);
         let inner = block.inner(area);
-        f.render_widget(block, area);
+        frame.render_widget(block, area);
         self.hits.push((screen, Act::Cancel));
-        for (c, col) in cols.iter().enumerate() {
+        for (index, col) in cols.iter().enumerate() {
             let left = inner
                 .x
-                .saturating_add(u16::try_from(c.saturating_mul(col_w)).unwrap_or(u16::MAX));
+                .saturating_add(u16::try_from(index.saturating_mul(col_w)).unwrap_or(u16::MAX));
             if left >= inner.right() {
                 break;
             }
             let shown = col.iter().skip(self.pick).take(usize::from(inner.height));
-            for (k, line) in shown.enumerate() {
-                let top = inner.y.saturating_add(u16::try_from(k).unwrap_or(u16::MAX));
+            for (row, line) in shown.enumerate() {
+                let top = inner.y.saturating_add(u16::try_from(row).unwrap_or(u16::MAX));
                 let w = inner.right().saturating_sub(left);
-                f.render_widget(line.clone(), Rect::new(left, top, w, 1));
+                frame.render_widget(line.clone(), Rect::new(left, top, w, 1));
             }
         }
     }
@@ -79,14 +80,14 @@ impl App {
 /// place changes, and atop a column that goes on with one, then each key, padded so the actions
 /// line up. A header never ends a column.
 fn help_columns(rows: usize) -> Vec<Vec<Line<'static>>> {
-    let key_w = KEYS.iter().map(|(_, k, _)| Span::raw(*k).width()).max().unwrap_or(0);
+    let key_w = KEYS.iter().map(|(_, key, _)| Span::raw(*key).width()).max().unwrap_or(0);
     let (mut cols, mut col): (Vec<Vec<Line<'static>>>, Vec<Line<'static>>) = (vec![], vec![]);
     let mut place = "";
     for (at, key, what) in KEYS {
         if !col.is_empty()
             && col.len().saturating_add(usize::from(at != place)).saturating_add(1) > rows
         {
-            cols.push(std::mem::take(&mut col));
+            cols.push(mem::take(&mut col));
         }
         if at != place || col.is_empty() {
             col.push(Line::from(at.bold()));
@@ -114,7 +115,7 @@ mod tests {
         assert_eq!(cols.len(), 1);
         let lines: Vec<String> = cols[0].iter().map(line_text).collect();
         let headers: Vec<&str> =
-            lines.iter().filter(|l| !l.starts_with(' ')).map(String::as_str).collect();
+            lines.iter().filter(|line| !line.starts_with(' ')).map(String::as_str).collect();
         let mut places: Vec<&str> = KEYS.iter().map(|(at, _, _)| *at).collect();
         places.dedup();
         assert_eq!(headers, places, "each place's keys sit together in `KEYS`");
@@ -125,9 +126,11 @@ mod tests {
     #[test]
     fn every_help_column_starts_with_its_place() {
         for rows in [2, 3, 7, 20] {
-            let cols: Vec<Vec<String>> =
-                help_columns(rows).iter().map(|c| c.iter().map(line_text).collect()).collect();
-            let keys = cols.iter().flatten().filter(|l| l.starts_with(' ')).count();
+            let cols: Vec<Vec<String>> = help_columns(rows)
+                .iter()
+                .map(|column| column.iter().map(line_text).collect())
+                .collect();
+            let keys = cols.iter().flatten().filter(|line| line.starts_with(' ')).count();
             assert_eq!(keys, KEYS.len(), "{rows} rows: every key once");
             for col in &cols {
                 assert!(col.len() <= rows, "{rows} rows: {col:?}");
@@ -142,7 +145,7 @@ mod tests {
         let mut app = App::new(mpsc::channel().0, "/w".into());
         app.input = Some(Input::Help);
         let mut term = Terminal::new(TestBackend::new(80, 3)).unwrap();
-        _ = term.draw(|f| app.draw_help(f, 2)).unwrap();
+        _ = term.draw(|frame| app.draw_help(frame, 2)).unwrap();
         assert!(app.input.is_none());
         assert_eq!(app.msg, "pane too short for the keys");
     }

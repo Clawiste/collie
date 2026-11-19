@@ -5,21 +5,27 @@ use super::sim_devices::{SimSpec, new_sim};
 use super::sim_templates::template_udids;
 use super::slots::build_dib;
 use super::stop::stop_where;
-use super::{D, coded, now_ms, port_open, who};
+use super::{Shared, coded, now_ms, port_open, who};
 use crate::builds;
 use crate::eco::{self, Platform as _, Sim};
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::fs;
+use std::mem;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
+use std::result;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
+use tokio::task;
+use tokio::time;
 use tokio::time::sleep;
 
 pub(super) const TTL_MS: u64 = 2 * 60 * 60 * 1000;
-pub(super) const PORTS: std::ops::RangeInclusive<u16> = 3000..=3999;
-pub(super) const POSTGRES_PORTS: std::ops::RangeInclusive<u16> = 54320..=54399;
-pub(super) const REDIS_PORTS: std::ops::RangeInclusive<u16> = 63790..=63869;
+pub(super) const PORTS: RangeInclusive<u16> = 3000..=3999;
+pub(super) const POSTGRES_PORTS: RangeInclusive<u16> = 54320..=54399;
+pub(super) const REDIS_PORTS: RangeInclusive<u16> = 63790..=63869;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct Lease {
@@ -140,34 +146,36 @@ impl Leases {
     /// Loads `leases.json` and `devices.json` from `dir`, and retires what died with the previous
     /// daemon: leases of processes, and created devices no surviving lease holds.
     pub(super) fn load(dir: &Path, retire: mpsc::UnboundedSender<String>) -> Self {
-        let read = |f: &str| std::fs::read(dir.join(f)).ok();
+        let read = |name: &str| fs::read(dir.join(name)).ok();
         let all: Vec<Lease> = read("leases.json")
-            .and_then(|b| serde_json::from_slice(&b).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
         let mut devices: Vec<String> = read("devices.json")
-            .and_then(|b| serde_json::from_slice(&b).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
         // A template queued for deletion just before a kill that sims.json still stores stays a
         // template.
         let templates = template_udids(
             &read("sims.json")
-                .and_then(|b| serde_json::from_slice(&b).ok())
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
                 .unwrap_or_default(),
         );
-        devices.retain(|u| !templates.contains(u));
+        devices.retain(|udid| !templates.contains(udid));
         let pending: Vec<String> = read("pending.json")
-            .and_then(|b| serde_json::from_slice(&b).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
         let groups: Vec<(u32, String)> = read("groups.json")
-            .and_then(|b| serde_json::from_slice(&b).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        let next = all.iter().map(|l| l.id).max().unwrap_or(0).saturating_add(1);
+        let next = all.iter().map(|lease| lease.id).max().unwrap_or(0).saturating_add(1);
         let leases: Vec<Lease> =
-            all.into_iter().filter(|l| !l.run && l.process.is_none()).collect();
-        for u in devices.iter().filter(|u| {
-            !leases.iter().any(|l| l.simulator.as_ref().is_some_and(|s| s.key() == **u))
+            all.into_iter().filter(|lease| !lease.run && lease.process.is_none()).collect();
+        for udid in devices.iter().filter(|udid| {
+            !leases
+                .iter()
+                .any(|lease| lease.simulator.as_ref().is_some_and(|sim| sim.key() == **udid))
         }) {
-            drop(retire.send(u.clone()));
+            drop(retire.send(udid.clone()));
         }
         let snapshot = Some(dir.join("leases.json"));
         let ls = Self {
@@ -188,13 +196,13 @@ impl Leases {
         let Some(path) = &self.snapshot else { return };
         // write-then-rename: a crash mid-write must not leave a truncated snapshot
         let write = |to: &Path, bytes: serde_json::Result<Vec<u8>>| match bytes {
-            Ok(bytes) => {
+            Ok(data) => {
                 let tmp = to.with_extension("tmp");
-                if std::fs::write(&tmp, bytes).is_ok() {
-                    drop(std::fs::rename(&tmp, to));
+                if fs::write(&tmp, data).is_ok() {
+                    drop(fs::rename(&tmp, to));
                 }
             }
-            Err(e) => elog!("collie: not saving {}: {e}", to.display()),
+            Err(err) => elog!("collie: not saving {}: {err}", to.display()),
         };
         write(path, serde_json::to_vec_pretty(&self.held));
         write(&path.with_file_name("devices.json"), serde_json::to_vec_pretty(&self.devices));
@@ -205,40 +213,45 @@ impl Leases {
     /// Whether a device this daemon created is waiting to be retired (its lease is gone, and no
     /// retirement of it has failed yet), or one is still being created.
     pub(super) fn retiring(&self) -> bool {
-        let waits = |u: &String| {
-            !self.retire_failed.contains(u)
-                && !self.held.iter().any(|l| l.simulator.as_ref().is_some_and(|s| s.key() == *u))
+        let waits = |udid: &String| {
+            !self.retire_failed.contains(udid)
+                && !self
+                    .held
+                    .iter()
+                    .any(|lease| lease.simulator.as_ref().is_some_and(|sim| sim.key() == *udid))
         };
         self.creating > 0 || self.removing > 0 || self.devices.iter().any(waits)
     }
 
     pub(super) fn forget_deleted(&mut self, udid: &str) {
-        self.devices.retain(|u| u != udid);
+        self.devices.retain(|kept| kept != udid);
         self.save();
     }
 
     /// `preferred` if free, else any free port in `range`, unless `exact`.
     pub(super) fn pick(
         &self,
-        range: std::ops::RangeInclusive<u16>,
+        range: RangeInclusive<u16>,
         preferred: Option<u16>,
         exact: bool,
     ) -> Option<u16> {
-        let free = |p: u16| {
-            !self.held.iter().any(|l| l.port == Some(p))
-                && !self.binding.contains(&p)
-                && !port_open(p)
+        let free = |port: u16| {
+            !self.held.iter().any(|lease| lease.port == Some(port))
+                && !self.binding.contains(&port)
+                && !port_open(port)
         };
         match preferred {
-            Some(p) if free(p) => Some(p),
+            Some(port) if free(port) => Some(port),
             Some(_) if exact => None,
-            _ => range.into_iter().find(|&p| free(p)),
+            _ => range.into_iter().find(|&port| free(port)),
         }
     }
 
     /// The lease on physical device `udid`, if any; the device is free without one.
     pub(super) fn device_lease(&self, udid: &str) -> Option<&Lease> {
-        self.held.iter().find(|l| l.device.as_ref().is_some_and(|s| s.udid == udid))
+        self.held
+            .iter()
+            .find(|lease| lease.device.as_ref().is_some_and(|device| device.udid == udid))
     }
 
     /// Takes the next lease id; a simulator lease is granted under it once its device exists.
@@ -248,24 +261,24 @@ impl Leases {
         id
     }
 
-    /// Records `l`, from its `acquired_at`: on its `simulator` or `device` when given, else a port
-    /// lease on `port`; `run` when a `run` takes it for its process.
-    pub(super) fn grant(&mut self, mut l: Lease) -> Lease {
-        l.resource = if l.simulator.is_some() {
+    /// Records `lease`, from its `acquired_at`: on its `simulator` or `device` when given, else a
+    /// port lease on `port`; `run` when a `run` takes it for its process.
+    pub(super) fn grant(&mut self, mut lease: Lease) -> Lease {
+        lease.resource = if lease.simulator.is_some() {
             "simulator"
-        } else if l.device.is_some() {
+        } else if lease.device.is_some() {
             "device"
         } else {
             "port"
         }
         .into();
-        l.expires_at = l.acquired_at.saturating_add(TTL_MS);
-        if let Some(s) = &l.simulator {
-            self.devices.push(s.key());
+        lease.expires_at = lease.acquired_at.saturating_add(TTL_MS);
+        if let Some(sim) = &lease.simulator {
+            self.devices.push(sim.key());
         }
-        self.held.push(l.clone());
+        self.held.push(lease.clone());
         self.save();
-        l
+        lease
     }
 
     /// A port lease, or with `device` a lease on that physical device while no one else holds it
@@ -274,7 +287,7 @@ impl Leases {
         let Ask { holder, agent, preferred, device } = ask;
         let port = match device
             .as_ref()
-            .map(|dev| self.device_lease(&dev.udid).map(|l| (l.id, l.holder == holder)))
+            .map(|dev| self.device_lease(&dev.udid).map(|lease| (lease.id, lease.holder == holder)))
         {
             Some(Some((id, true))) => return self.renew(id, now),
             Some(Some(_)) => return None,
@@ -353,100 +366,106 @@ impl Leases {
             });
             if w.tx.take().is_some_and(|tx| tx.send(lease.clone()).is_err()) {
                 // the waiter gave up meanwhile
-                self.held.retain(|l| l.id != lease.id);
+                self.held.retain(|held| held.id != lease.id);
                 self.save();
             }
         }
     }
 
     pub(super) fn remove(&mut self, pred: impl Fn(&Lease) -> bool, now: u64) -> Vec<Lease> {
-        let (gone, keep) = std::mem::take(&mut self.held).into_iter().partition(|l| pred(l));
+        let (gone, keep) = mem::take(&mut self.held).into_iter().partition(|lease| pred(lease));
         self.held = keep;
         if !gone.is_empty() {
             self.save();
             self.hand_to_waiters(now);
         }
-        for s in gone.iter().filter_map(|l| l.simulator.as_ref()) {
+        for sim in gone.iter().filter_map(|lease| lease.simulator.as_ref()) {
             if let Some(tx) = &self.retire {
-                drop(tx.send(s.key()));
+                drop(tx.send(sim.key()));
             }
         }
-        for s in gone.iter().filter_map(|l| l.service.as_ref()) {
+        for service in gone.iter().filter_map(|lease| lease.service.as_ref()) {
             if let Some(tx) = &self.remove_containers {
-                self.removing =
-                    self.removing.saturating_add(usize::from(tx.send(s.container.clone()).is_ok()));
+                self.removing = self
+                    .removing
+                    .saturating_add(usize::from(tx.send(service.container.clone()).is_ok()));
             }
         }
         gone
     }
 
     pub(super) fn release(&mut self, id: u64, now: u64) -> Vec<Lease> {
-        self.remove(|l| l.id == id, now)
+        self.remove(|lease| lease.id == id, now)
     }
 
     /// Drops leases past their TTL; a build dib ends with its pid instead (`watch_builds`).
     pub(super) fn expire(&mut self, now: u64) -> Vec<Lease> {
-        self.remove(|l| l.pid.is_none() && l.expires_at <= now, now)
+        self.remove(|lease| lease.pid.is_none() && lease.expires_at <= now, now)
     }
 
     pub(super) fn release_holder(&mut self, holder: &str, now: u64) -> Vec<Lease> {
         self.queue.retain(|w| w.holder != holder);
-        self.remove(|l| l.holder == holder, now)
+        self.remove(|lease| lease.holder == holder, now)
     }
 
     pub(super) fn renew(&mut self, id: u64, now: u64) -> Option<Lease> {
-        let l = self.held.iter_mut().find(|l| l.id == id)?;
-        l.expires_at = now.saturating_add(TTL_MS);
-        let l = l.clone();
+        let held = self.held.iter_mut().find(|lease| lease.id == id)?;
+        held.expires_at = now.saturating_add(TTL_MS);
+        let lease = held.clone();
         self.save();
-        Some(l)
+        Some(lease)
     }
 }
 
 /// Drops leases (released, expired, holder gone, a build dib's pid gone), frees the build slots of
 /// build dibs among them, and stops the processes that held them.
-pub(super) async fn drop_leases(d: &D, f: impl FnOnce(&mut Leases) -> Vec<Lease>) -> Vec<Lease> {
+pub(super) async fn drop_leases(
+    daemon: &Shared,
+    pick: impl FnOnce(&mut Leases) -> Vec<Lease>,
+) -> Vec<Lease> {
     let gone = {
-        let mut st = d.lock();
-        let gone = f(&mut st.leases);
+        let mut st = daemon.lock();
+        let gone = pick(&mut st.leases);
         st.slots
             .running
-            .retain(|r| !gone.iter().any(|l| *r == format!("dibs:{}", l.id)));
+            .retain(|entry| !gone.iter().any(|lease| *entry == format!("dibs:{}", lease.id)));
         gone
     };
     // Out of background priority: with its slot gone, no later sample would reset a job that runs
     // on.
-    let pids: Vec<u32> = gone.iter().filter_map(|l| l.pid).collect();
+    let pids: Vec<u32> = gone.iter().filter_map(|lease| lease.pid).collect();
     if !pids.is_empty() {
         drop(
-            tokio::task::spawn_blocking(move || {
+            task::spawn_blocking(move || {
                 let rows = builds::sample();
                 pids.iter()
                     .flat_map(|&pid| builds::tree(&rows, pid))
-                    .for_each(|p| background(p, false));
+                    .for_each(|pid| background(pid, false));
             })
             .await,
         );
     }
     if !gone.is_empty() {
-        let ids: Vec<u64> = gone.iter().map(|l| l.id).collect();
-        drop(stop_where(d, |p| p.leases.iter().any(|id| ids.contains(id))).await);
-        d.changed();
+        let ids: Vec<u64> = gone.iter().map(|lease| lease.id).collect();
+        drop(stop_where(daemon, |proc| proc.leases.iter().any(|id| ids.contains(id))).await);
+        daemon.changed();
     }
     gone
 }
 
-/// Dibs on a new simulator of `p["device"]` and `p["runtime"]`.
-async fn sim_dib(d: &D, p: &Value, holder: &str) -> Result<Value> {
-    let (dev, rt) =
-        (p["device"].as_str().map(String::from), p["runtime"].as_str().map(String::from));
-    let kind = tokio::task::spawn_blocking(move || {
+/// Dibs on a new simulator of `params["device"]` and `params["runtime"]`.
+async fn sim_dib(daemon: &Shared, params: &Value, holder: &str) -> Result<Value> {
+    let (dev, rt) = (
+        params["device"].as_str().map(String::from),
+        params["runtime"].as_str().map(String::from),
+    );
+    let resolving = task::spawn_blocking(move || {
         eco::Ios.resolve(&eco::Ios.runtimes(None)?, &Value::Null, dev.as_deref(), rt.as_deref())
     });
-    let kind = kind.await??;
+    let kind = resolving.await??;
     Ok(json!(
         new_sim(
-            d,
+            daemon,
             &eco::Ios,
             holder,
             agent_name(holder).await,
@@ -463,9 +482,9 @@ async fn sim_dib(d: &D, p: &Value, holder: &str) -> Result<Value> {
     ))
 }
 
-pub(super) async fn acquire(d: &D, p: &Value, holder: &str) -> Result<Value> {
-    let resource = p["resource"].as_str().unwrap_or("port");
-    if resource != "build" && ["pid", "priority", "name"].iter().any(|k| !p[k].is_null()) {
+pub(super) async fn acquire(daemon: &Shared, params: &Value, holder: &str) -> Result<Value> {
+    let resource = params["resource"].as_str().unwrap_or("port");
+    if resource != "build" && ["pid", "priority", "name"].iter().any(|key| !params[key].is_null()) {
         bail!(coded(
             "bad_request",
             "--pid, --priority and --name apply to dibs on a build slot only"
@@ -473,13 +492,20 @@ pub(super) async fn acquire(d: &D, p: &Value, holder: &str) -> Result<Value> {
     }
     let device = match resource {
         "port" => None,
-        "build" => return Ok(json!(build_dib(d, p, holder).await?)),
+        "build" => return Ok(json!(build_dib(daemon, params, holder).await?)),
         // A container is started for every service lease, so like a simulator it never queues.
-        r @ ("postgres" | "redis") if p["preferred"].is_null() && p["wait"] != true => {
-            let limit = Duration::from_millis(p["timeout_ms"].as_u64().unwrap_or(120_000));
+        db @ ("postgres" | "redis") if params["preferred"].is_null() && params["wait"] != true => {
+            let limit = Duration::from_millis(params["timeout_ms"].as_u64().unwrap_or(120_000));
             return Ok(json!(
-                new_service(d, holder, agent_name(holder).await, r, p["image"].as_str(), limit)
-                    .await?
+                new_service(
+                    daemon,
+                    holder,
+                    agent_name(holder).await,
+                    db,
+                    params["image"].as_str(),
+                    limit
+                )
+                .await?
             ));
         }
         "postgres" | "redis" => bail!(coded(
@@ -488,24 +514,26 @@ pub(super) async fn acquire(d: &D, p: &Value, holder: &str) -> Result<Value> {
         )),
         // ponytail: dibs name no target, so they are iOS's; a second platform would add a
         // `platform` param here.
-        "device" if p["preferred"].is_null() => {
-            let q = p["device"]
+        "device" if params["preferred"].is_null() => {
+            let wanted = params["device"]
                 .as_str()
                 .ok_or_else(|| coded("bad_request", "dibs on a device needs --device <udid|name>"))?
                 .to_owned();
-            let list = tokio::task::spawn_blocking(|| eco::Ios.physical_devices()).await??;
-            Some(eco::Ios.find_physical(&list, &q, false)?.sim())
+            let list = task::spawn_blocking(|| eco::Ios.physical_devices()).await??;
+            Some(eco::Ios.find_physical(&list, &wanted, false)?.sim())
         }
         // A device is created for every simulator lease, so it is always granted and never queues.
-        "simulator" if p["preferred"].is_null() => return sim_dib(d, p, holder).await,
+        "simulator" if params["preferred"].is_null() => {
+            return sim_dib(daemon, params, holder).await;
+        }
         "simulator" | "device" => bail!(coded("bad_request", "preferred applies to ports only")),
         other => bail!(coded("bad_request", format!("unknown resource {other}"))),
     };
-    let preferred = p["preferred"].as_u64().and_then(|n| u16::try_from(n).ok());
-    let wait = p["wait"] == true;
+    let preferred = params["preferred"].as_u64().and_then(|n| u16::try_from(n).ok());
+    let wait = params["wait"] == true;
     let agent = agent_name(holder).await;
     let (granted, queued, by) = {
-        let mut st = d.lock();
+        let mut st = daemon.lock();
         let now = now_ms();
         let ask = Ask {
             holder,
@@ -514,7 +542,7 @@ pub(super) async fn acquire(d: &D, p: &Value, holder: &str) -> Result<Value> {
             device: device.clone(),
         };
         match st.leases.acquire(ask.clone(), wait, now) {
-            Some(l) => (Some(l), None, None),
+            Some(lease) => (Some(lease), None, None),
             None if wait => (None, Some(st.leases.enqueue(ask, None, now)), None),
             None => (
                 None,
@@ -522,14 +550,14 @@ pub(super) async fn acquire(d: &D, p: &Value, holder: &str) -> Result<Value> {
                 device
                     .as_ref()
                     .and_then(|dev| st.leases.device_lease(&dev.udid))
-                    .map(|l| who(&l.holder, l.agent.as_deref())),
+                    .map(|lease| who(&lease.holder, lease.agent.as_deref())),
             ),
         }
     };
-    d.changed();
+    daemon.changed();
     let (wid, mut rx) = match (granted, queued, device) {
-        (Some(l), ..) => return Ok(json!(l)),
-        (None, Some(q), _) => q,
+        (Some(lease), ..) => return Ok(json!(lease)),
+        (None, Some(waiting), _) => waiting,
         (_, _, Some(dev)) => bail!(coded(
             "busy",
             format!(
@@ -540,34 +568,34 @@ pub(super) async fn acquire(d: &D, p: &Value, holder: &str) -> Result<Value> {
         )),
         _ => bail!(coded("unavailable", "no free port in 3000-3999")),
     };
-    let got = match p["timeout_ms"].as_u64() {
-        Some(ms) => tokio::time::timeout(Duration::from_millis(ms), &mut rx).await.map_or_else(
+    let got = match params["timeout_ms"].as_u64() {
+        Some(ms) => time::timeout(Duration::from_millis(ms), &mut rx).await.map_or_else(
             // granted in the same instant the timeout fired
             |_| rx.try_recv().ok(),
-            std::result::Result::ok,
+            result::Result::ok,
         ),
         None => rx.await.ok(),
     };
-    if let Some(l) = got {
-        return Ok(json!(l));
+    if let Some(lease) = got {
+        return Ok(json!(lease));
     }
-    d.lock().leases.queue.retain(|w| w.id != wid);
-    d.changed();
+    daemon.lock().leases.queue.retain(|w| w.id != wid);
+    daemon.changed();
     bail!(coded("timeout", "dibs not granted before timeout"))
 }
 
-pub(super) async fn expire_leases(d: D) -> ! {
+pub(super) async fn expire_leases(daemon: Shared) -> ! {
     loop {
         sleep(Duration::from_secs(1)).await;
-        drop(drop_leases(&d, |ls| ls.expire(now_ms())).await);
+        drop(drop_leases(&daemon, |ls| ls.expire(now_ms())).await);
     }
 }
 
-/// `lease.release`: drops dibs `p["id"]`, or with `pid` the build dibs that process holds.
-pub(super) async fn release(d: &D, p: &Value) -> Result<Value> {
-    let gone = if let Some(pid) = p["pid"].as_u64() {
-        let gone = drop_leases(d, |ls| {
-            ls.remove(|l| l.pid.is_some_and(|x| u64::from(x) == pid), now_ms())
+/// `lease.release`: drops dibs `params["id"]`, or with `pid` the build dibs that process holds.
+pub(super) async fn release(daemon: &Shared, params: &Value) -> Result<Value> {
+    let gone = if let Some(pid) = params["pid"].as_u64() {
+        let gone = drop_leases(daemon, |ls| {
+            ls.remove(|lease| lease.pid.is_some_and(|x| u64::from(x) == pid), now_ms())
         })
         .await;
         ensure!(
@@ -576,8 +604,8 @@ pub(super) async fn release(d: &D, p: &Value) -> Result<Value> {
         );
         gone
     } else {
-        let id = p["id"].as_u64().context("missing dibs id")?;
-        let gone = drop_leases(d, |ls| ls.release(id, now_ms())).await;
+        let id = params["id"].as_u64().context("missing dibs id")?;
+        let gone = drop_leases(daemon, |ls| ls.release(id, now_ms())).await;
         ensure!(!gone.is_empty(), coded("not_found", format!("no dibs {id}")));
         gone
     };
@@ -593,14 +621,14 @@ mod tests {
     #[test]
     fn released_port_goes_to_the_waiter() {
         let mut ls = Leases::default();
-        let a = ls.acquire(Ask { holder: "w1:p1", ..Default::default() }, false, 0).unwrap();
-        let b = ls.acquire(Ask { holder: "w1:p2", ..Default::default() }, false, 0).unwrap();
-        assert_ne!(a.port, b.port);
+        let first = ls.acquire(Ask { holder: "w1:p1", ..Default::default() }, false, 0).unwrap();
+        let second = ls.acquire(Ask { holder: "w1:p2", ..Default::default() }, false, 0).unwrap();
+        assert_ne!(first.port, second.port);
         assert!(
             ls.acquire(
                 Ask {
                     holder: "w1:p3",
-                    preferred: a.port,
+                    preferred: first.port,
                     ..Default::default()
                 },
                 true,
@@ -611,16 +639,16 @@ mod tests {
         let (_, mut rx) = ls.enqueue(
             Ask {
                 holder: "w1:p3",
-                preferred: a.port,
+                preferred: first.port,
                 ..Default::default()
             },
             None,
             0,
         );
         assert_eq!(ls.queue.len(), 1);
-        drop(ls.release(a.id, 0));
+        drop(ls.release(first.id, 0));
         let got = rx.try_recv().unwrap();
-        assert_eq!((got.holder.as_str(), got.port), ("w1:p3", a.port));
+        assert_eq!((got.holder.as_str(), got.port), ("w1:p3", first.port));
         assert!(ls.queue.is_empty());
     }
 
@@ -633,12 +661,15 @@ mod tests {
         assert_eq!(ls.pick(pg..=pg, None, false), None, "a port still binding isn't free");
         assert!(
             ls.pick(POSTGRES_PORTS, None, false)
-                .is_some_and(|p| p != pg && POSTGRES_PORTS.contains(&p))
+                .is_some_and(|port| port != pg && POSTGRES_PORTS.contains(&port))
         );
-        assert!(ls.pick(REDIS_PORTS, None, false).is_some_and(|p| REDIS_PORTS.contains(&p)));
+        assert!(
+            ls.pick(REDIS_PORTS, None, false)
+                .is_some_and(|port| REDIS_PORTS.contains(&port))
+        );
         let dib = ls.acquire(Ask { holder: "w1:p1", ..Default::default() }, false, 0).unwrap();
         assert!(
-            dib.port.is_some_and(|p| PORTS.contains(&p)),
+            dib.port.is_some_and(|port| PORTS.contains(&port)),
             "port dibs stay in 3000-3999: {dib:?}"
         );
     }
@@ -664,7 +695,7 @@ mod tests {
     #[test]
     fn a_released_port_never_goes_to_a_build_waiter() {
         let mut ls = Leases::default();
-        let a = ls.acquire(Ask { holder: "w1:p1", ..Default::default() }, false, 0).unwrap();
+        let first = ls.acquire(Ask { holder: "w1:p1", ..Default::default() }, false, 0).unwrap();
         let w = Waiter {
             id: 99,
             holder: "ci".into(),
@@ -680,7 +711,7 @@ mod tests {
             tx: None,
         };
         ls.queue.push(w);
-        drop(ls.release(a.id, 0));
+        drop(ls.release(first.id, 0));
         assert!(ls.held.is_empty(), "{:?}", ls.held);
         assert_eq!(ls.queue.len(), 1, "it waits for a build slot still");
     }
@@ -695,7 +726,10 @@ mod tests {
             "event": "pane_closed"
         });
         drop(ls.release_holder(closed_pane(&frame).unwrap(), 0));
-        assert_eq!(ls.held.iter().map(|l| l.holder.as_str()).collect::<Vec<_>>(), ["w1:p1"]);
+        assert_eq!(
+            ls.held.iter().map(|lease| lease.holder.as_str()).collect::<Vec<_>>(),
+            ["w1:p1"]
+        );
     }
 
     #[test]
@@ -711,8 +745,8 @@ mod tests {
     #[test]
     fn restart_drops_run_leases_and_sweeps_only_its_own_devices() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp/leases-load");
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir).unwrap();
+        drop(fs::remove_dir_all(&dir));
+        fs::create_dir_all(&dir).unwrap();
         let sim = |udid: &str| {
             format!(
                 concat!(
@@ -728,16 +762,16 @@ mod tests {
             sim("KEPT"),
             sim("FOREIGN")
         );
-        std::fs::write(dir.join("leases.json"), leases).unwrap();
+        fs::write(dir.join("leases.json"), leases).unwrap();
         // LOST: created here, its lease gone. FOREIGN: its lease dies too, but this daemon never
         // created it.
-        std::fs::write(dir.join("devices.json"), r#"["RUN","KEPT","LOST"]"#).unwrap();
+        fs::write(dir.join("devices.json"), r#"["RUN","KEPT","LOST"]"#).unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut ls = Leases::load(&dir, tx);
-        assert_eq!(ls.held.iter().map(|l| l.id).collect::<Vec<_>>(), [2, 4]);
+        assert_eq!(ls.held.iter().map(|lease| lease.id).collect::<Vec<_>>(), [2, 4]);
         let mut retired = vec![];
-        while let Ok(u) = rx.try_recv() {
-            retired.push(u);
+        while let Ok(udid) = rx.try_recv() {
+            retired.push(udid);
         }
         assert_eq!(retired, ["RUN", "LOST"]);
         assert!(ls.retiring(), "a graceful stop waits for RUN and LOST");
@@ -751,7 +785,7 @@ mod tests {
         ls.creating = 1;
         assert!(ls.retiring(), "a device being created is waited for too");
         let saved: Vec<Lease> =
-            serde_json::from_slice(&std::fs::read(dir.join("leases.json")).unwrap()).unwrap();
+            serde_json::from_slice(&fs::read(dir.join("leases.json")).unwrap()).unwrap();
         assert_eq!(saved.len(), 2);
     }
 
@@ -759,7 +793,7 @@ mod tests {
     fn released_device_goes_to_the_waiter_and_is_never_retired() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut ls = Leases { retire: Some(tx), ..Default::default() };
-        let a = ls
+        let lease = ls
             .acquire(
                 Ask {
                     holder: "w1:p1",
@@ -770,9 +804,14 @@ mod tests {
                 0,
             )
             .unwrap();
-        let v = json!(a);
+        let lease_json = json!(lease);
         assert_eq!(
-            (&v["resource"], &v["device"]["name"], v.get("port"), v.get("simulator")),
+            (
+                &lease_json["resource"],
+                &lease_json["device"]["name"],
+                lease_json.get("port"),
+                lease_json.get("simulator")
+            ),
             (&json!("device"), &json!("Test iPhone"), None, None)
         );
         assert!(
@@ -801,7 +840,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             (again.id, again.expires_at, ls.held.len()),
-            (a.id, 5 + TTL_MS, 1),
+            (lease.id, 5 + TTL_MS, 1),
             "the holder gets its own lease back, renewed"
         );
         assert!(
@@ -834,10 +873,10 @@ mod tests {
             ),
             (Some("device"), true)
         );
-        drop(ls.release(a.id, 0));
+        drop(ls.release(lease.id, 0));
         let got = rx2.try_recv().unwrap();
         assert_eq!(
-            (got.holder.as_str(), got.device.as_ref().map(|s| s.name.as_str())),
+            (got.holder.as_str(), got.device.as_ref().map(|device| device.name.as_str())),
             ("w1:p2", Some("Test iPhone"))
         );
         assert!(rx3.try_recv().is_err(), "FIFO: the second waiter still waits");
@@ -850,8 +889,8 @@ mod tests {
     #[test]
     fn restart_drops_run_device_leases_without_retiring_them() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp/leases-load-device");
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir).unwrap();
+        drop(fs::remove_dir_all(&dir));
+        fs::create_dir_all(&dir).unwrap();
         let dev = concat!(
             r#""device":{"udid":"00000000-0000000000000001","name":"Test iPhone","#,
             r#""device":"iPhone 13 Pro","runtime":"iOS 27.0"}"#
@@ -871,7 +910,7 @@ mod tests {
             dev = dev,
             held = held
         );
-        std::fs::write(dir.join("leases.json"), leases).unwrap();
+        fs::write(dir.join("leases.json"), leases).unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let ls = Leases::load(&dir, tx);
         // Unchanged but for `slim`, which a device always shows now (null: stock).

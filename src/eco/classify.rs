@@ -1,5 +1,6 @@
 use super::{Level, Source};
 use serde_json::{Value, json};
+use std::time::Duration;
 
 /// `line` without ANSI colour codes, wherever they are: forced-colour pytest prints `FAILED\x1b[0m
 /// tests/…`, and `CARGO_TERM_COLOR=always` colours `Blocking`.
@@ -8,7 +9,7 @@ pub(super) fn plain(line: &str) -> String {
     while let Some((before, code)) = rest.split_once("\x1b[") {
         plain.push_str(before);
         rest = code
-            .find(|c: char| ('@'..='~').contains(&c))
+            .find(|ch: char| ('@'..='~').contains(&ch))
             .and_then(|end| code.get(end.saturating_add(1)..))
             .unwrap_or_default();
     }
@@ -20,39 +21,39 @@ pub(super) fn plain(line: &str) -> String {
 pub(super) fn round_u64(x: f64) -> Option<u64> {
     // Duration's checked float conversion: a whole number of seconds converts exactly, where `as`
     // would saturate.
-    std::time::Duration::try_from_secs_f64(x.round()).ok().map(|d| d.as_secs())
+    Duration::try_from_secs_f64(x.round()).ok().map(|dur| dur.as_secs())
 }
 
 /// Whether `line` says the tool waits on (or, for xcodebuild, failed on) a lock another build
 /// holds: cargo's build directory or package cache, yarn 1's `--mutex`, xcodebuild's build
 /// database. npm 10 and pnpm 10 print no such line.
 pub(crate) fn waits_for_lock(line: &str) -> bool {
-    let p = plain(line);
-    let l = p.trim_start();
-    l.starts_with("Blocking waiting for file lock on ")
+    let plain_text = plain(line);
+    let text = plain_text.trim_start();
+    text.starts_with("Blocking waiting for file lock on ")
         // From yarn 1.22's source (`waitingInstance`), not seen live.
-        || l.contains("Waiting for the other yarn instance to finish")
+        || text.contains("Waiting for the other yarn instance to finish")
         // From memory, unverified: `error: unable to attach DB: error: accessing build database
         // "…/build.db": database is locked …`
-        || (l.contains("build database") && l.contains("database is locked"))
+        || (text.contains("build database") && text.contains("database is locked"))
 }
 
 /// Whether `line` reports a failed test, from any runner a task may run; anchored to the line start
 /// (past indentation and colour codes), so dev-server output that merely mentions a failure stays
 /// safe.
 pub(super) fn test_failed(line: &str) -> bool {
-    let p = plain(line);
-    let l = p.trim();
+    let plain_text = plain(line);
+    let text = plain_text.trim();
     // jest `✕`, vitest `×` and their `FAIL ` file lines and xcodebuild's `** TEST FAILED **` are
     // from memory or the brief, unverified here; node:test, libtest, pytest, go test and xcodebuild
     // 27's test-without-building lines were captured: Swift Testing prints `✘` for an iOS simulator
     // and SF Symbols' private-use `􀢄` for macOS.
     let starts = [
         "not ok ",
-        "✕ ",
-        "× ",
-        "✘ ",
-        "􀢄 ",
+        "\u{2715} ",
+        "\u{d7} ",
+        "\u{2718} ",
+        "\u{100884} ",
         "FAIL ",
         "FAIL\t",
         "--- FAIL:",
@@ -63,25 +64,25 @@ pub(super) fn test_failed(line: &str) -> bool {
     ];
     // pytest's summary: `==== 1 failed, 2 passed in 0.12s ====`.
     let pytest = || {
-        l.starts_with('=')
-            && l.trim_matches(|c| c == '=' || c == ' ').split(", ").any(|part| {
+        text.starts_with('=')
+            && text.trim_matches(|ch| ch == '=' || ch == ' ').split(", ").any(|part| {
                 part.split_once(' ').is_some_and(|(n, w)| {
                     n.parse::<u32>().is_ok() && w.split(' ').next() == Some("failed")
                 })
             })
     };
-    starts.iter().any(|s| l.starts_with(s))
-        || l == "FAIL"
-        || (l.starts_with("test ") && l.ends_with(" ... FAILED"))
-        || (l.starts_with("Test Case '") && l.contains("' failed"))
+    starts.iter().any(|start| text.starts_with(start))
+        || text == "FAIL"
+        || (text.starts_with("test ") && text.ends_with(" ... FAILED"))
+        || (text.starts_with("Test Case '") && text.contains("' failed"))
         || pytest()
 }
 
 /// xcodebuild's `** BUILD FAILED **`, `** TEST BUILD FAILED **`, `** TEST FAILED **` (past
 /// indentation): a build can fail with no other error line.
 pub(crate) fn failed_banner(line: &str) -> bool {
-    let l = line.trim();
-    l.starts_with("** ") && l.ends_with(" FAILED **")
+    let text = line.trim();
+    text.starts_with("** ") && text.ends_with(" FAILED **")
 }
 
 /// The build problem a log record reports, as `{"kind": "error"|"warning"|"lint", "rule", "path",
@@ -91,27 +92,29 @@ pub(crate) fn failed_banner(line: &str) -> bool {
 /// tuist's `[!]`/`[x]`, rustc's rendered `warning: …` with its `--> path:line:col`, tsc's
 /// `path(line,col): error TS…` and `path:line:col - error TS…`. None for anything without a file.
 pub(crate) fn diagnostic(record: &str) -> Option<Value> {
-    let p = plain(record);
-    let first = p.lines().next()?.trim();
-    let (kind, path, line, col, message) =
-        if let Some(at) = p.lines().find_map(|l| l.trim_start().strip_prefix("--> ")) {
-            // rustc: `error[E0425]: …` on the first line.
-            let (kind, msg) = first.split_once(": ")?;
-            let (path, line, col, _) = place(at.trim())?;
-            (kind.split('[').next()?, path, line, col, msg)
-        } else if let Some((tag, r)) = first
-            .strip_prefix("[!] ")
-            .map(|r| ("warning", r))
-            .or_else(|| first.strip_prefix("[x] ").map(|r| ("error", r)))
-        {
-            let (path, line, col, msg) = place(r.trim_start())?;
-            (tag, path, line, col, msg)
-        } else {
-            let (path, line, col, rest) = place(first).or_else(|| tsc_place(first))?;
-            let (kind, msg) = rest.split_once(": ")?;
-            // tsc: `error TS2322`.
-            (kind.split(' ').next()?, path, line, col, msg)
-        };
+    let plain_text = plain(record);
+    let first = plain_text.lines().next()?.trim();
+    let (kind, path, line, col, message) = if let Some(at) = plain_text
+        .lines()
+        .find_map(|text_line| text_line.trim_start().strip_prefix("--> "))
+    {
+        // rustc: `error[E0425]: …` on the first line.
+        let (kind, msg) = first.split_once(": ")?;
+        let (path, line, col, _) = place(at.trim())?;
+        (kind.split('[').next()?, path, line, col, msg)
+    } else if let Some((tag, rest)) = first
+        .strip_prefix("[!] ")
+        .map(|rest| ("warning", rest))
+        .or_else(|| first.strip_prefix("[x] ").map(|rest| ("error", rest)))
+    {
+        let (path, line, col, msg) = place(rest.trim_start())?;
+        (tag, path, line, col, msg)
+    } else {
+        let (path, line, col, rest) = place(first).or_else(|| tsc_place(first))?;
+        let (kind, msg) = rest.split_once(": ")?;
+        // tsc: `error TS2322`.
+        (kind.split(' ').next()?, path, line, col, msg)
+    };
     if !matches!(kind, "warning" | "error")
         || path.is_empty()
         || path.starts_with("macro expansion")
@@ -120,62 +123,64 @@ pub(crate) fn diagnostic(record: &str) -> Option<Value> {
     }
     // A rule is an identifier in parentheses: `(empty_string)` at the end, or SwiftFormat's
     // `(emptyBraces)` up front.
-    let ident = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let ident = |word: &str| {
+        !word.is_empty() && word.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    };
     let tail = message
         .trim_end()
         .strip_suffix(')')
-        .and_then(|m| m.rsplit_once('('))
-        .map(|(_, r)| r)
-        .filter(|r| ident(r));
+        .and_then(|body| body.rsplit_once('('))
+        .map(|(_, rule)| rule)
+        .filter(|rule| ident(rule));
     let head = message
         .strip_prefix('(')
-        .and_then(|m| m.split_once(')'))
-        .map(|(r, _)| r)
-        .filter(|r| ident(r));
+        .and_then(|body| body.split_once(')'))
+        .map(|(rule, _)| rule)
+        .filter(|rule| ident(rule));
     // Swift's diagnostic group, `… constant [#VariableNeverMutated]`, names the warning's rule;
     // still a warning, not lint.
     let group = message
         .trim_end()
         .strip_suffix(']')
-        .and_then(|m| m.rsplit_once(" [#"))
-        .filter(|(_, g)| ident(g));
+        .and_then(|body| body.rsplit_once(" [#"))
+        .filter(|(_, name)| ident(name));
     let is_lint = message.contains(" Violation: ") || head.is_some();
-    let (rule, message) = match group {
-        Some((m, g)) => (Some(g), m),
+    let (rule, body) = match group {
+        Some((text, name)) => (Some(name), text),
         None if message.contains(" Violation: ") => (tail, message),
         None => (head, message),
     };
     Some(json!({
         "kind": if is_lint { "lint" } else { kind }, "rule": rule, "path": path, "line": line,
-        "col": col, "message": message.trim()
+        "col": col, "message": body.trim()
     }))
 }
 
-/// `<path>:<line>:<col>` at the start of `s`, and what follows it (after `: ` or ` - `, or
+/// `<path>:<line>:<col>` at the start of `text`, and what follows it (after `: ` or ` - `, or
 /// nothing).
-pub(super) fn place(s: &str) -> Option<(&str, u64, u64, &str)> {
-    fn num(s: &str) -> Option<(u64, &str)> {
-        let n = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
-        let (digits, rest) = s.split_at_checked(n)?;
+pub(super) fn place(text: &str) -> Option<(&str, u64, u64, &str)> {
+    fn num(text: &str) -> Option<(u64, &str)> {
+        let n = text.find(|ch: char| !ch.is_ascii_digit()).unwrap_or(text.len());
+        let (digits, rest) = text.split_at_checked(n)?;
         Some((digits.parse().ok()?, rest))
     }
-    s.match_indices(':').find_map(|(i, _)| {
-        let (path, rest) = s.split_at_checked(i)?;
-        let (line, r) = num(rest.get(1..)?)?;
-        let (col, r) = num(r.strip_prefix(':')?)?;
-        let after = if r.is_empty() {
+    text.match_indices(':').find_map(|(i, _)| {
+        let (path, rest) = text.split_at_checked(i)?;
+        let (line, after_line) = num(rest.get(1..)?)?;
+        let (col, after_col) = num(after_line.strip_prefix(':')?)?;
+        let after = if after_col.is_empty() {
             Some("")
         } else {
-            r.strip_prefix(": ").or_else(|| r.strip_prefix(" - "))
+            after_col.strip_prefix(": ").or_else(|| after_col.strip_prefix(" - "))
         };
         Some((path, line, col, after?))
     })
 }
 
 /// tsc's `<path>(<line>,<col>): …`.
-fn tsc_place(s: &str) -> Option<(&str, u64, u64, &str)> {
-    let (path, r) = s.split_once('(')?;
-    let (at, rest) = r.split_once("): ")?;
+fn tsc_place(text: &str) -> Option<(&str, u64, u64, &str)> {
+    let (path, after_path) = text.split_once('(')?;
+    let (at, rest) = after_path.split_once("): ")?;
     let (line, col) = at.split_once(',')?;
     Some((path, line.parse().ok()?, col.parse().ok()?, rest))
 }
@@ -183,11 +188,12 @@ fn tsc_place(s: &str) -> Option<(&str, u64, u64, &str)> {
 /// libtest's outcome line `test … ok` (`FAILED`, `ignored…`), `line` without colour codes
 /// (`plain`). Anchored like `test_failed`; the run summary reports none.
 pub(super) fn libtest_outcome(line: &str) -> Option<&'static str> {
-    let (_, outcome) = line.trim().strip_prefix("test ").and_then(|r| r.rsplit_once(" ... "))?;
+    let (_, outcome) =
+        line.trim().strip_prefix("test ").and_then(|rest| rest.rsplit_once(" ... "))?;
     match outcome {
         "ok" => Some("passed"),
         "FAILED" => Some("failed"),
-        o if o.starts_with("ignored") => Some("skipped"),
+        skipped if skipped.starts_with("ignored") => Some("skipped"),
         _ => None,
     }
 }
@@ -197,26 +203,35 @@ pub(super) fn libtest_outcome(line: &str) -> Option<&'static str> {
 /// prints them). Anchored like `test_failed`; suite and run summaries, and Swift Testing's
 /// `recorded an issue`, report none.
 pub(super) fn xctest_outcome(line: &str) -> Option<&'static str> {
-    let p = plain(line);
-    let l = p.trim();
+    let plain_text = plain(line);
+    let text = plain_text.trim();
     let words = [
         ("' passed (", "passed"),
         ("' failed (", "failed"),
         ("' skipped (", "skipped"),
     ];
-    if l.starts_with("Test Case '") {
-        return words.iter().find(|(w, _)| l.contains(w)).map(|(_, o)| *o);
+    if text.starts_with("Test Case '") {
+        return words.iter().find(|(w, _)| text.contains(w)).map(|(_, outcome)| *outcome);
     }
-    let marked = ["✔ ", "✘ ", "➜ ", "􁁛 ", "􀢄 ", "􀙟 "].iter().find_map(|m| l.strip_prefix(m))?;
+    let marked = [
+        "\u{2714} ",
+        "\u{2718} ",
+        "\u{279c} ",
+        "\u{10105b} ",
+        "\u{100884} ",
+        "\u{10065f} ",
+    ]
+    .iter()
+    .find_map(|mark| text.strip_prefix(mark))?;
     let rest = marked
         .trim_start()
         .strip_prefix("Test ")
-        .filter(|r| !r.starts_with("run with "))?;
+        .filter(|rest| !rest.starts_with("run with "))?;
     let skipped = rest.ends_with(" skipped.") || rest.contains(" skipped: \"");
     [(" passed after ", "passed"), (" failed after ", "failed")]
         .iter()
         .find(|(w, _)| rest.contains(w))
-        .map(|(_, o)| *o)
+        .map(|(_, outcome)| *outcome)
         .or_else(|| skipped.then_some("skipped"))
 }
 
@@ -225,12 +240,12 @@ pub(super) fn xctest_outcome(line: &str) -> Option<&'static str> {
 /// goes, a suite's own line counts as a test too (node:test prints it after its subtests');
 /// `tap_tests` drops it from the results.
 pub(super) fn tap_outcome(line: &str) -> Option<&'static str> {
-    let l = line.trim();
-    let (failed, rest) = match l.strip_prefix("not ok ") {
-        Some(r) => (true, r),
-        None => (false, l.strip_prefix("ok ")?),
+    let text = line.trim();
+    let (failed, body) = match text.strip_prefix("not ok ") {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix("ok ")?),
     };
-    let (n, rest) = rest.split_at(rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len()));
+    let (n, rest) = body.split_at(body.find(|ch: char| !ch.is_ascii_digit()).unwrap_or(body.len()));
     if n.is_empty() || !(rest.is_empty() || rest.starts_with(" - ") || rest.starts_with(" #")) {
         return None;
     }
@@ -249,15 +264,16 @@ pub(super) fn tap_outcome(line: &str) -> Option<&'static str> {
 /// Clang's caret lines are left out: seen only in an app's run-time Metal output, and a caret
 /// follows its code line, so it couldn't join the header anyway.
 pub(super) fn swift_continues(line: &str) -> bool {
-    let p = plain(line);
-    let t = p.trim_start();
-    let indented = t.len() < p.len();
-    let numbered = t
+    let plain_text = plain(line);
+    let text = plain_text.trim_start();
+    let indented = text.len() < plain_text.len();
+    let numbered = text
         .split_once(" |")
-        .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-    let marker = indented && (t.starts_with('|') || t.starts_with("+---") || t.trim_end() == ":");
-    let note = !indented && place(t).is_some_and(|(_, _, _, rest)| rest.starts_with("note: "));
-    numbered || marker || t.starts_with("`- ") || note
+        .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|byte| byte.is_ascii_digit()));
+    let marker =
+        indented && (text.starts_with('|') || text.starts_with("+---") || text.trim_end() == ":");
+    let note = !indented && place(text).is_some_and(|(_, _, _, rest)| rest.starts_with("note: "));
+    numbered || marker || text.starts_with("`- ") || note
 }
 
 /// Whether `line` is part of the rustc diagnostic above it in rustc's human-readable form (a task's
@@ -266,47 +282,61 @@ pub(super) fn swift_continues(line: &str) -> bool {
 /// swiftc's shapes too (`swift_continues`). An unindented `note: …` starts a record: rustc's
 /// sub-notes look like xcodebuild's standalone `note: Removed stale file …`, far more common.
 pub(super) fn rustc_continues(line: &str) -> bool {
-    let p = plain(line);
-    let t = p.trim_start();
-    let indented = t.len() < p.len();
-    let sub = ["--> ", "= note: ", "= help: ", "= warning: "].iter().any(|s| t.starts_with(s));
-    (indented && sub) || p.trim_end() == "..."
+    let plain_text = plain(line);
+    let text = plain_text.trim_start();
+    let indented = text.len() < plain_text.len();
+    let sub = ["--> ", "= note: ", "= help: ", "= warning: "]
+        .iter()
+        .any(|prefix| text.starts_with(prefix));
+    (indented && sub) || plain_text.trim_end() == "..."
 }
 
 // ponytail: regex heuristic, replace with per-adapter parsers when it misclassifies
 pub(super) fn heuristic(src: Source, line: &str) -> Level {
-    let l = line.to_lowercase();
+    let lower = line.to_lowercase();
     // Progress lines of passing tests (seen from xcodebuild 27): Swift Testing's (the private-use
     // ones on macOS) and XCTest's `Test Case '…' started.`/`passed (…)` and `Test Suite '…' started
     // at`/`passed at`. A passing test named "… error …" mustn't read as a failure; nor a libtest or
     // TAP one (`test validation_error::x ... ok`, node:test's `# Subtest: …` before it).
-    let p = plain(line);
+    let plain_text = plain(line);
     let progress = || {
-        let trimmed = p.trim_start();
+        let trimmed = plain_text.trim_start();
         let xctest = (trimmed.starts_with("Test Case '") || trimmed.starts_with("Test Suite '"))
             && (trimmed.contains("' started") || trimmed.contains("' passed"));
-        let passed = libtest_outcome(&p).or_else(|| tap_outcome(&p)).is_some_and(|o| o != "failed");
-        let skipped = ["➜", "􀙟"].iter().any(|m| {
+        let passed = libtest_outcome(&plain_text)
+            .or_else(|| tap_outcome(&plain_text))
+            .is_some_and(|outcome| outcome != "failed");
+        let skipped = ["\u{279c}", "\u{10065f}"].iter().any(|mark| {
             trimmed
-                .strip_prefix(m)
-                .is_some_and(|r| r.starts_with(' ') && r.trim_start().starts_with("Test "))
+                .strip_prefix(mark)
+                .is_some_and(|rest| rest.starts_with(' ') && rest.trim_start().starts_with("Test "))
         });
         xctest
             || passed
             || skipped
-            || ["✔ ", "◇ ", "↳ ", "􁁛 ", "􀟈 ", "􀄵 ", "# Subtest: "]
-                .iter()
-                .any(|m| trimmed.starts_with(m))
+            || [
+                "\u{2714} ",
+                "\u{25c7} ",
+                "\u{21b3} ",
+                "\u{10105b} ",
+                "\u{1007c8} ",
+                "\u{100135} ",
+                "# Subtest: ",
+            ]
+            .iter()
+            .any(|mark| trimmed.starts_with(mark))
     };
-    if waits_for_lock(line) || p.trim_start().starts_with("[!] ") {
+    if waits_for_lock(line) || plain_text.trim_start().starts_with("[!] ") {
         Level::Warn
     } else if test_failed(line) {
         Level::Error
-    } else if progress() || (src == Source::Stderr && (cargo_status(&p) || swiftpm_status(&p))) {
+    } else if progress()
+        || (src == Source::Stderr && (cargo_status(&plain_text) || swiftpm_status(&plain_text)))
+    {
         Level::Info
-    } else if crash_line(&p) || failed_banner(&p) || error_word(line) {
+    } else if crash_line(&plain_text) || failed_banner(&plain_text) || error_word(line) {
         Level::Error
-    } else if l.contains("warn") || src == Source::Stderr {
+    } else if lower.contains("warn") || src == Source::Stderr {
         Level::Warn
     } else {
         Level::Info
@@ -320,23 +350,25 @@ pub(super) fn heuristic(src: Source, line: &str) -> Level {
 /// tokens with a `/` (paths, URLs) are skipped, and so is a bare word that `::`, `.` or `+` joins
 /// to another: a name (`crate::error::Kind`, `self.error`, `Error+Extensions.swift`).
 fn error_word(line: &str) -> bool {
-    let in_word = |c: char| c.is_alphanumeric() || c == '_';
+    let in_word = |ch: char| ch.is_alphanumeric() || ch == '_';
     let joins = ["::", ".", "+"];
-    line.split_whitespace().filter(|t| !t.contains('/')).any(|tok| {
-        let tok = tok.to_lowercase();
+    line.split_whitespace().filter(|word| !word.contains('/')).any(|tok| {
+        let lower = tok.to_lowercase();
         let mut at = 0;
-        while let Some(start) =
-            tok.get(at..).and_then(|t| t.find(in_word)).map(|i| at.saturating_add(i))
-            && let Some((before, rest)) = tok.split_at_checked(start)
+        while let Some(start) = lower
+            .get(at..)
+            .and_then(|tail| tail.find(in_word))
+            .map(|i| at.saturating_add(i))
+            && let Some((before, rest)) = lower.split_at_checked(start)
         {
-            let len = rest.find(|c| !in_word(c)).unwrap_or(rest.len());
+            let len = rest.find(|ch| !in_word(ch)).unwrap_or(rest.len());
             let end = start.saturating_add(len);
             let Some((word, after)) = rest.split_at_checked(len) else {
                 break;
             };
             let named = joins.iter().any(|j| {
-                after.strip_prefix(j).is_some_and(|r| r.starts_with(in_word))
-                    || before.strip_suffix(j).is_some_and(|b| b.ends_with(in_word))
+                after.strip_prefix(j).is_some_and(|tail| tail.starts_with(in_word))
+                    || before.strip_suffix(j).is_some_and(|head| head.ends_with(in_word))
             });
             if (matches!(word, "error" | "errors" | "fatal" | "panic" | "panicked") && !named)
                 || (word.ends_with("error") && after.starts_with(':') && !after.starts_with("::"))
@@ -409,18 +441,20 @@ pub(super) fn cargo_status(line: &str) -> bool {
 /// `Fetching https://…` (`Resolving`, `Computing version for`, …); the dependency lines are from
 /// memory, unverified here.
 fn swiftpm_status(line: &str) -> bool {
-    let l = line.trim();
-    let number = |s: &str| !s.trim().is_empty() && s.trim().bytes().all(|b| b.is_ascii_digit());
-    let step = l
+    let text = line.trim();
+    let number = |word: &str| {
+        !word.trim().is_empty() && word.trim().bytes().all(|byte| byte.is_ascii_digit())
+    };
+    let step = text
         .strip_prefix('[')
-        .and_then(|r| r.split_once(']'))
-        .and_then(|(s, rest)| Some((s.split_once('/')?, rest)));
-    let step = step.is_some_and(|((n, m), rest)| {
-        number(n) && number(m) && !error_word(rest) && !rest.to_lowercase().contains("warning:")
+        .and_then(|rest| rest.split_once(']'))
+        .and_then(|(counts, rest)| Some((counts.split_once('/')?, rest)));
+    let is_step = step.is_some_and(|((n, total), rest)| {
+        number(n) && number(total) && !error_word(rest) && !rest.to_lowercase().contains("warning:")
     });
     let builds = ["Building for ", "Build complete!", "Build of product '"]
         .iter()
-        .any(|s| l.starts_with(s));
+        .any(|prefix| text.starts_with(prefix));
     let verbs = [
         "Fetching ",
         "Fetched ",
@@ -432,10 +466,12 @@ fn swiftpm_status(line: &str) -> bool {
         "Creating working copy for ",
         "Working copy of ",
     ];
-    let package = verbs.iter().find_map(|v| l.strip_prefix(v)).is_some_and(|r| {
-        ["https://", "http://", "ssh://", "git@"].iter().any(|s| r.starts_with(s))
+    let package = verbs.iter().find_map(|verb| text.strip_prefix(verb)).is_some_and(|rest| {
+        ["https://", "http://", "ssh://", "git@"]
+            .iter()
+            .any(|scheme| rest.starts_with(scheme))
     });
-    step || builds || package || l == "[Planning deferred tasks]"
+    is_step || builds || package || text == "[Planning deferred tasks]"
 }
 
 /// Whether an app's own stderr `line` says the process is crashing: the Swift runtime's
@@ -444,19 +480,19 @@ fn swiftpm_status(line: &str) -> bool {
 /// `thread 'main' (12) panicked at …`; or a crashing compiler's (swift-frontend's, clang's) `Stack
 /// dump:` and `PLEASE submit a bug report to …`.
 pub(super) fn crash_line(line: &str) -> bool {
-    let l = line.trim();
+    let text = line.trim();
     [
         "Fatal error: ",
         "Precondition failed: ",
         "Assertion failed: ",
     ]
     .iter()
-    .any(|m| l.starts_with(m) || l.contains(&format!(": {m}")))
-        || l.starts_with("*** Terminating app due to uncaught exception")
-        || l.starts_with("libc++abi: terminating")
-        || panicked(l)
-        || l == "Stack dump:"
-        || l.starts_with("PLEASE submit a bug report")
+    .any(|marker| text.starts_with(marker) || text.contains(&format!(": {marker}")))
+        || text.starts_with("*** Terminating app due to uncaught exception")
+        || text.starts_with("libc++abi: terminating")
+        || panicked(text)
+        || text == "Stack dump:"
+        || text.starts_with("PLEASE submit a bug report")
 }
 
 /// Rust's panic header, `thread 'main' panicked at src/x.rs:3:5:` (`thread 'main' (12) …` since
@@ -464,19 +500,20 @@ pub(super) fn crash_line(line: &str) -> bool {
 pub(super) fn panicked(line: &str) -> bool {
     line.trim_start()
         .strip_prefix("thread '")
-        .is_some_and(|r| r.contains(" panicked at "))
+        .is_some_and(|rest| rest.contains(" panicked at "))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::group;
     use crate::eco::{Cargo, Ecosystem as _, Node, Task, Xcode, XcodeTool};
 
     const NOT_ERRORS: [(Source, &str); 11] = [
         (
             Source::Stderr,
             "2026-10-29 15:58:16.192767+0100 Demo_Dev[41709:12033784] [connection] \
-            nw_endpoint_flow_failed_with_error [C5.1.1.1 …]",
+            nw_endpoint_flow_failed_with_error [C5.1.1.1 \u{2026}]",
         ),
         (Source::Stdout, "/x/UI/Scenes/Error/ErrorView.swift"),
         // A file, a module path or a member named after errors (`swift build`; a passing cargo
@@ -488,7 +525,7 @@ mod tests {
         (Source::Stdout, "test error::tests::slow ... ignored"),
         (Source::Stdout, "ok 3 - maps a decode error to the empty feed"),
         (Source::Stdout, "# Subtest: handles an error"),
-        (Source::Stdout, "􀙟  Test \"handles an error\" skipped."),
+        (Source::Stdout, "\u{10065f}  Test \"handles an error\" skipped."),
         (Source::Stdout, "loaded crate::error::Kind from self.error"),
     ];
 
@@ -526,26 +563,26 @@ mod tests {
 
     #[test]
     fn the_heuristic_reads_error_words_not_substrings() {
-        for (src, l) in NOT_ERRORS {
-            assert_ne!(heuristic(src, l), Level::Error, "{l}");
+        for (src, line) in NOT_ERRORS {
+            assert_ne!(heuristic(src, line), Level::Error, "{line}");
         }
         assert_eq!(
             heuristic(Source::Stdout, "test validation_error::rejects_empty ... ok"),
             Level::Info,
             "a passing test"
         );
-        for l in ERROR_WORDS.iter().chain(&CRASHES).chain(&QUALIFIED_ERRORS) {
-            assert_eq!(heuristic(Source::Stdout, l), Level::Error, "{l}");
+        for line in ERROR_WORDS.iter().chain(&CRASHES).chain(&QUALIFIED_ERRORS) {
+            assert_eq!(heuristic(Source::Stdout, line), Level::Error, "{line}");
         }
         assert_eq!(heuristic(Source::Stdout, "[!] careful"), Level::Warn);
         // A wrapped cargo's (`sh -c 'cargo build'`, `mise run build`) status lines, named after
         // errors too.
-        for l in [
+        for line in [
             "   Compiling error-chain v0.12.4",
             "    Checking thiserror v2.0.12",
             "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.20s",
         ] {
-            assert_eq!(heuristic(Source::Stderr, l), Level::Info, "{l}");
+            assert_eq!(heuristic(Source::Stderr, line), Level::Info, "{line}");
         }
         // `swift test`'s (Swift 6.4, piped); SwiftPM's dependency lines from memory, unverified.
         let swiftpm = [
@@ -559,8 +596,8 @@ mod tests {
             "Computing version for https://github.com/apple/swift-argument-parser",
             "Resolving https://github.com/apple/swift-argument-parser at 1.5.0",
         ];
-        for l in swiftpm {
-            assert_eq!(heuristic(Source::Stderr, l), Level::Info, "{l}");
+        for line in swiftpm {
+            assert_eq!(heuristic(Source::Stderr, line), Level::Info, "{line}");
         }
         assert_eq!(
             heuristic(
@@ -588,16 +625,16 @@ mod tests {
             Level::Warn,
             "a step's diagnostic"
         );
-        let records = crate::daemon::group(
+        let records = group(
             &[
                 "[3/9] Compiling x.swift",
                 "/x/x.swift:3:9: error: cannot find 'y' in scope",
             ],
-            |h, l| Task.continues(h, l),
+            |head, line| Task.continues(head, line),
         );
         let levels: Vec<_> = records
             .iter()
-            .map(|r| Task.classify(Source::Stderr, r.lines().next().unwrap()).0)
+            .map(|record| Task.classify(Source::Stderr, record.lines().next().unwrap()).0)
             .collect();
         assert_eq!(
             levels,
@@ -606,7 +643,7 @@ mod tests {
         );
         assert_eq!(heuristic(Source::Stderr, "Updating the index"), Level::Warn, "not a package's");
         assert_eq!(
-            heuristic(Source::Stderr, "  ➜  Local:   http://localhost:5173/"),
+            heuristic(Source::Stderr, "  \u{279c}  Local:   http://localhost:5173/"),
             Level::Warn,
             "vite's, no skipped test"
         );
@@ -682,7 +719,7 @@ mod tests {
             "   Compiling items v0.26.1 (/x/crates/items)",
             "note: Removed stale file '/x/build'",
         ];
-        let recs = crate::daemon::group(&rustc, |h, l| Task.continues(h, l));
+        let recs = group(&rustc, |head, line| Task.continues(head, line));
         assert_eq!(recs.len(), 4, "{recs:#?}");
         assert_eq!(recs[0].lines().count(), 11, "the whole block, its trailing blank trimmed");
         assert!(
@@ -708,17 +745,21 @@ mod tests {
         "2026-10-29 16:04:10.946737+0100 Demo_Dev[41709:12037739] [system] INFO: nav",
     ];
 
-    fn is(l: &str, kind: &str, path: &str, line: u64, col: u64, rule: Option<&str>) {
-        let d = diagnostic(l).map(|v| {
+    fn is(text: &str, kind: &str, path: &str, line: u64, col: u64, rule: Option<&str>) {
+        let parsed = diagnostic(text).map(|value| {
             (
-                v["kind"].as_str().unwrap().to_owned(),
-                v["path"].as_str().unwrap().to_owned(),
-                v["line"].as_u64().unwrap(),
-                v["col"].as_u64().unwrap(),
-                v["rule"].as_str().map(String::from),
+                value["kind"].as_str().unwrap().to_owned(),
+                value["path"].as_str().unwrap().to_owned(),
+                value["line"].as_u64().unwrap(),
+                value["col"].as_u64().unwrap(),
+                value["rule"].as_str().map(String::from),
             )
         });
-        assert_eq!(d, Some((kind.into(), path.into(), line, col, rule.map(String::from))), "{l}");
+        assert_eq!(
+            parsed,
+            Some((kind.into(), path.into(), line, col, rule.map(String::from))),
+            "{text}"
+        );
     }
 
     #[test]
@@ -777,7 +818,7 @@ mod tests {
         );
         is(
             "[!]  /x/SpeechService.swift:132:20: Todo Violation: TODOs should be resolved \
-            (Propagate error in…)",
+            (Propagate error in\u{2026})",
             "lint",
             "/x/SpeechService.swift",
             132,
@@ -815,7 +856,7 @@ mod tests {
 
     #[test]
     fn failed_tests_are_errors_and_lock_waits_warnings() {
-        let level = |l: &str| heuristic(Source::Stdout, l);
+        let level = |line: &str| heuristic(Source::Stdout, line);
         // Captured: node 22 `node --test` piped, libtest, pytest 9 (plain and --color=yes), go
         // 1.27.
         let captured = [
@@ -835,21 +876,21 @@ mod tests {
             "FAIL",
             // xcodebuild 27 test-without-building, macOS destination (more in
             // xcodebuild-test-fail.txt).
-            "􀢄 Test failsSwiftTesting() recorded an issue at SumTests.swift:6:34: Expectation \
-            failed: Sum.add(1, 2) == 4",
+            "\u{100884} Test failsSwiftTesting() recorded an issue at SumTests.swift:6:34: \
+            Expectation failed: Sum.add(1, 2) == 4",
             "** TEST EXECUTE FAILED **",
         ];
         // From the brief or memory: jest, vitest, xcodebuild's `test` action.
         let recalled = [
-            "  ✕ adds (3 ms)",
-            " × src/sum.test.ts > adds",
+            "  \u{2715} adds (3 ms)",
+            " \u{d7} src/sum.test.ts > adds",
             " FAIL  src/sum.test.ts > adds",
             "** TEST FAILED **",
         ];
-        for l in captured.iter().chain(&recalled) {
-            assert_eq!(level(l), Level::Error, "{l:?}");
+        for line in captured.iter().chain(&recalled) {
+            assert_eq!(level(line), Level::Error, "{line:?}");
         }
-        for l in [
+        for line in [
             "ok 1 - passes",
             "test good ... ok",
             "==== 2 passed in 0.01s ====",
@@ -857,7 +898,7 @@ mod tests {
             "--- PASS: TestGood (0.00s)",
             "Failover to replica",
         ] {
-            assert_eq!(level(l), Level::Info, "{l:?}");
+            assert_eq!(level(line), Level::Info, "{line:?}");
         }
         let locks = [
             "    Blocking waiting for file lock on build directory",
@@ -871,8 +912,8 @@ mod tests {
                 filesystem location."
             ),
         ];
-        for l in locks {
-            assert_eq!(heuristic(Source::Stderr, l), Level::Warn, "{l:?}");
+        for line in locks {
+            assert_eq!(heuristic(Source::Stderr, line), Level::Warn, "{line:?}");
         }
         assert_eq!(Xcode.classify(Source::Build, locks[3]).0, Level::Warn);
         assert!(

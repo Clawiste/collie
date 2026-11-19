@@ -1,31 +1,42 @@
 use super::history::{HISTORY, read_history};
 use super::results::count;
-use super::{At as _, D, Stage, now_ms};
+use super::{At as _, Shared, Stage, now_ms};
 use crate::eco::{self, Ecosystem, Level, Source};
 use crate::logs::{self, LogFile, Record};
 use serde_json::json;
+use std::io;
+use std::iter;
+use std::mem;
 use std::sync::Mutex;
+use std::sync::PoisonError;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, BufReader};
+use tokio::time;
 
-pub(super) fn emit(d: &D, id: &str, log: &Mutex<LogFile>, rec: Record) {
-    let off = log.lock().unwrap_or_else(std::sync::PoisonError::into_inner).append(&rec);
-    let mut v = match serde_json::to_value(rec) {
-        Ok(v) => v,
-        Err(e) => {
-            elog!("collie: not sending a record of {id}: {e}");
+pub(super) fn emit(daemon: &Shared, id: &str, log: &Mutex<LogFile>, rec: Record) {
+    let off = log.lock().unwrap_or_else(PoisonError::into_inner).append(&rec);
+    let mut value = match serde_json::to_value(rec) {
+        Ok(value) => value,
+        Err(err) => {
+            elog!("collie: not sending a record of {id}: {err}");
             return;
         }
     };
-    *v.at_mut("process") = id.into();
-    *v.at_mut("cursor") = logs::cursor(id, off).into();
-    drop(d.tx.send(json!({"event": "log", "data": v})));
+    *value.at_mut("process") = id.into();
+    *value.at_mut("cursor") = logs::cursor(id, off).into();
+    drop(daemon.tx.send(json!({"event": "log", "data": value})));
 }
 
 /// Logs collie's own `line` about process `id` at `level`, on its stderr.
-pub(super) fn emit_line(d: &D, id: &str, log: &Mutex<LogFile>, level: Level, line: String) {
+pub(super) fn emit_line(
+    daemon: &Shared,
+    id: &str,
+    log: &Mutex<LogFile>,
+    level: Level,
+    line: String,
+) {
     emit(
-        d,
+        daemon,
         id,
         log,
         Record {
@@ -37,14 +48,14 @@ pub(super) fn emit_line(d: &D, id: &str, log: &Mutex<LogFile>, level: Level, lin
     );
 }
 
-/// Where a process's output goes: process `id` in `d`, its log, and the adapter that reads its
+/// Where a process's output goes: process `id` in `daemon`, its log, and the adapter that reads its
 /// lines.
 #[derive(Clone, Copy)]
 pub(super) struct Sink<'run> {
-    pub(super) d: &'run D,
+    pub(super) daemon: &'run Shared,
     pub(super) id: &'run str,
     pub(super) log: &'run Mutex<LogFile>,
-    pub(super) e: &'run dyn Ecosystem,
+    pub(super) eco: &'run dyn Ecosystem,
 }
 
 /// A finished record: when its first line came, that line, and the lines that continue it.
@@ -75,8 +86,7 @@ impl Block {
             && self.head.is_some()
             && self.rest.len().saturating_add(self.blanks).saturating_add(1) < 200
         {
-            self.rest
-                .extend(std::iter::repeat_n(String::new(), std::mem::take(&mut self.blanks)));
+            self.rest.extend(iter::repeat_n(String::new(), mem::take(&mut self.blanks)));
             self.rest.push(line.into());
             return (false, None);
         }
@@ -88,7 +98,7 @@ impl Block {
     /// The record so far, if any, without trailing blank lines.
     fn take(&mut self) -> Option<Finished> {
         self.blanks = 0;
-        self.head.take().map(|(ts, head)| (ts, head, std::mem::take(&mut self.rest)))
+        self.head.take().map(|(ts, head)| (ts, head, mem::take(&mut self.rest)))
     }
 }
 
@@ -96,34 +106,46 @@ impl Block {
 /// timing).
 #[cfg(test)]
 pub(crate) fn group(lines: &[&str], continues: impl Fn(&str, &str) -> bool) -> Vec<String> {
-    let mut b = Block::default();
-    let join = |(_, head, rest): Finished| {
-        std::iter::once(head).chain(rest).collect::<Vec<_>>().join("\n")
-    };
+    let mut block = Block::default();
+    let join =
+        |(_, head, rest): Finished| iter::once(head).chain(rest).collect::<Vec<_>>().join("\n");
     let mut out = vec![];
-    for l in lines {
-        let joins = b.head.as_ref().is_some_and(|(_, open)| continues(open, l));
-        out.extend(b.push(0, l, joins).1.map(join));
+    for line in lines {
+        let joins = block.head.as_ref().is_some_and(|(_, open)| continues(open, line));
+        out.extend(block.push(0, line, joins).1.map(join));
     }
-    out.extend(b.take().map(join));
+    out.extend(block.take().map(join));
     out
 }
 
 /// Emits a finished record, classified by its first line.
 fn emit_block(
-    d: &D,
+    daemon: &Shared,
     id: &str,
     log: &Mutex<LogFile>,
-    e: &dyn Ecosystem,
+    eco: &dyn Ecosystem,
     src: Source,
     (ts, head, rest): Finished,
 ) {
-    let (level, mut line) = e.classify(src, &head);
-    for l in rest {
+    let (level, mut line) = eco.classify(src, &head);
+    for extra in rest {
         line.push('\n');
-        line.push_str(&l);
+        line.push_str(&extra);
     }
-    emit(d, id, log, Record { ts, source: src, level, line });
+    emit(daemon, id, log, Record { ts, source: src, level, line });
+}
+
+/// Records that process `id` just put out a line and, with `blocked`, whether it waits on a lock;
+/// a change in that goes out.
+fn mark_output(daemon: &Shared, id: &str, blocked: Option<bool>) {
+    let flipped = daemon.lock().procs.iter_mut().find(|proc| proc.id == id).is_some_and(|proc| {
+        proc.output_at = Some(now_ms());
+        blocked
+            .is_some_and(|now_blocked| mem::replace(&mut proc.blocked, now_blocked) != now_blocked)
+    });
+    if flipped {
+        daemon.changed();
+    }
 }
 
 /// With `watch`, asks the adapter whether each record's first line shows the app launched, until
@@ -134,51 +156,52 @@ fn emit_block(
 /// an exec is over. Once `cut` completes it stops reading, with what it read so far logged.
 pub(super) async fn pump(
     sink: Sink<'_>,
-    r: impl AsyncRead + Unpin,
+    input: impl AsyncRead + Unpin,
     src: Source,
     mut watch: bool,
     cut: impl Future<Output = ()>,
 ) -> Option<eco::Progress> {
-    let Sink { d, id, log, e } = sink;
-    let mut r = BufReader::new(r);
-    // `read_until` keeps a line cut short in `buf`; once `cut`, `left` holds the rest `r` had read.
-    let (mut buf, mut left) = (vec![], None::<std::io::Cursor<Vec<u8>>>);
+    let Sink { daemon, id, log, eco } = sink;
+    let mut reader = BufReader::new(input);
+    // `read_until` keeps a line cut short in `buf`; once `cut`, `left` holds the rest `reader` had
+    // read.
+    let (mut buf, mut left) = (vec![], None::<io::Cursor<Vec<u8>>>);
     tokio::pin!(cut);
     let (mut counted_at, mut shown_at) = (0_u64, 0_u64);
     let mut block = Block::default();
-    let tracks =
-        src == Source::Build || d.lock().procs.iter().any(|p| p.id == id && p.kind == "exec");
+    let tracks = src == Source::Build
+        || daemon.lock().procs.iter().any(|proc| proc.id == id && proc.kind == "exec");
     let (mut progress, mut shown, mut estimate) = (None::<eco::Progress>, None, None);
     loop {
         let next = if let Some(rest) = &mut left {
-            std::io::BufRead::read_until(rest, b'\n', &mut buf)
+            io::BufRead::read_until(rest, b'\n', &mut buf)
         } else {
             tokio::select! {
-                next = r.read_until(b'\n', &mut buf) => next,
+                next = reader.read_until(b'\n', &mut buf) => next,
                 () = &mut cut => {
-                    left = Some(std::io::Cursor::new(r.buffer().to_vec()));
+                    left = Some(io::Cursor::new(reader.buffer().to_vec()));
                     continue;
                 }
-                () = tokio::time::sleep(Duration::from_millis(200)), if block.head.is_some() => {
-                    if let Some(b) = block.take() {
-                        emit_block(d, id, log, e, src, b);
+                () = time::sleep(Duration::from_millis(200)), if block.head.is_some() => {
+                    if let Some(finished) = block.take() {
+                        emit_block(daemon, id, log, eco, src, finished);
                     }
                     continue;
                 }
             }
         };
-        let l = next.ok().filter(|_| !buf.is_empty()).map(|_| std::mem::take(&mut buf));
-        let Some(l) = l else { break };
-        let raw = String::from_utf8_lossy(&l);
-        let raw = raw.trim_end_matches(['\r', '\n']);
-        let raw = if tracks {
-            let kept = e.progress(raw, &mut progress);
-            let tests_started = e.outcome(raw).is_some();
+        let chunk = next.ok().filter(|_| !buf.is_empty()).map(|_| mem::take(&mut buf));
+        let Some(bytes) = chunk else { break };
+        let raw = String::from_utf8_lossy(&bytes);
+        let trimmed = raw.trim_end_matches(['\r', '\n']);
+        let kept_line = if tracks {
+            let kept = eco.progress(trimmed, &mut progress);
+            let tests_started = eco.outcome(trimmed).is_some();
             if tests_started {
                 progress = None;
             }
             if let Some(pr) = progress.as_mut().filter(|pr| pr.unit == "steps") {
-                pr.total = *estimate.get_or_insert_with(|| last_steps(d, id));
+                pr.total = *estimate.get_or_insert_with(|| last_steps(daemon, id));
                 pr.estimated = pr.total.is_some();
             }
             let now = progress.as_ref().map(|pr| (pr.done, pr.total, pr.targets.clone()));
@@ -186,76 +209,75 @@ pub(super) async fn pump(
             // next line.
             if now != shown && (now.is_none() || now_ms() >= shown_at.saturating_add(500)) {
                 (shown, shown_at) = (now, now_ms());
-                if let Some(p) = d.lock().procs.iter_mut().find(|p| p.id == id) {
-                    p.progress = progress.as_ref().map(|pr| json!(pr));
+                if let Some(proc) = daemon.lock().procs.iter_mut().find(|proc| proc.id == id) {
+                    proc.progress = progress.as_ref().map(|pr| json!(pr));
                 }
-                d.changed();
+                daemon.changed();
             }
             kept
         } else {
-            Some(raw.into())
+            Some(trimmed.into())
         };
         // Every line read is output; only a kept one (its text as `progress` kept it) says whether
         // it waits on a lock.
-        let blocked = raw.as_deref().map(eco::waits_for_lock);
-        let flipped = d.lock().procs.iter_mut().find(|p| p.id == id).is_some_and(|p| {
-            p.output_at = Some(now_ms());
-            blocked.is_some_and(|b| std::mem::replace(&mut p.blocked, b) != b)
-        });
-        if flipped {
-            d.changed();
-        }
-        let Some(raw) = raw else { continue };
-        let raw = raw.as_ref();
-        let joins = block.head.as_ref().is_some_and(|(_, open)| e.continues(open, raw));
-        let (starts, done) = block.push(now_ms(), raw, joins);
-        if let Some(b) = done {
-            emit_block(d, id, log, e, src, b);
+        mark_output(daemon, id, kept_line.as_deref().map(eco::waits_for_lock));
+        let Some(owned_line) = kept_line else {
+            continue;
+        };
+        let line = owned_line.as_ref();
+        let joins = block.head.as_ref().is_some_and(|(_, open)| eco.continues(open, line));
+        let (starts, done) = block.push(now_ms(), line, joins);
+        if let Some(finished) = done {
+            emit_block(daemon, id, log, eco, src, finished);
         }
         if !starts {
             continue;
         }
-        if watch && e.launched(src, raw) {
+        if watch && eco.launched(src, line) {
             watch = false;
-            if let Some(p) = d.lock().procs.iter_mut().find(|p| p.id == id) {
-                p.stage = Stage::Launched;
+            if let Some(proc) = daemon.lock().procs.iter_mut().find(|proc| proc.id == id) {
+                proc.stage = Stage::Launched;
             }
-            d.changed();
+            daemon.changed();
         }
-        if let Some(outcome) = e.outcome(raw).filter(|_| src != Source::Build) {
-            let counted = d
+        if let Some(outcome) = eco.outcome(line).filter(|_| src != Source::Build) {
+            let counted = daemon
                 .lock()
                 .procs
                 .iter_mut()
-                .find(|p| p.id == id && matches!(p.kind.as_str(), "test" | "exec" | "task"))
-                .map(|p| count(&mut p.tests, outcome))
+                .find(|proc| {
+                    proc.id == id && matches!(proc.kind.as_str(), "test" | "exec" | "task")
+                })
+                .map(|proc| count(&mut proc.tests, outcome))
                 .is_some();
             // ponytail: each snapshot goes to every subscriber, so counts go out at most every 500
             // ms per stream; the last ones with `finish`'s.
             if counted && now_ms() >= counted_at.saturating_add(500) {
                 counted_at = now_ms();
-                d.changed();
+                daemon.changed();
             }
         }
     }
-    if let Some(b) = block.take() {
-        emit_block(d, id, log, e, src, b);
+    if let Some(finished) = block.take() {
+        emit_block(daemon, id, log, eco, src, finished);
     }
     progress
 }
 
 /// The step count of the newest Xcode build that succeeded of process `id`'s target in its dir,
 /// from history.
-fn last_steps(d: &D, id: &str) -> Option<u64> {
-    let (target, dir) = d
+fn last_steps(daemon: &Shared, id: &str) -> Option<u64> {
+    let (target, dir) = daemon
         .lock()
         .procs
         .iter()
-        .find(|p| p.id == id)
-        .map(|p| (p.target.clone(), p.dir.clone()))?;
-    let _g = HISTORY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    read_history(&d.dir).iter().rev().find(|r| {
-        r["target"] == target.as_str() && r["dir"] == *dir.to_string_lossy() && r["steps"].is_u64()
+        .find(|proc| proc.id == id)
+        .map(|proc| (proc.target.clone(), proc.dir.clone()))?;
+    let _g = HISTORY.lock().unwrap_or_else(PoisonError::into_inner);
+    read_history(&daemon.dir).iter().rev().find(|run| {
+        run["target"] == target.as_str()
+            && run["dir"] == *dir.to_string_lossy()
+            && run["steps"].is_u64()
     })?["steps"]
         .as_u64()
 }
@@ -267,20 +289,24 @@ mod tests {
     use crate::daemon::leases::{Lease, Leases};
     use crate::daemon::problems::build_problems;
     use crate::daemon::testkit::*;
+    use std::fs;
     use std::path::Path;
     use std::sync::Arc;
+    use tokio::io;
     use tokio::io::AsyncWriteExt as _;
+    use tokio::sync::Notify;
+    use tokio::sync::broadcast;
 
     #[test]
     fn a_swift_diagnostic_is_one_record_with_its_excerpt_and_notes() {
-        let text = std::fs::read_to_string(
+        let text = fs::read_to_string(
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/swiftc-diagnostic.txt"),
         )
         .unwrap();
         let lines: Vec<&str> = text.lines().collect();
-        let recs = group(&lines, |h, l| eco::Xcode.continues(h, l));
+        let recs = group(&lines, |head, line| eco::Xcode.continues(head, line));
         assert_eq!(recs.len(), 2, "the warning with its note, then the next warning: {recs:#?}");
-        assert!(recs.iter().all(|r| !r.trim().is_empty()), "no blank records");
+        assert!(recs.iter().all(|record| !record.trim().is_empty()), "no blank records");
         let block: Vec<&str> = recs[0].lines().collect();
         assert_eq!(
             block.len(),
@@ -299,7 +325,7 @@ mod tests {
         );
         let levels: Vec<Level> = recs
             .iter()
-            .map(|r| eco::Xcode.classify(Source::Build, r.lines().next().unwrap()).0)
+            .map(|record| eco::Xcode.classify(Source::Build, record.lines().next().unwrap()).0)
             .collect();
         assert_eq!(
             levels,
@@ -308,12 +334,14 @@ mod tests {
         );
         // Outside a block a blank line is a record, as before; a continuing line with no record
         // open starts one.
-        assert_eq!(group(&["a", "", "b"], |h, l| eco::Xcode.continues(h, l)), ["a", "", "b"]);
+        assert_eq!(
+            group(&["a", "", "b"], |head, line| eco::Xcode.continues(head, line)),
+            ["a", "", "b"]
+        );
         assert_eq!(group(&["  12 | x", "b"], |_, _| true), ["  12 | x\nb"]);
         // The cap: a block's 201st line starts a record of its own.
-        let long: Vec<&str> =
-            std::iter::once("h").chain(std::iter::repeat_n("1 | x", 200)).collect();
-        assert_eq!(group(&long, |h, l| eco::Xcode.continues(h, l)).len(), 2);
+        let long: Vec<&str> = iter::once("h").chain(iter::repeat_n("1 | x", 200)).collect();
+        assert_eq!(group(&long, |head, line| eco::Xcode.continues(head, line)).len(), 2);
         // One problem, as the header alone gave; the note is none.
         let rec = |line: &str| {
             (
@@ -326,7 +354,7 @@ mod tests {
                 },
             )
         };
-        let root = std::fs::canonicalize(scratch()).unwrap();
+        let root = fs::canonicalize(scratch()).unwrap();
         // Relative, as if in this worktree: an absolute path outside it is dropped.
         let relative = recs[0].replace("/Users/dev/Projects/demo/demo-ios/", "");
         let found = build_problems(&[rec(&relative), rec(&relative)], &root, &root, true, false);
@@ -355,32 +383,32 @@ mod tests {
 
     #[tokio::test]
     async fn a_cut_pump_logs_its_open_record_and_the_line_it_had_begun() {
-        let d: D = Arc::new(Daemon {
+        let daemon: Shared = Arc::new(Daemon {
             st: Mutex::new(state(Leases::default())),
-            tx: tokio::sync::broadcast::channel(16).0,
+            tx: broadcast::channel(16).0,
             dir: scratch(),
             logs: scratch(),
             built: 0,
-            wake: tokio::sync::Notify::default(),
+            wake: Notify::default(),
         });
-        d.lock().procs.push(my_app("APP-1", vec![], &Lease::default(), true));
+        daemon.lock().procs.push(my_app("APP-1", vec![], &Lease::default(), true));
         let path = scratch().join("cut.log");
         let log = Mutex::new(LogFile::open(&path).unwrap());
         // Still open, as a pipe a leftover process holds.
-        let (mut w, rd) = tokio::io::duplex(1024);
+        let (mut w, rd) = io::duplex(1024);
         w.write_all(b"first\nsecond\nbegun").await.unwrap();
         let sink = Sink {
-            d: &d,
+            daemon: &daemon,
             id: "APP-1",
             log: &log,
-            e: &eco::Task,
+            eco: &eco::Task,
         };
-        let cut = tokio::time::sleep(Duration::from_millis(100));
+        let cut = time::sleep(Duration::from_millis(100));
         drop(pump(sink, rd, Source::Stdout, false, cut).await);
         let (recs, _) = logs::tail(&path, 10, &logs::Filter::default()).unwrap();
-        let lines: Vec<&str> = recs.iter().map(|r| r.line.as_str()).collect();
+        let lines: Vec<&str> = recs.iter().map(|record| record.line.as_str()).collect();
         assert_eq!(lines, ["first", "second", "begun"]);
-        assert!(d.lock().procs[0].output_at.is_some(), "its lines count as output");
+        assert!(daemon.lock().procs[0].output_at.is_some(), "its lines count as output");
         drop(w);
     }
 }

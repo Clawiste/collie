@@ -3,11 +3,11 @@ use crate::{request, send, tui};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
-/// `collie logs` with the request's params `p`, `since` as typed: streams with `follow`, prints
+/// `collie logs` with the request's `params`, `since` as typed: streams with `follow`, prints
 /// only the cursor with `mark`.
-pub(crate) fn cmd_logs(json: bool, mut p: Value, follow: bool, mark: bool) -> Result<()> {
-    let after = p.at("since").as_str().and_then(|s| {
-        let (n, unit) = s.split_at_checked(s.len().checked_sub(1)?)?;
+pub(crate) fn cmd_logs(json: bool, mut params: Value, follow: bool, mark: bool) -> Result<()> {
+    let after = params.at("since").as_str().and_then(|since| {
+        let (n, unit) = since.split_at_checked(since.len().checked_sub(1)?)?;
         let unit_ms = match unit {
             "s" => 1000,
             "m" => 60_000,
@@ -18,36 +18,37 @@ pub(crate) fn cmd_logs(json: bool, mut p: Value, follow: bool, mark: bool) -> Re
         Some(daemon::now_ms().saturating_sub(n.parse::<u64>().ok()?.saturating_mul(unit_ms)))
     });
     if let Some(ms) = after {
-        *p.at_mut("since") = Value::Null;
-        *p.at_mut("after") = ms.into();
+        *params.at_mut("since") = Value::Null;
+        *params.at_mut("after") = ms.into();
     }
-    let since_cursor = p.at("since").is_string();
-    if since_cursor && p.at("process").is_string() {
+    let since_cursor = params.at("since").is_string();
+    if since_cursor && params.at("process").is_string() {
         bail!(coded(
             "bad_request",
             "a cursor names its run already: drop --run, or pass --since a duration (10m)"
         ));
     }
-    if since_cursor && p.at("tail").is_u64() {
+    if since_cursor && params.at("tail").is_u64() {
         bail!(coded(
             "bad_request",
             "a cursor reads every record after it: drop --tail, or pass --since a duration (10m)"
         ));
     }
     if follow {
-        for frame in send("logs", p)? {
+        for frame in send("logs", params)? {
             print_record(json, frame?.at("data"));
         }
         return Ok(());
     }
-    let target = p.at("target").as_str().unwrap_or_default().to_owned();
-    let v = request("logs", p)?;
-    if let (Some(id), Some(state)) =
-        (v.at("ended_run").at("id").as_str(), v.at("ended_run").at("state").as_str())
-    {
+    let target = params.at("target").as_str().unwrap_or_default().to_owned();
+    let reply = request("logs", params)?;
+    if let (Some(id), Some(state)) = (
+        reply.at("ended_run").at("id").as_str(),
+        reply.at("ended_run").at("state").as_str(),
+    ) {
         let ago = tui::ago(
             daemon::now_ms()
-                .saturating_sub(v.at("ended_run").at("ended_at").as_u64().unwrap_or_default()),
+                .saturating_sub(reply.at("ended_run").at("ended_at").as_u64().unwrap_or_default()),
         );
         let note = if target == id {
             format!("{id} isn't running ({state}, ended {ago} ago)")
@@ -60,9 +61,10 @@ pub(crate) fn cmd_logs(json: bool, mut p: Value, follow: bool, mark: bool) -> Re
             eprintln!("note: {note}");
         }
     }
-    if let (Some(old), Some(latest)) =
-        (v.at("stale").at("process").as_str(), v.at("stale").at("latest").as_str())
-    {
+    if let (Some(old), Some(latest)) = (
+        reply.at("stale").at("process").as_str(),
+        reply.at("stale").at("latest").as_str(),
+    ) {
         let w = format!(
             "cursor is for ended run {old}; latest is {latest} (collie logs --all --run {latest} \
             reads it)"
@@ -73,10 +75,10 @@ pub(crate) fn cmd_logs(json: bool, mut p: Value, follow: bool, mark: bool) -> Re
             eprintln!("warning: {w}");
         }
     }
-    let cursor = v.at("cursor").as_str().unwrap_or_default();
+    let cursor = reply.at("cursor").as_str().unwrap_or_default();
     if !mark {
-        for r in v.at("records").as_array().into_iter().flatten() {
-            print_record(json, r);
+        for record in reply.at("records").as_array().into_iter().flatten() {
+            print_record(json, record);
         }
     }
     match (json, mark) {
@@ -88,11 +90,11 @@ pub(crate) fn cmd_logs(json: bool, mut p: Value, follow: bool, mark: bool) -> Re
     Ok(())
 }
 
-fn print_record(json: bool, r: &Value) {
+fn print_record(json: bool, record: &Value) {
     if json {
-        println!("{r}");
+        println!("{record}");
     } else {
-        let s = |k: &str| r[k].as_str().unwrap_or_default().to_owned();
-        println!("{:5} {:6} {}", s("level"), s("source"), s("line"));
+        let get = |key: &str| record[key].as_str().unwrap_or_default().to_owned();
+        println!("{:5} {:6} {}", get("level"), get("source"), get("line"));
     }
 }

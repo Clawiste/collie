@@ -1,4 +1,5 @@
 use super::Ios;
+use crate::daemon::coded;
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -34,8 +35,8 @@ pub(super) fn ios() -> String {
     Ios.id().into()
 }
 
-fn is_ios(p: &String) -> bool {
-    *p == Ios.id()
+fn is_ios(platform: &String) -> bool {
+    *platform == Ios.id()
 }
 
 impl Sim {
@@ -148,22 +149,22 @@ pub(crate) trait Platform: Sync {
 }
 
 fn unsupported(platform: &str, what: &str) -> anyhow::Error {
-    crate::daemon::coded("bad_request", format!("{platform} devices don't support {what}"))
+    coded("bad_request", format!("{platform} devices don't support {what}"))
 }
 
 pub(crate) const PLATFORMS: [&dyn Platform; 1] = [&Ios];
 
 pub(crate) fn platform(id: &str) -> Option<&'static dyn Platform> {
-    PLATFORMS.iter().find(|p| p.id() == id).copied()
+    PLATFORMS.iter().find(|platform| platform.id() == id).copied()
 }
 
 /// Retires the created device `devices.json` names `key` (`Sim::key`) on its platform among
 /// `platforms`.
 pub(crate) fn retire_device(platforms: &[&dyn Platform], key: &str) -> Result<()> {
-    let (p, id) = key.split_once(':').unwrap_or_else(|| (Ios.id(), key));
-    let p = platforms
+    let (prefix, id) = key.split_once(':').unwrap_or_else(|| (Ios.id(), key));
+    let platform = platforms
         .iter()
-        .find(|x| x.id() == p)
-        .with_context(|| format!("{key}: no platform {p}"))?;
-    p.retire(id)
+        .find(|x| x.id() == prefix)
+        .with_context(|| format!("{key}: no platform {prefix}"))?;
+    platform.retire(id)
 }

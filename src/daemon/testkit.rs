@@ -3,20 +3,24 @@ use super::{Proc, Scope, St, Stage, State};
 use crate::builds::Slots;
 use crate::eco::{Sim, SimKind, Target};
 use std::collections::HashSet;
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::process;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 /// A fresh, empty dir under `target/tmp`, so a test daemon's history and logs never touch the real
 /// ones.
 pub(super) fn scratch() -> PathBuf {
-    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let tmp = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
-    let dir = tmp.join(format!("scratch-{}-{n}", std::process::id()));
-    drop(std::fs::remove_dir_all(&dir));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tmp.join(format!("scratch-{}-{n}", process::id()));
+    drop(fs::remove_dir_all(&dir));
+    fs::create_dir_all(&dir).unwrap();
     // Above the scratch dir rather than in it, which some tests list: what runs under it never sees
     // the repo's tasks.
-    std::fs::write(tmp.join("collie.toml"), "").unwrap();
+    fs::write(tmp.join("collie.toml"), "").unwrap();
     dir
 }
 
@@ -67,7 +71,7 @@ pub(super) fn kind(device: &str) -> SimKind {
 
 /// A `MyApp` process held by `w1:p1` on `sim`'s device.
 pub(super) fn my_app(id: &str, leases: Vec<u64>, sim: &Lease, launched: bool) -> Proc {
-    let t = Target {
+    let target = Target {
         name: "MyApp".into(),
         ecosystem: "xcode".into(),
         dir: "/r".into(),
@@ -80,9 +84,9 @@ pub(super) fn my_app(id: &str, leases: Vec<u64>, sim: &Lease, launched: bool) ->
     };
     Proc {
         id: id.into(),
-        target: t.name.clone(),
-        kind: t.kind.clone(),
-        dir: t.dir.clone(),
+        target: target.name.clone(),
+        kind: target.kind.clone(),
+        dir: target.dir.clone(),
         state: St::Running,
         code: None,
         signal: None,
@@ -102,7 +106,7 @@ pub(super) fn my_app(id: &str, leases: Vec<u64>, sim: &Lease, launched: bool) ->
         progress: None,
         steps: None,
         branch: None,
-        worktree: t.dir.clone(),
+        worktree: target.dir.clone(),
         output_at: None,
         problems: None,
         usage: None,
@@ -110,6 +114,6 @@ pub(super) fn my_app(id: &str, leases: Vec<u64>, sim: &Lease, launched: bool) ->
         remote: None,
         ending: None,
         forward: None,
-        t,
+        spec: target,
     }
 }

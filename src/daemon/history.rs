@@ -1,15 +1,20 @@
 use super::methods::send;
-use super::{At as _, D, Proc, coded, newest, now_ms, toplevel};
+use super::{At as _, Proc, Shared, coded, newest, now_ms, toplevel};
 use crate::logs::{self, Filter, Record};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::fs::File;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::PoisonError;
+use std::thread;
 use std::time::{Duration, SystemTime};
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::broadcast;
+use tokio::task;
 
 const TAIL: usize = 200;
 /// Run logs older than this go, then the oldest while they take more than `LOG_BYTES`; see `prune`.
@@ -24,9 +29,9 @@ pub(super) static HISTORY: Mutex<()> = Mutex::new(());
 /// Ended runs, oldest first, from `history.jsonl` in the state dir: one `Proc` (as `status` shows
 /// it) per line.
 pub(super) fn read_history(dir: &Path) -> Vec<Value> {
-    let text = std::fs::read_to_string(dir.join("history.jsonl")).unwrap_or_default();
+    let text = fs::read_to_string(dir.join("history.jsonl")).unwrap_or_default();
     // A line cut short by a crash mid-append is skipped.
-    text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+    text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect()
 }
 
 /// Deletes run logs older than `LOG_AGE`, then the oldest while the rest exceed `LOG_BYTES`,
@@ -34,18 +39,21 @@ pub(super) fn read_history(dir: &Path) -> Vec<Value> {
 /// test results; also result bundles of runs no longer live. Then drops the history lines whose log
 /// is gone.
 fn prune(dir: &Path, logs: &Path, keep: &HashSet<String>) {
-    let _g = HISTORY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _g = HISTORY.lock().unwrap_or_else(PoisonError::into_inner);
     let runs = read_history(dir);
     let mut newest: HashMap<(&str, &str), (u64, &str)> = HashMap::new();
     let mut exists: HashMap<&str, bool> = HashMap::new();
-    for r in &runs {
-        let key = (r["target"].as_str().unwrap_or_default(), r["dir"].as_str().unwrap_or_default());
+    for run in &runs {
+        let key = (
+            run["target"].as_str().unwrap_or_default(),
+            run["dir"].as_str().unwrap_or_default(),
+        );
         if !*exists.entry(key.1).or_insert_with(|| Path::new(key.1).is_dir()) {
             continue;
         }
-        let since = r["since"].as_u64().unwrap_or_default();
-        if newest.get(&key).is_none_or(|(s, _)| since >= *s) {
-            _ = newest.insert(key, (since, r["id"].as_str().unwrap_or_default()));
+        let since = run["since"].as_u64().unwrap_or_default();
+        if newest.get(&key).is_none_or(|(newest_since, _)| since >= *newest_since) {
+            _ = newest.insert(key, (since, run["id"].as_str().unwrap_or_default()));
         }
     }
     let spared: HashSet<&str> = keep
@@ -53,17 +61,17 @@ fn prune(dir: &Path, logs: &Path, keep: &HashSet<String>) {
         .map(String::as_str)
         .chain(newest.values().map(|(_, id)| *id))
         .collect();
-    let mut files: Vec<(SystemTime, u64, PathBuf)> = std::fs::read_dir(logs)
+    let mut files: Vec<(SystemTime, u64, PathBuf)> = fs::read_dir(logs)
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|e| {
-            let m = e.metadata().ok()?;
-            Some((m.modified().ok()?, m.len(), e.path()))
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok()?;
+            Some((meta.modified().ok()?, meta.len(), entry.path()))
         })
-        .filter(|(_, _, p)| p.extension().is_some_and(|x| x == "log"))
+        .filter(|(_, _, path)| path.extension().is_some_and(|x| x == "log"))
         .collect();
-    files.sort_by_key(|(m, ..)| *m);
+    files.sort_by_key(|(modified, ..)| *modified);
     let mut total: u64 = files.iter().map(|(_, len, _)| len).sum();
     for (modified, len, path) in &files {
         let id = path.file_stem().unwrap_or_default().to_string_lossy();
@@ -71,15 +79,15 @@ fn prune(dir: &Path, logs: &Path, keep: &HashSet<String>) {
             continue;
         }
         let old = SystemTime::now().duration_since(*modified).is_ok_and(|age| age > LOG_AGE);
-        if (old || total > LOG_BYTES) && std::fs::remove_file(path).is_ok() {
+        if (old || total > LOG_BYTES) && fs::remove_file(path).is_ok() {
             total = total.saturating_sub(*len);
         }
     }
     // A run's test results and problems go with its log; a result bundle outlives its run only when
     // the daemon died mid-run. ponytail: so a target's problems from runs older than LOG_AGE
     // disappear with them.
-    for e in std::fs::read_dir(logs).into_iter().flatten().flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
+    for entry in fs::read_dir(logs).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
         let stale = match (
             name.strip_suffix(".tests.json").or_else(|| name.strip_suffix(".problems.json")),
             name.strip_suffix(".xcresult"),
@@ -89,234 +97,258 @@ fn prune(dir: &Path, logs: &Path, keep: &HashSet<String>) {
             _ => false,
         };
         if stale {
-            drop(std::fs::remove_dir_all(e.path()).or_else(|_| std::fs::remove_file(e.path())));
+            drop(fs::remove_dir_all(entry.path()).or_else(|_| fs::remove_file(entry.path())));
         }
     }
     let kept: Vec<String> = runs
         .iter()
-        .filter(|r| logs.join(format!("{}.log", r["id"].as_str().unwrap_or_default())).exists())
+        .filter(|run| logs.join(format!("{}.log", run["id"].as_str().unwrap_or_default())).exists())
         .map(Value::to_string)
         .collect();
     if kept.len() != runs.len() {
         let tmp = dir.join("history.jsonl.tmp");
-        let body: String = kept.iter().flat_map(|l| [l.as_str(), "\n"]).collect();
-        if std::fs::write(&tmp, body).is_ok() {
-            drop(std::fs::rename(&tmp, dir.join("history.jsonl")));
+        let body: String = kept.iter().flat_map(|line| [line.as_str(), "\n"]).collect();
+        if fs::write(&tmp, body).is_ok() {
+            drop(fs::rename(&tmp, dir.join("history.jsonl")));
         }
     }
 }
 
 /// Runs `prune` on a thread, sparing the live runs, unless it ran in the last `PRUNE_EVERY_MS`.
-pub(super) fn prune_soon(d: &D) {
+pub(super) fn prune_soon(daemon: &Shared) {
     let keep: HashSet<String> = {
-        let mut st = d.lock();
+        let mut st = daemon.lock();
         let now = now_ms();
         if now.saturating_sub(st.pruned_at) < PRUNE_EVERY_MS {
             return;
         }
         st.pruned_at = now;
-        st.procs.iter().filter(|p| !p.ended()).map(|p| p.id.clone()).collect()
+        st.procs
+            .iter()
+            .filter(|proc| !proc.ended())
+            .map(|proc| proc.id.clone())
+            .collect()
     };
-    let (dir, logs) = (d.dir.clone(), d.logs.clone());
-    drop(std::thread::spawn(move || prune(&dir, &logs, &keep)));
+    let (dir, logs) = (daemon.dir.clone(), daemon.logs.clone());
+    drop(thread::spawn(move || prune(&dir, &logs, &keep)));
 }
 
-/// Appends the ended `p` to `history.jsonl`.
-pub(super) fn record(dir: &Path, p: &Proc) {
-    let _g = HISTORY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let line = format!("{}\n", json!(p));
+/// Appends the ended `proc` to `history.jsonl`.
+pub(super) fn record(dir: &Path, proc: &Proc) {
+    let _g = HISTORY.lock().unwrap_or_else(PoisonError::into_inner);
+    let line = format!("{}\n", json!(proc));
     let appended = File::options()
         .create(true)
         .append(true)
         .open(dir.join("history.jsonl"))
-        .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
-    if let Err(e) = appended {
-        elog!("collie: couldn't record {} in history.jsonl: {e}", p.id);
+        .and_then(|mut file| io::Write::write_all(&mut file, line.as_bytes()));
+    if let Err(err) = appended {
+        elog!("collie: couldn't record {} in history.jsonl: {err}", proc.id);
     }
 }
 
 /// Process `id`'s log records, each with its cursor.
 pub(super) fn records(log: &Path, id: &str) -> Vec<(String, Record)> {
-    let bytes = std::fs::read(log).unwrap_or_default();
+    let bytes = fs::read(log).unwrap_or_default();
     let (mut recs, mut off) = (vec![], 0);
-    for l in bytes.split(|&b| b == b'\n') {
-        if let Ok(r) = serde_json::from_slice::<Record>(l) {
-            recs.push((logs::cursor(id, off), r));
+    for line in bytes.split(|&byte| byte == b'\n') {
+        if let Ok(record) = serde_json::from_slice::<Record>(line) {
+            recs.push((logs::cursor(id, off), record));
         }
-        off = off.saturating_add(u64::try_from(l.len()).unwrap_or(u64::MAX)).saturating_add(1);
+        off = off
+            .saturating_add(u64::try_from(line.len()).unwrap_or(u64::MAX))
+            .saturating_add(1);
     }
     recs
 }
 
-fn filter_of(p: &Value) -> Result<Filter> {
-    let grep = p["grep"].as_str().map(|re| {
-        regex::Regex::new(re).map_err(|e| coded("bad_request", format!("bad --grep pattern: {e}")))
+fn filter_of(params: &Value) -> Result<Filter> {
+    let grep = params["grep"].as_str().map(|re| {
+        regex::Regex::new(re)
+            .map_err(|err| coded("bad_request", format!("bad --grep pattern: {err}")))
     });
     Ok(Filter {
-        level: serde_json::from_value(p["level"].clone())?,
-        source: serde_json::from_value(p["source"].clone())?,
+        level: serde_json::from_value(params["level"].clone())?,
+        source: serde_json::from_value(params["source"].clone())?,
         grep: grep.transpose()?,
-        after: p["after"].as_u64(),
+        after: params["after"].as_u64(),
     })
 }
 
-/// How many records a tail of `logs` params `p` keeps: `tail`, else `TAIL`.
-fn tail_of(p: &Value) -> usize {
-    p["tail"].as_u64().map_or(TAIL, |n| usize::try_from(n).unwrap_or(usize::MAX))
+/// How many records a tail of `logs` `params` keeps: `tail`, else `TAIL`.
+fn tail_of(params: &Value) -> usize {
+    params["tail"]
+        .as_u64()
+        .map_or(TAIL, |n| usize::try_from(n).unwrap_or(usize::MAX))
 }
 
 /// The ended run `target` names, by its id or else as the newest of that name in worktree `here`
 /// (outside git, under `cwd`), while its log is kept.
-fn last_run(d: &D, target: &str, here: Option<&Path>, cwd: &Path) -> Option<Value> {
+fn last_run(daemon: &Shared, target: &str, here: Option<&Path>, cwd: &Path) -> Option<Value> {
     let runs = {
-        let _g = HISTORY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        read_history(&d.dir)
+        let _g = HISTORY.lock().unwrap_or_else(PoisonError::into_inner);
+        read_history(&daemon.dir)
     };
-    let named = |r: &Value| r["id"] == target || r["target"] == target && of_worktree(r, here, cwd);
+    let named =
+        |run: &Value| run["id"] == target || run["target"] == target && of_worktree(run, here, cwd);
     runs.into_iter()
         .rev()
-        .find(|r| named(r) && r["id"].as_str().is_some_and(|id| d.log_path(id).exists()))
+        .find(|run| named(run) && run["id"].as_str().is_some_and(|id| daemon.log_path(id).exists()))
 }
 
 pub(super) fn read_logs(
-    d: &D,
-    p: &Value,
+    daemon: &Shared,
+    params: &Value,
     cwd: &Path,
     worktree: Option<&Path>,
     holder: &str,
 ) -> Result<Value> {
-    let filter = filter_of(p)?;
-    let all = p["all"] == true;
-    if all && (p["since"].is_string() || p["mark"] == true) {
+    let filter = filter_of(params)?;
+    let all = params["all"] == true;
+    if all && (params["since"].is_string() || params["mark"] == true) {
         bail!(coded("bad_request", "`all` reads a whole run: drop `since` and `mark`"));
     }
-    if let Some(c) = p["since"].as_str() {
-        let (id, off) = logs::parse_cursor(c)?;
-        let (mut recs, end) = logs::read(&d.log_path(&id), off)?;
-        recs.retain(|r| filter.keep(r));
-        let mut v = json!({"records": recs, "cursor": logs::cursor(&id, end)});
-        if let Some(latest) = newer_run(d, &id) {
-            *v.at_mut("stale") = json!({"process": id, "latest": latest});
+    if let Some(cursor) = params["since"].as_str() {
+        let (id, off) = logs::parse_cursor(cursor)?;
+        let (mut recs, end) = logs::read(&daemon.log_path(&id), off)?;
+        recs.retain(|record| filter.keep(record));
+        let mut reply = json!({"records": recs, "cursor": logs::cursor(&id, end)});
+        if let Some(latest) = newer_run(daemon, &id) {
+            *reply.at_mut("stale") = json!({"process": id, "latest": latest});
         }
-        return Ok(v);
+        return Ok(reply);
     }
     let mut ended = None;
-    let id = match p["process"].as_str() {
+    let id = match params["process"].as_str() {
         // An id names a file in the logs dir: no separators, so it can't name one elsewhere.
         Some(id) if id.contains('/') || id.starts_with('.') => {
             bail!(coded("bad_request", format!("bad process id {id:?}")))
         }
-        Some(id) if !d.log_path(id).exists() => {
+        Some(id) if !daemon.log_path(id).exists() => {
             bail!(coded("not_found", format!("no log for {id}; it may have been pruned")))
         }
         Some(id) => id.to_owned(),
-        None => match newest(d, cwd, worktree, p["target"].as_str(), holder) {
+        None => match newest(daemon, cwd, worktree, params["target"].as_str(), holder) {
             Ok(id) => id,
-            Err(e) => {
-                let run = p["target"].as_str().and_then(|t| last_run(d, t, worktree, cwd));
-                let Some(r) = run else {
-                    return Err(e);
+            Err(err) => {
+                let run = params["target"]
+                    .as_str()
+                    .and_then(|name| last_run(daemon, name, worktree, cwd));
+                let Some(last) = run else {
+                    return Err(err);
                 };
-                let id = r.at("id").as_str().unwrap_or_default().to_owned();
-                ended =
-                    Some(json!({"id": id, "state": r.at("state"), "ended_at": r.at("ended_at")}));
+                let id = last.at("id").as_str().unwrap_or_default().to_owned();
+                ended = Some(
+                    json!({"id": id, "state": last.at("state"), "ended_at": last.at("ended_at")}),
+                );
                 id
             }
         },
     };
-    let path = d.log_path(&id);
-    if p["mark"] == true {
+    let path = daemon.log_path(&id);
+    if params["mark"] == true {
         return Ok(json!({"cursor": logs::cursor(&id, logs::read(&path, 0)?.1)}));
     }
-    let whole_run = all || p["after"].is_u64() && p["tail"].is_null();
+    let whole_run = all || params["after"].is_u64() && params["tail"].is_null();
     let (recs, end) = if whole_run {
         logs::read(&path, 0).map(|(mut recs, end)| {
-            recs.retain(|r| filter.keep(r));
+            recs.retain(|record| filter.keep(record));
             (recs, end)
         })?
     } else {
-        logs::tail(&path, tail_of(p), &filter)?
+        logs::tail(&path, tail_of(params), &filter)?
     };
-    let mut v = json!({"records": recs, "cursor": logs::cursor(&id, end)});
+    let mut reply = json!({"records": recs, "cursor": logs::cursor(&id, end)});
     if let Some(run) = ended {
-        *v.at_mut("ended_run") = run;
+        *reply.at_mut("ended_run") = run;
     }
-    Ok(v)
+    Ok(reply)
 }
 
 /// The newest process of the target that ran process `id` (`select`'s rule, without narrowing by
 /// cwd), when it is another: a cursor taken before a restart still reads the old run. `id` is
 /// looked up live, then in the history, where a restart (`stop_where`) moves it.
-fn newer_run(d: &D, id: &str) -> Option<String> {
-    let live = d
+fn newer_run(daemon: &Shared, id: &str) -> Option<String> {
+    let live = daemon
         .lock()
         .procs
         .iter()
-        .find(|p| p.id == id)
-        .map(|p| (p.t.name.clone(), p.t.dir.clone()));
+        .find(|proc| proc.id == id)
+        .map(|proc| (proc.spec.name.clone(), proc.spec.dir.clone()));
     // Read without the state lock held: the history file can be large.
     let (name, dir) = if let Some(found) = live {
         found
     } else {
         let runs = {
-            let _g = HISTORY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            read_history(&d.dir)
+            let _g = HISTORY.lock().unwrap_or_else(PoisonError::into_inner);
+            read_history(&daemon.dir)
         };
-        let r = runs.into_iter().find(|r| r.at("id") == id)?;
-        (r.at("target").as_str()?.to_owned(), PathBuf::from(r.at("dir").as_str()?))
+        let run = runs.into_iter().find(|run| run.at("id") == id)?;
+        (run.at("target").as_str()?.to_owned(), PathBuf::from(run.at("dir").as_str()?))
     };
-    let st = d.lock();
-    let latest = st.procs.iter().rfind(|p| p.t.name == name && p.t.dir == dir)?.id.clone();
+    let st = daemon.lock();
+    let latest = st
+        .procs
+        .iter()
+        .rfind(|proc| proc.spec.name == name && proc.spec.dir == dir)?
+        .id
+        .clone();
     drop(st);
     (latest != id).then_some(latest)
 }
 
 pub(super) async fn follow(
-    d: &D,
-    p: &Value,
+    daemon: &Shared,
+    params: &Value,
     cwd: &Path,
     holder: &str,
     w: &mut OwnedWriteHalf,
 ) -> Result<Value> {
-    let mut rx = d.tx.subscribe();
-    let filter = filter_of(p)?;
-    let here = if p["target"].is_string() {
-        let c = cwd.to_path_buf();
-        tokio::task::spawn_blocking(move || toplevel(&c)).await?
+    let mut rx = daemon.tx.subscribe();
+    let filter = filter_of(params)?;
+    let here = if params["target"].is_string() {
+        let dir = cwd.to_path_buf();
+        task::spawn_blocking(move || toplevel(&dir)).await?
     } else {
         None
     };
     // ponytail: stays on the cursor's process, with no `stale` warning when it has been restarted;
     // warn as `read_logs` does (`newer_run`) if agents follow stale cursors.
-    let (mut id, mut off) = if let Some(c) = p["since"].as_str() {
-        logs::parse_cursor(c)?
+    let (mut id, mut off) = if let Some(cursor) = params["since"].as_str() {
+        logs::parse_cursor(cursor)?
     } else {
-        let id = newest(d, cwd, here.as_deref(), p["target"].as_str(), holder).map_err(|e| {
-            let run = p["target"].as_str().and_then(|t| last_run(d, t, here.as_deref(), cwd));
-            match run.as_ref().and_then(|r| r["id"].as_str()) {
-                Some(last) => coded(
-                    "not_found",
-                    format!("{e:#}; its last run {last} ended: `collie logs {last}` reads it"),
-                ),
-                None => e,
-            }
-        })?;
-        let (recs, end) = logs::tail(&d.log_path(&id), tail_of(p), &filter)?;
-        for r in recs {
-            send(w, &json!({"event": "log", "data": r})).await?;
+        let id = newest(daemon, cwd, here.as_deref(), params["target"].as_str(), holder).map_err(
+            |err| {
+                let run = params["target"]
+                    .as_str()
+                    .and_then(|name| last_run(daemon, name, here.as_deref(), cwd));
+                match run.as_ref().and_then(|last| last["id"].as_str()) {
+                    Some(last) => coded(
+                        "not_found",
+                        format!(
+                            "{err:#}; its last run {last} ended: `collie logs {last}` reads it"
+                        ),
+                    ),
+                    None => err,
+                }
+            },
+        )?;
+        let (recs, end) = logs::tail(&daemon.log_path(&id), tail_of(params), &filter)?;
+        for record in recs {
+            send(w, &json!({"event": "log", "data": record})).await?;
         }
         (id, end)
     };
     loop {
-        let (recs, end) = logs::read(&d.log_path(&id), off)?;
+        let (recs, end) = logs::read(&daemon.log_path(&id), off)?;
         off = end;
-        for r in recs.iter().filter(|r| filter.keep(r)) {
-            send(w, &json!({"event": "log", "data": r})).await?;
+        for record in recs.iter().filter(|record| filter.keep(record)) {
+            send(w, &json!({"event": "log", "data": record})).await?;
         }
         // Moves on to the newest process once the old one's output is drained and read to the end.
-        if p["since"].is_null()
-            && !d.lock().writing.contains(&id)
-            && let Some(n) = newest(d, cwd, here.as_deref(), p["target"].as_str(), holder)
+        if params["since"].is_null()
+            && !daemon.lock().writing.contains(&id)
+            && let Some(n) = newest(daemon, cwd, here.as_deref(), params["target"].as_str(), holder)
                 .ok()
                 .filter(|n| *n != id)
         {
@@ -330,35 +362,35 @@ pub(super) async fn follow(
     }
 }
 
-/// Whether run `r` is in worktree `here`, or (when either has none) under `cwd`.
-pub(super) fn of_worktree(r: &Value, here: Option<&Path>, cwd: &Path) -> bool {
-    match (r["worktree"].as_str(), here) {
-        (Some(w), Some(h)) => Path::new(w) == h,
-        _ => r["dir"].as_str().is_some_and(|dir| !dir.is_empty() && cwd.starts_with(dir)),
+/// Whether `run` is in worktree `here`, or (when either has none) under `cwd`.
+pub(super) fn of_worktree(run: &Value, here: Option<&Path>, cwd: &Path) -> bool {
+    match (run["worktree"].as_str(), here) {
+        (Some(w), Some(wanted)) => Path::new(w) == wanted,
+        _ => run["dir"].as_str().is_some_and(|dir| !dir.is_empty() && cwd.starts_with(dir)),
     }
 }
 
 /// `history`: the runs, newest first; with `target` its only, with `here` this worktree's, at most
 /// `limit`.
 pub(super) fn history(
-    d: &D,
-    p: &Value,
+    daemon: &Shared,
+    params: &Value,
     target: Option<&str>,
     cwd: &Path,
     here: Option<&Path>,
 ) -> Value {
     let mut runs = {
-        let _g = HISTORY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        read_history(&d.dir)
+        let _g = HISTORY.lock().unwrap_or_else(PoisonError::into_inner);
+        read_history(&daemon.dir)
     };
-    if let Some(t) = target {
-        runs.retain(|r| r["target"] == t);
+    if let Some(name) = target {
+        runs.retain(|run| run["target"] == name);
     }
-    if p["here"] == true {
-        runs.retain(|r| of_worktree(r, here, cwd));
+    if params["here"] == true {
+        runs.retain(|run| of_worktree(run, here, cwd));
     }
     runs.reverse();
-    if let Some(n) = p["limit"].as_u64() {
+    if let Some(n) = params["limit"].as_u64() {
         runs.truncate(usize::try_from(n).unwrap_or(usize::MAX));
     }
     json!({"runs": runs})
@@ -383,30 +415,30 @@ mod tests {
             run("c-1", "c", 1, &gone),
         ]
         .join("\n");
-        std::fs::write(dir.join("history.jsonl"), format!("{history}\n")).unwrap();
+        fs::write(dir.join("history.jsonl"), format!("{history}\n")).unwrap();
         let week_ago = SystemTime::now() - LOG_AGE - Duration::from_secs(60);
         for id in ["a-1", "a-2", "b-1", "c-1", "live"] {
-            let f = File::create(logs.join(format!("{id}.log"))).unwrap();
-            f.set_modified(week_ago).unwrap();
+            let file = File::create(logs.join(format!("{id}.log"))).unwrap();
+            file.set_modified(week_ago).unwrap();
         }
         // Test results and problems go with their log; a result bundle stays only while its run is
         // live.
-        for f in [
+        for name in [
             "a-1.tests.json",
             "a-2.tests.json",
             "a-1.problems.json",
             "b-1.problems.json",
             "c-1.tests.json",
         ] {
-            std::fs::write(logs.join(f), "{}").unwrap();
+            fs::write(logs.join(name), "{}").unwrap();
         }
-        for d in ["dead.xcresult", "live.xcresult"] {
-            std::fs::create_dir_all(logs.join(d).join("Data")).unwrap();
+        for bundle in ["dead.xcresult", "live.xcresult"] {
+            fs::create_dir_all(logs.join(bundle).join("Data")).unwrap();
         }
         prune(&dir, &logs, &HashSet::from(["live".to_owned()]));
-        let mut left: Vec<_> = std::fs::read_dir(&logs)
+        let mut left: Vec<_> = fs::read_dir(&logs)
             .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect();
         left.sort();
         // a-1 is old and not a's newest run; a-2, b-1 (each target's newest) and the live run stay;
@@ -424,7 +456,7 @@ mod tests {
         );
         let ids: Vec<_> = read_history(&dir)
             .iter()
-            .map(|r| r["id"].as_str().unwrap().to_owned())
+            .map(|entry| entry["id"].as_str().unwrap().to_owned())
             .collect();
         assert_eq!(ids, ["a-2", "b-1"]);
     }

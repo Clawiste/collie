@@ -2,6 +2,7 @@ use super::fmt::text;
 use super::sidebar::no_targets;
 use super::{App, Focus, Input, Item, SECTIONS, VIEW_CAP};
 use crate::daemon::At as _;
+use crate::daemon::pick;
 use crate::eco::Target;
 use crate::logs::Record;
 use crate::{request, request_with};
@@ -9,17 +10,26 @@ use anyhow::Result;
 use ratatui_crossterm::crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use ratatui_crossterm::crossterm::execute;
 use serde_json::{Value, json};
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Mutex;
+use std::sync::PoisonError;
+use std::thread;
 
-/// `it`'s section given its latest process `p`: outside the worktree `root` (resolved) it is
+/// `it`'s section given its latest process `current`: outside the worktree `root` (resolved) it is
 /// `elsewhere`; in it, an agent's (herdr names its agent, or a Claude Code session holds it) is
 /// `agents`, except that a local target returns to `yours` once the agent's run ends.
-fn section(root: &Path, it: &Item, p: Option<&Value>) -> &'static str {
-    let agent =
-        p.is_some_and(|p| p["agent"].is_string() || text(&p["holder"]).starts_with("claude:"));
-    let live = p.is_some_and(|p| matches!(text(&p["state"]), "running" | "building" | "queued"));
+fn section(root: &Path, it: &Item, current: Option<&Value>) -> &'static str {
+    let agent = current.is_some_and(|proc| {
+        proc["agent"].is_string() || text(&proc["holder"]).starts_with("claude:")
+    });
+    let live = current
+        .is_some_and(|proc| matches!(text(&proc["state"]), "running" | "building" | "queued"));
     if !it.local && !inside(root, &it.dir) {
         "elsewhere"
     } else if agent && (live || !it.local) {
@@ -35,21 +45,21 @@ pub(super) fn inside(root: &Path, dir: &Path) -> bool {
     // ponytail: a dir that later moves or becomes a symlink keeps its first answer until the pane
     // restarts.
     static RESOLVED: Mutex<Option<HashMap<PathBuf, PathBuf>>> = Mutex::new(None);
-    let mut resolved = RESOLVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut resolved = RESOLVED.lock().unwrap_or_else(PoisonError::into_inner);
     let real = resolved.get_or_insert_default().entry(dir.to_path_buf()).or_insert_with(|| {
         // Resolved like `root`: git reports `/private/tmp/…` while a caller's cwd may go through a
         // symlink (`/tmp/…`).
-        std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+        fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
     });
     let inside = real.starts_with(root);
     drop(resolved);
     inside
 }
 
-fn on_sim(t: &Value) -> bool {
-    t["needs"]
+fn on_sim(target: &Value) -> bool {
+    target["needs"]
         .as_array()
-        .is_some_and(|n| n.iter().any(|n| n["kind"] == "simulator"))
+        .is_some_and(|n| n.iter().any(|need| need["kind"] == "simulator"))
 }
 
 impl App {
@@ -62,16 +72,16 @@ impl App {
     pub(super) fn only_builds(&self, it: &Item) -> bool {
         self.local
             .iter()
-            .any(|t| t.name == it.name && t.dir == it.dir && t.kind == "build")
+            .any(|target| target.name == it.name && target.dir == it.dir && target.kind == "build")
     }
 
     /// `it`'s process, by `daemon::pick`'s rule.
     pub(super) fn proc_of(&self, it: &Item) -> Option<&Value> {
         let procs = self.status.at("processes").as_array()?;
-        let mine = procs.iter().rev().filter(|p| {
-            text(&p["target"]) == it.name && text(&p["dir"]) == it.dir.to_string_lossy()
+        let mine = procs.iter().rev().filter(|proc| {
+            text(&proc["target"]) == it.name && text(&proc["dir"]) == it.dir.to_string_lossy()
         });
-        crate::daemon::pick(&mine, |p| p["scope"] == "build-only", |p| !p["ended_at"].is_null())
+        pick(&mine, |proc| proc["scope"] == "build-only", |proc| !proc["ended_at"].is_null())
     }
 
     /// The selected item and its simulator choice, when it is a local target that runs on a
@@ -83,7 +93,7 @@ impl App {
     }
 
     pub(super) fn runtime(&self, id: &Value) -> Option<&Value> {
-        self.runtimes.as_ref()?.iter().find(|r| &r["id"] == id)
+        self.runtimes.as_ref()?.iter().find(|runtime| &runtime["id"] == id)
     }
 
     /// Devices of the chosen runtime whose name contains the typed text, in simctl's order.
@@ -94,12 +104,12 @@ impl App {
         let needle = self.device.to_lowercase();
         let devices = self
             .runtime(cur.at("runtime"))
-            .and_then(|r| r["devices"].as_array())
+            .and_then(|runtime| runtime["devices"].as_array())
             .cloned()
             .unwrap_or_default();
         devices
             .into_iter()
-            .filter(|d| text(&d["name"]).to_lowercase().contains(&needle))
+            .filter(|device| text(&device["name"]).to_lowercase().contains(&needle))
             .collect()
     }
 
@@ -108,18 +118,18 @@ impl App {
         let Some((_, cur)) = self.sim_choice() else {
             return (vec![], None);
         };
-        let row = |v: &Value| (text(&v["name"]).to_owned(), v["id"].clone());
+        let row = |device: &Value| (text(&device["name"]).to_owned(), device["id"].clone());
         let ((labels, ids), now): ((Vec<_>, Vec<_>), _) = match self.input {
             Some(Input::Runtime) => {
                 let mut rows: (Vec<_>, Vec<_>) = self.runtimes.iter().flatten().map(row).unzip();
-                for d in &self.physical {
+                for device in &self.physical {
                     rows.0.push(format!(
-                        "{} · {} · {}",
-                        text(&d["name"]),
-                        text(&d["os"]),
-                        text(&d["state"])
+                        "{} \u{b7} {} \u{b7} {}",
+                        text(&device["name"]),
+                        text(&device["os"]),
+                        text(&device["state"])
                     ));
-                    rows.1.push(d["udid"].clone());
+                    rows.1.push(device["udid"].clone());
                 }
                 (
                     rows,
@@ -152,31 +162,40 @@ impl App {
     /// Stores the choice in the daemon; it applies to the next run.
     pub(super) fn set_sim(&mut self, it: &Item, params: &Value, note: &str) {
         match Self::req("sim.set", it, params.clone()) {
-            Ok(v) => {
-                let s = v.at("sim").clone();
-                let running = self.proc_of(it).is_some_and(|p| {
-                    matches!(text(&p["state"]), "running" | "building" | "queued")
+            Ok(reply) => {
+                let sim = reply.at("sim").clone();
+                let running = self.proc_of(it).is_some_and(|proc| {
+                    matches!(text(&proc["state"]), "running" | "building" | "queued")
                 });
                 let later = if running {
-                    " — applies on next run (r to restart)"
+                    " \u{2014} applies on next run (r to restart)"
                 } else {
                     ""
                 };
                 let head = match (params["head"].as_bool(), params["slim"].as_str()) {
-                    (Some(on), _) => format!(" · head {}", if on { "on" } else { "off" }),
-                    (_, Some(slim)) => format!(" · slim {slim}"),
+                    (Some(on), _) => format!(" \u{b7} head {}", if on { "on" } else { "off" }),
+                    (_, Some(categories)) => format!(" \u{b7} slim {categories}"),
                     _ => String::new(),
                 };
-                let ph = s.at("physical");
+                let ph = sim.at("physical");
                 let to = if ph.is_object() {
-                    format!("{} · {} · {}", text(&ph["name"]), text(&ph["model"]), text(&ph["os"]))
+                    format!(
+                        "{} \u{b7} {} \u{b7} {}",
+                        text(&ph["name"]),
+                        text(&ph["model"]),
+                        text(&ph["os"])
+                    )
                 } else {
-                    format!("{} · {}", text(s.at("device_name")), text(s.at("runtime_name")))
+                    format!(
+                        "{} \u{b7} {}",
+                        text(sim.at("device_name")),
+                        text(sim.at("runtime_name"))
+                    )
                 };
                 self.msg = format!("{note}{to}{head}{later}");
-                drop(self.sim.insert(it.name.clone(), s));
+                drop(self.sim.insert(it.name.clone(), sim));
             }
-            Err(e) => self.msg = format!("{e:#}"),
+            Err(err) => self.msg = format!("{err:#}"),
         }
     }
 
@@ -186,12 +205,12 @@ impl App {
         let keep = self.selected().map(|i| (i.name.clone(), i.dir.clone()));
         // Build-only targets (an Xcode workspace's framework schemes, dozens) last.
         let mut local: Vec<&Target> = self.local.iter().collect();
-        local.sort_by_key(|t| t.kind == "build");
+        local.sort_by_key(|target| target.kind == "build");
         self.items = local
             .into_iter()
-            .map(|t| Item {
-                name: t.name.clone(),
-                dir: t.dir.clone(),
+            .map(|target| Item {
+                name: target.name.clone(),
+                dir: target.dir.clone(),
                 local: true,
             })
             .collect();
@@ -201,7 +220,7 @@ impl App {
             self.run = None;
         }
         if let Some(i) =
-            keep.and_then(|(n, d)| self.items.iter().position(|i| i.name == n && i.dir == d))
+            keep.and_then(|(n, dir)| self.items.iter().position(|i| i.name == n && i.dir == dir))
         {
             self.sel = i;
         }
@@ -217,18 +236,18 @@ impl App {
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|p| p["ended_at"].is_null());
+            .filter(|proc| proc["ended_at"].is_null());
         let mut running: Vec<(&'static str, Value)> = live
-            .map(|p| {
+            .map(|proc| {
                 let it = Item {
                     name: String::new(),
-                    dir: text(&p["dir"]).into(),
+                    dir: text(&proc["dir"]).into(),
                     local: false,
                 };
-                (self.place(&it.dir, section(&self.root, &it, Some(p))), p.clone())
+                (self.place(&it.dir, section(&self.root, &it, Some(proc))), proc.clone())
             })
             .collect();
-        running.sort_by_key(|(s, _)| SECTIONS.iter().position(|x| x == s));
+        running.sort_by_key(|(section, _)| SECTIONS.iter().position(|x| x == section));
         self.running = running;
         if self.focus == Focus::Running && self.live_row().is_none() {
             self.focus = self.tab;
@@ -244,24 +263,32 @@ impl App {
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|p| !p["ended_at"].is_null())
+            .filter(|proc| !proc["ended_at"].is_null())
             .cloned()
             .collect();
-        let ids: HashSet<String> = ended.iter().map(|p| text(&p["id"]).to_owned()).collect();
+        let ids: HashSet<String> = ended.iter().map(|proc| text(&proc["id"]).to_owned()).collect();
         let mut runs: Vec<(usize, Value)> = ended
             .into_iter()
-            .chain(self.history.iter().filter(|r| !ids.contains(text(&r["id"]))).cloned())
-            .map(|r| (SECTIONS.iter().position(|s| *s == self.run_place(&r)).unwrap_or(0), r))
+            .chain(self.history.iter().filter(|run| !ids.contains(text(&run["id"]))).cloned())
+            .map(|run| {
+                (
+                    SECTIONS
+                        .iter()
+                        .position(|section| *section == self.run_place(&run))
+                        .unwrap_or(0),
+                    run,
+                )
+            })
             .collect();
-        runs.sort_by_key(|(group, r)| {
-            (*group, std::cmp::Reverse(r["since"].as_u64().unwrap_or_default()))
+        runs.sort_by_key(|(group, run)| {
+            (*group, Reverse(run["since"].as_u64().unwrap_or_default()))
         });
-        self.runs = runs.into_iter().map(|(_, r)| r).collect();
+        self.runs = runs.into_iter().map(|(_, run)| run).collect();
     }
 
     /// A history row's section: `yours` in this worktree, else where `place` puts it.
-    pub(super) fn run_place(&self, r: &Value) -> &'static str {
-        let dir = Path::new(text(&r["dir"]));
+    pub(super) fn run_place(&self, run: &Value) -> &'static str {
+        let dir = Path::new(text(&run["dir"]));
         self.place(dir, if inside(&self.root, dir) { "yours" } else { "elsewhere" })
     }
 
@@ -275,7 +302,7 @@ impl App {
             .into_iter()
             .flatten()
             .chain(&self.runs)
-            .find(|r| text(&r["id"]) == id)
+            .find(|run| text(&run["id"]) == id)
     }
 
     /// The process on the right: the pinned one, else the selected target's latest.
@@ -288,7 +315,7 @@ impl App {
 
     /// Whether the shown run is a `collie exec` command, which can't be rerun by name.
     pub(super) fn shown_exec(&self) -> bool {
-        self.shown().is_some_and(|p| p["kind"] == "exec")
+        self.shown().is_some_and(|proc| proc["kind"] == "exec")
     }
 
     /// Pins process `id` and, given a `cursor`, loads its log from there, that record on top: the
@@ -298,10 +325,10 @@ impl App {
             self.run = Some(id);
             self.sync();
         }
-        let Some(c) = cursor else { return Ok(()) };
-        let v = request("logs", json!({"since": c}))?;
+        let Some(since) = cursor else { return Ok(()) };
+        let reply = request("logs", json!({"since": since}))?;
         let recs =
-            serde_json::from_value::<Vec<Record>>(v.at("records").clone()).unwrap_or_default();
+            serde_json::from_value::<Vec<Record>>(reply.at("records").clone()).unwrap_or_default();
         self.view = recs.into_iter().take(VIEW_CAP).map(Some).collect();
         self.expanded.fold_rows();
         (self.scroll, self.cursor) = (usize::MAX, usize::MAX);
@@ -314,13 +341,13 @@ impl App {
     // per-editor table if needed.
     pub(super) fn edit(&mut self, path: &str, line: u64) {
         let root = PathBuf::from(text(self.problems.at("root")));
-        let Ok(editor) = std::env::var("EDITOR") else {
-            drop(std::process::Command::new("open").arg(root.join(path)).spawn());
+        let Ok(editor) = env::var("EDITOR") else {
+            drop(Command::new("open").arg(root.join(path)).spawn());
             self.msg = format!("{path}:{line}");
             return;
         };
-        if std::env::var_os("HERDR_PANE_ID").is_some() {
-            let split = std::process::Command::new("herdr")
+        if env::var_os("HERDR_PANE_ID").is_some() {
+            let split = Command::new("herdr")
                 .args([
                     "pane",
                     "split",
@@ -334,45 +361,46 @@ impl App {
                 .output();
             let pane = split
                 .ok()
-                .filter(|o| o.status.success())
-                .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok());
-            if let Some(id) =
-                pane.as_ref().and_then(|v| v.at("result").at("pane").at("pane_id").as_str())
+                .filter(|out| out.status.success())
+                .and_then(|out| serde_json::from_slice::<Value>(&out.stdout).ok());
+            if let Some(id) = pane
+                .as_ref()
+                .and_then(|reply| reply.at("result").at("pane").at("pane_id").as_str())
             {
                 // `exec`, so the pane ends with the editor.
                 let cmd = format!("exec $EDITOR +{line} '{}'", path.replace('\'', r"'\''"));
-                if std::process::Command::new("herdr")
+                if Command::new("herdr")
                     .args(["pane", "run", id, &cmd])
                     .status()
-                    .is_ok_and(|s| s.success())
+                    .is_ok_and(|status| status.success())
                 {
                     return;
                 }
             }
         }
-        drop(execute!(std::io::stdout(), DisableMouseCapture));
+        drop(execute!(io::stdout(), DisableMouseCapture));
         super::restore();
-        let ran = std::process::Command::new("sh")
+        let ran = Command::new("sh")
             .args(["-c", r#"$EDITOR +"$1" "$2""#, "sh", &line.to_string(), path])
             .current_dir(&root)
             .status();
         drop(super::enter());
-        drop(execute!(std::io::stdout(), EnableMouseCapture));
+        drop(execute!(io::stdout(), EnableMouseCapture));
         drop(self.tx.send(json!({"event": "redraw"})));
-        if let Err(e) = ran {
-            self.msg = format!("{editor}: {e}");
+        if let Err(err) = ran {
+            self.msg = format!("{editor}: {err}");
         }
     }
 
     /// The pinned run, as an item (this worktree's target when it is one's), so actions apply to
     /// it; else the selected target.
     pub(super) fn current(&self) -> Option<Item> {
-        let Some(r) = self.pinned() else {
+        let Some(run) = self.pinned() else {
             return self.selected().cloned();
         };
         let it = Item {
-            name: text(&r["target"]).into(),
-            dir: text(&r["dir"]).into(),
+            name: text(&run["target"]).into(),
+            dir: text(&run["dir"]).into(),
             local: false,
         };
         Some(
@@ -388,11 +416,13 @@ impl App {
     /// and other projects.
     fn place(&self, dir: &Path, section: &'static str) -> &'static str {
         match section {
-            "elsewhere" if self.repo(dir).is_some_and(|r| self.repo(&self.root) == Some(r)) => {
+            "elsewhere"
+                if self.repo(dir).is_some_and(|repo| self.repo(&self.root) == Some(repo)) =>
+            {
                 "other worktrees"
             }
             "elsewhere" => "other projects",
-            s => s,
+            other => other,
         }
     }
 
@@ -401,7 +431,7 @@ impl App {
     fn repo(&self, dir: &Path) -> Option<PathBuf> {
         let mut repos = self.repos.borrow_mut();
         let found = repos.entry(dir.to_path_buf()).or_insert_with(|| {
-            let out = std::process::Command::new("git")
+            let out = Command::new("git")
                 .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
                 .current_dir(dir)
                 .output()
@@ -424,8 +454,11 @@ impl App {
     /// Reloads the stream when the shown process changed, and its results once it is an ended test
     /// run.
     pub(super) fn sync(&mut self) {
-        let p = self.shown();
-        let (id, pid) = (p.map(|p| text(&p["id"]).to_owned()), p.and_then(|p| p["pid"].as_u64()));
+        let current = self.shown();
+        let (id, pid) = (
+            current.map(|proc| text(&proc["id"]).to_owned()),
+            current.and_then(|proc| proc["pid"].as_u64()),
+        );
         if id == self.proc_id {
             self.pid = pid.or(self.pid);
             return self.load_report();
@@ -440,15 +473,15 @@ impl App {
             return;
         };
         match request("logs", json!({"process": shown_id})) {
-            Ok(v) => {
-                self.view = serde_json::from_value::<Vec<Record>>(v.at("records").clone())
+            Ok(reply) => {
+                self.view = serde_json::from_value::<Vec<Record>>(reply.at("records").clone())
                     .unwrap_or_default()
                     .into_iter()
                     .map(Some)
                     .collect();
             }
-            Err(e) => {
-                self.msg = format!("{e:#}");
+            Err(err) => {
+                self.msg = format!("{err:#}");
                 // Unloaded, so the next status retries instead of waiting on the process's next
                 // line.
                 self.proc_id = None;
@@ -462,36 +495,38 @@ impl App {
             Some("status") => self.on_status(frame),
             Some("targets") => {
                 let ts = frame.at("data").as_array().cloned().unwrap_or_default();
-                self.local =
-                    ts.iter().filter_map(|t| serde_json::from_value(t.clone()).ok()).collect();
+                self.local = ts
+                    .iter()
+                    .filter_map(|target| serde_json::from_value(target.clone()).ok())
+                    .collect();
                 self.sim = ts
                     .iter()
-                    .filter(|t| on_sim(t))
-                    .map(|t| (text(&t["name"]).into(), t["sim"].clone()))
+                    .filter(|target| on_sim(target))
+                    .map(|target| (text(&target["name"]).into(), target["sim"].clone()))
                     .collect();
                 // Here rather than at startup: simulator targets may first arrive after a reconnect
                 // (a fixed collie.toml).
                 if self.runtimes.is_none() && !self.sim.is_empty() {
                     let tx = self.tx.clone();
                     let sims = move || match request_with("sims", json!({}), false) {
-                        Ok(v) => tx.send(json!({"event": "sims", "data": v})),
-                        Err(e) => {
-                            tx.send(json!({"event": "sims", "error": format!("simulators: {e:#}")}))
-                        }
+                        Ok(reply) => tx.send(json!({"event": "sims", "data": reply})),
+                        Err(err) => tx.send(
+                            json!({"event": "sims", "error": format!("simulators: {err:#}")}),
+                        ),
                     };
-                    drop(std::thread::spawn(sims));
+                    drop(thread::spawn(sims));
                 }
                 self.msg = text(frame.at("msg")).into();
                 self.no_targets = if self.local.is_empty() {
-                    let cwd = std::env::current_dir().unwrap_or_else(|_| self.root.clone());
+                    let cwd = env::current_dir().unwrap_or_else(|_| self.root.clone());
                     no_targets(&cwd, &self.msg)
                 } else {
                     String::new()
                 };
                 // With `targets` because both come on (re)connect; runs ending later arrive in
                 // `status`.
-                if let Ok(v) = request_with("history", json!({}), false) {
-                    self.history = v.at("runs").as_array().cloned().unwrap_or_default();
+                if let Ok(reply) = request_with("history", json!({}), false) {
+                    self.history = reply.at("runs").as_array().cloned().unwrap_or_default();
                 }
                 self.rebuild_items();
                 self.refresh_tests();
@@ -503,7 +538,7 @@ impl App {
             Some("problems") => {
                 self.fetching = false;
                 match frame.at("error").as_str() {
-                    Some(e) => self.msg = e.replace('\n', " "),
+                    Some(err) => self.msg = err.replace('\n', " "),
                     None => self.problems = frame.at("data").clone(),
                 }
                 self.refresh_problems();
@@ -524,21 +559,21 @@ impl App {
                     .as_deref()
                     .is_some_and(|id| text(frame.at("data").at("process")) == id) =>
             {
-                if let Ok(r) = serde_json::from_value::<Record>(frame.at("data").clone()) {
+                if let Ok(record) = serde_json::from_value::<Record>(frame.at("data").clone()) {
                     // `scroll` and `cursor` count rows from the bottom, so while scrolled up, or
                     // with the cursor off the last line, they grow by the rows this record adds (as
                     // `rows()` draws it; 0 when filtered out) to keep the visible lines and the
                     // cursor's line still.
                     if self.scroll > 0 || self.focus == Focus::Logs && self.cursor > 0 {
                         let (filter, needle) = self.parsed_filter();
-                        if self.keeps(&r, &filter, &needle) {
+                        if self.keeps(&record, &filter, &needle) {
                             let added =
-                                self.record_rows(self.view.len(), &r, self.logs_width()).len();
+                                self.record_rows(self.view.len(), &record, self.logs_width()).len();
                             self.scroll = self.scroll.saturating_add(added);
                             self.cursor = self.cursor.saturating_add(added);
                         }
                     }
-                    self.view.push(Some(r));
+                    self.view.push(Some(record));
                     let excess = self.view.len().saturating_sub(VIEW_CAP);
                     if excess > 0 {
                         drop(self.view.drain(..excess));
@@ -553,12 +588,12 @@ impl App {
     /// `on_event` for a `status` frame: the new status, and the history when a process left it.
     fn on_status(&mut self, frame: &Value) {
         let before = self.selected().map(|i| (i.name.clone(), i.dir.clone()));
-        let ids = |s: &Value| {
-            s["processes"]
+        let ids = |status: &Value| {
+            status["processes"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .map(|p| text(&p["id"]).to_owned())
+                .map(|proc| text(&proc["id"]).to_owned())
                 .collect::<HashSet<_>>()
         };
         // A stop or a rerun drops processes from `status`, ended ones too; the daemon has recorded
@@ -566,8 +601,8 @@ impl App {
         let dropped =
             frame["dropped"] == true || !ids(&self.status).is_subset(&ids(&frame["data"]));
         self.status = frame["data"].clone();
-        if dropped && let Ok(v) = request_with("history", json!({}), false) {
-            self.history = v.at("runs").as_array().cloned().unwrap_or_default();
+        if dropped && let Ok(reply) = request_with("history", json!({}), false) {
+            self.history = reply.at("runs").as_array().cloned().unwrap_or_default();
         }
         self.rebuild_items();
         self.refresh_tests();
@@ -592,57 +627,76 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::symlink;
     use std::sync::mpsc;
 
     #[test]
     fn rows_split_into_yours_agents_and_elsewhere() {
         let root = Path::new("/w/repo");
         let it = |dir: &str, local: bool| Item { name: "x".into(), dir: dir.into(), local };
-        let p = |holder: &str, agent: Option<&str>, state: &str| {
+        let make_proc = |holder: &str, agent: Option<&str>, state: &str| {
             json!({
                 "holder": holder, "agent": agent, "state": state
             })
         };
-        let s = |item: &Item, run: Option<Value>| section(root, item, run.as_ref());
+        let section_of = |item: &Item, run: Option<Value>| section(root, item, run.as_ref());
         // A target: idle or the human's run is yours, an agent's live run is the agents', and it
         // returns once ended.
-        assert_eq!(s(&it("/w/repo", true), None), "yours");
+        assert_eq!(section_of(&it("/w/repo", true), None), "yours");
         assert_eq!(
-            s(&it("/w/repo", true), Some(p("w1:p1", None, "running"))),
+            section_of(&it("/w/repo", true), Some(make_proc("w1:p1", None, "running"))),
             "yours",
             "a pane without an agent"
         );
         assert_eq!(
-            s(&it("/w/repo", true), Some(p("host:42", None, "running"))),
+            section_of(&it("/w/repo", true), Some(make_proc("host:42", None, "running"))),
             "yours",
             "a shell outside herdr"
         );
-        assert_eq!(s(&it("/w/repo", true), Some(p("w1:p2", Some("claude"), "building"))), "agents");
-        assert_eq!(s(&it("/w/repo", true), Some(p("claude:s1", None, "running"))), "agents");
-        assert_eq!(s(&it("/w/repo", true), Some(p("claude:s1", None, "exited"))), "yours");
+        assert_eq!(
+            section_of(&it("/w/repo", true), Some(make_proc("w1:p2", Some("claude"), "building"))),
+            "agents"
+        );
+        assert_eq!(
+            section_of(&it("/w/repo", true), Some(make_proc("claude:s1", None, "running"))),
+            "agents"
+        );
+        assert_eq!(
+            section_of(&it("/w/repo", true), Some(make_proc("claude:s1", None, "exited"))),
+            "yours"
+        );
         // Processes that aren't targets: by holder inside the worktree (any subdir), else
         // elsewhere.
         assert_eq!(
-            s(&it("/w/repo/crates/a", false), Some(p("claude:s1", None, "exited"))),
+            section_of(
+                &it("/w/repo/crates/a", false),
+                Some(make_proc("claude:s1", None, "exited"))
+            ),
             "agents"
         );
-        assert_eq!(s(&it("/w/repo", false), Some(p("w1:p1", None, "running"))), "yours");
         assert_eq!(
-            s(&it("/w/repo-2", false), Some(p("claude:s1", None, "running"))),
+            section_of(&it("/w/repo", false), Some(make_proc("w1:p1", None, "running"))),
+            "yours"
+        );
+        assert_eq!(
+            section_of(&it("/w/repo-2", false), Some(make_proc("claude:s1", None, "running"))),
             "elsewhere",
             "a sibling worktree"
         );
-        assert_eq!(s(&it("/w/other", false), Some(p("w1:p1", None, "running"))), "elsewhere");
+        assert_eq!(
+            section_of(&it("/w/other", false), Some(make_proc("w1:p1", None, "running"))),
+            "elsewhere"
+        );
         // A dir reached through a symlink is in the worktree it resolves into, either way round.
         let tmp = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp/sections");
-        drop(std::fs::remove_dir_all(&tmp));
-        std::fs::create_dir_all(tmp.join("repo/sub")).unwrap();
-        std::os::unix::fs::symlink(tmp.join("repo"), tmp.join("link")).unwrap();
+        drop(fs::remove_dir_all(&tmp));
+        fs::create_dir_all(tmp.join("repo/sub")).unwrap();
+        symlink(tmp.join("repo"), tmp.join("link")).unwrap();
         let via = |dir: &Path| Item { dir: dir.into(), ..it("", false) };
-        let mine = Some(p("w1:p1", None, "running"));
+        let mine = Some(make_proc("w1:p1", None, "running"));
         assert_eq!(section(&tmp.join("repo"), &via(&tmp.join("link/sub")), mine.as_ref()), "yours");
         // `App` resolves its root once; a root reached through the link resolves to the repo.
-        let link_root = std::fs::canonicalize(tmp.join("link")).unwrap();
+        let link_root = fs::canonicalize(tmp.join("link")).unwrap();
         assert_eq!(section(&link_root, &via(&tmp.join("repo/sub")), mine.as_ref()), "yours");
         assert_eq!(section(&link_root, &via(&tmp.join("link/sub")), mine.as_ref()), "yours");
         assert_eq!(section(&link_root, &via(&tmp), mine.as_ref()), "elsewhere");
@@ -652,33 +706,35 @@ mod tests {
     fn running_targets_and_history_split_live_from_ended() {
         let mut app = App::new(mpsc::channel().0, "/w/repo".into());
         let target = |name: &str| {
-            let t = json!({
+            let target = json!({
                 "name": name, "ecosystem": "cargo", "dir": "/w/repo", "kind": "binary",
                 "package": null, "needs_port": false, "port": null, "target_dir": null
             });
-            serde_json::from_value::<Target>(t).unwrap()
+            serde_json::from_value::<Target>(target).unwrap()
         };
         app.local = vec![target("api"), target("web")];
-        let p = |id: &str, name: &str, dir: &str, kind: &str, holder: &str, ended: Option<u64>| {
-            let state = if ended.is_some() { "exited" } else { "running" };
-            json!({
-                "id": id, "target": name, "dir": dir, "kind": kind, "holder": holder,
-                "agent": null, "state": state, "since": id.parse::<u64>().unwrap(),
-                "ended_at": ended
-            })
-        };
+        let make_proc =
+            |id: &str, name: &str, dir: &str, kind: &str, holder: &str, ended: Option<u64>| {
+                let state = if ended.is_some() { "exited" } else { "running" };
+                json!({
+                    "id": id, "target": name, "dir": dir, "kind": kind, "holder": holder,
+                    "agent": null, "state": state, "since": id.parse::<u64>().unwrap(),
+                    "ended_at": ended
+                })
+            };
         app.status = json!({"processes": [
-            p("1", "api", "/w/repo", "binary", "w1:p1", None),
-            p("2", "srv", "/w/other", "binary", "w1:p1", None),
-            p("3", "web", "/w/repo", "binary", "claude:s1", None),
-            p("4", "check", "/w/repo", "exec", "w1:p1", None),
+            make_proc("1", "api", "/w/repo", "binary", "w1:p1", None),
+            make_proc("2", "srv", "/w/other", "binary", "w1:p1", None),
+            make_proc("3", "web", "/w/repo", "binary", "claude:s1", None),
+            make_proc("4", "check", "/w/repo", "exec", "w1:p1", None),
             // Ended this session: still in `status`, not yet in `history`.
-            p("5", "web", "/w/repo", "binary", "w1:p1", Some(6)),
-            p("6", "check", "/w/repo", "exec", "w1:p1", Some(7)),
+            make_proc("5", "web", "/w/repo", "binary", "w1:p1", Some(6)),
+            make_proc("6", "check", "/w/repo", "exec", "w1:p1", Some(7)),
         ]});
-        app.history = vec![p("0", "api", "/w/repo", "binary", "w1:p1", Some(1))];
+        app.history = vec![make_proc("0", "api", "/w/repo", "binary", "w1:p1", Some(1))];
         app.rebuild_items();
-        let running: Vec<_> = app.running.iter().map(|(s, run)| (*s, text(&run["id"]))).collect();
+        let running: Vec<_> =
+            app.running.iter().map(|(section, run)| (*section, text(&run["id"]))).collect();
         assert_eq!(
             running,
             [
@@ -689,7 +745,10 @@ mod tests {
             ]
         );
         assert_eq!(app.items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["api", "web"]);
-        assert_eq!(app.runs.iter().map(|r| text(&r["id"])).collect::<Vec<_>>(), ["6", "5", "0"]);
+        assert_eq!(
+            app.runs.iter().map(|run| text(&run["id"])).collect::<Vec<_>>(),
+            ["6", "5", "0"]
+        );
         // A pinned process that ends stays pinned, found in `status`; then in `history` once a
         // rerun drops it from `status`.
         app.run = Some("6".into());

@@ -8,17 +8,17 @@ pub(super) fn fixture(name: &str) -> PathBuf {
 
 /// Each output line of `cmd` with the level `classify` gives it, and the exit code.
 pub(super) fn classified(
-    e: &dyn Ecosystem,
+    eco: &dyn Ecosystem,
     mut cmd: Command,
 ) -> (Vec<(Level, String)>, Option<i32>) {
     let out = cmd
         .env("CARGO_TARGET_DIR", concat!(env!("CARGO_MANIFEST_DIR"), "/target/fixtures"))
         .output()
         .unwrap();
-    let lines = |b: &[u8], src| {
-        String::from_utf8_lossy(b)
+    let lines = |bytes: &[u8], src| {
+        String::from_utf8_lossy(bytes)
             .lines()
-            .map(|l| e.classify(src, l))
+            .map(|line| eco.classify(src, line))
             .collect::<Vec<_>>()
     };
     let mut all = lines(&out.stdout, Source::Stdout);

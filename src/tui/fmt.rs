@@ -2,19 +2,21 @@ use crate::eco::Level;
 use ratatui_core::style::Style;
 use ratatui_core::text::{Line, Span};
 use serde_json::Value;
+use std::mem;
+use std::process::Command;
 use std::time::Duration;
 
-pub(super) fn text(v: &Value) -> &str {
-    v.as_str().unwrap_or_default()
+pub(super) fn text(value: &Value) -> &str {
+    value.as_str().unwrap_or_default()
 }
 
 /// A span of `ms` in its two largest units, rounded down: `42s`, `12m`, `3h5m`, `9d20h`.
 pub(crate) fn ago(ms: u64) -> String {
     match Duration::from_millis(ms).as_secs() {
-        s if s < 60 => format!("{s}s"),
-        s if s < 3600 => format!("{}m", s.div_euclid(60)),
-        s if s < 86_400 => format!("{}h{}m", s.div_euclid(3600), s.div_euclid(60) % 60),
-        s => format!("{}d{}h", s.div_euclid(86_400), s.div_euclid(3600) % 24),
+        secs if secs < 60 => format!("{secs}s"),
+        secs if secs < 3600 => format!("{}m", secs.div_euclid(60)),
+        secs if secs < 86_400 => format!("{}h{}m", secs.div_euclid(3600), secs.div_euclid(60) % 60),
+        secs => format!("{}d{}h", secs.div_euclid(86_400), secs.div_euclid(3600) % 24),
     }
 }
 
@@ -30,7 +32,7 @@ pub(super) fn elide(path: &str, max: usize) -> String {
         .chars()
         .skip(n.saturating_sub(room.saturating_sub(head.chars().count())))
         .collect();
-    format!("{head}…{tail}")
+    format!("{head}\u{2026}{tail}")
 }
 
 /// A test's duration: `12ms`, `1.2s`.
@@ -46,20 +48,20 @@ pub(super) fn secs(ms: u64) -> String {
 // ponytail: read once, so a DST switch mid-session shifts times by an hour until the pane reopens;
 // a tz crate would fix it.
 pub(super) fn utc_offset() -> i64 {
-    let out = std::process::Command::new("date")
+    let out = Command::new("date")
         .arg("+%z")
         .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned());
     let Ok(z) = out else { return 0 };
     let (sign, digits) = z
         .strip_prefix('-')
-        .map_or_else(|| (1_i64, z.trim_start_matches('+')), |d| (-1, d));
+        .map_or_else(|| (1_i64, z.trim_start_matches('+')), |rest| (-1, rest));
     match (
-        digits.get(..2).and_then(|h| h.parse::<i64>().ok()),
-        digits.get(2..4).and_then(|m| m.parse::<i64>().ok()),
+        digits.get(..2).and_then(|hours| hours.parse::<i64>().ok()),
+        digits.get(2..4).and_then(|mins| mins.parse::<i64>().ok()),
     ) {
-        (Some(h), Some(m)) => {
-            sign.saturating_mul(h.saturating_mul(3600).saturating_add(m.saturating_mul(60)))
+        (Some(hours), Some(mins)) => {
+            sign.saturating_mul(hours.saturating_mul(3600).saturating_add(mins.saturating_mul(60)))
         }
         _ => 0,
     }
@@ -78,8 +80,8 @@ pub(super) fn clock(ms: u64, offset: i64) -> String {
     )
 }
 
-pub(super) const fn level_style(l: Level) -> Style {
-    match l {
+pub(super) const fn level_style(level: Level) -> Style {
+    match level {
         Level::Error => Style::new().red(),
         Level::Warn => Style::new().yellow(),
         Level::Debug => Style::new().dark_gray(),
@@ -87,15 +89,15 @@ pub(super) const fn level_style(l: Level) -> Style {
     }
 }
 
-pub(super) fn line_text(l: &Line<'_>) -> String {
-    l.spans.iter().map(|s| s.content.as_ref()).collect()
+pub(super) fn line_text(line: &Line<'_>) -> String {
+    line.spans.iter().map(|span| span.content.as_ref()).collect()
 }
 
-/// `s` without U+FE0F (emoji presentation), so `ℹ️` shows as its one-cell text form `ℹ`. Terminal
-/// layers disagree on that sequence's width; under herdr in Ghostty the rest of the row drew one
-/// cell right of where ratatui put it, leaving its last character in the border.
-pub(super) fn text_form(s: &str) -> String {
-    s.replace('\u{fe0f}', "")
+/// `text` without U+FE0F (emoji presentation), so `ℹ️` shows as its one-cell text form `ℹ`.
+/// Terminal layers disagree on that sequence's width; under herdr in Ghostty the rest of the row
+/// drew one cell right of where ratatui put it, leaving its last character in the border.
+pub(super) fn text_form(text: &str) -> String {
+    text.replace('\u{fe0f}', "")
 }
 
 /// Splits `line` into rows at most `width` cells wide, keeping each span's style; a wide glyph that
@@ -108,14 +110,14 @@ pub(super) fn wrap(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
     let mut used = 0_usize;
     for span in line.spans {
         let mut chunk = String::new();
-        for c in span.content.chars() {
-            let w = Span::raw(&*c.encode_utf8(&mut [0; 4])).width();
+        for ch in span.content.chars() {
+            let w = Span::raw(&*ch.encode_utf8(&mut [0; 4])).width();
             if used > 0 && used.saturating_add(w) > width {
-                row.spans.push(Span::styled(std::mem::take(&mut chunk), span.style));
-                out.push(std::mem::replace(&mut row, Line::default().style(line.style)));
+                row.spans.push(Span::styled(mem::take(&mut chunk), span.style));
+                out.push(mem::replace(&mut row, Line::default().style(line.style)));
                 used = 0;
             }
-            chunk.push(c);
+            chunk.push(ch);
             used = used.saturating_add(w);
         }
         row.spans.push(Span::styled(chunk, span.style));
@@ -164,29 +166,30 @@ mod tests {
         assert_eq!(rows[1].spans[1].style, Style::new().dim());
         assert_eq!(wrap(Line::from("ab"), 3).len(), 1);
         // By display width: `✅` is one char but two cells, so it doesn't fit after `ab` in 3.
-        let wide = wrap(Line::from("ab✅cd"), 3);
-        assert_eq!(wide.iter().map(line_text).collect::<Vec<_>>(), ["ab", "✅c", "d"]);
+        let wide = wrap(Line::from("ab\u{2705}cd"), 3);
+        assert_eq!(wide.iter().map(line_text).collect::<Vec<_>>(), ["ab", "\u{2705}c", "d"]);
     }
 
     #[test]
     fn an_emoji_presentation_glyph_logs_in_its_one_cell_form() {
         let mut app = App::new(mpsc::channel().0, "/w".into());
         app.meta = Meta { shown: BTreeSet::new() };
-        let line = "2026-10-29 16:04:10.946737+0100 Demo_Dev[41709:12037739] [system] ℹ\u{fe0f} \
-                    INFO: [nav-check] syncToolbar ✅ done";
-        let r = Record {
+        let line = "2026-10-29 16:04:10.946737+0100 Demo_Dev[41709:12037739] [system] \
+                    \u{2139}\u{fe0f} INFO: [nav-check] syncToolbar \u{2705} done";
+        let record = Record {
             ts: 0,
             source: Source::Stdout,
             level: Level::Info,
             line: line.into(),
         };
         for width in [20, 33, 47, 60] {
-            let rows = app.record_rows(0, &r, width);
+            let rows = app.record_rows(0, &record, width);
             assert!(
-                rows.iter().all(|l| l.width() <= width && !line_text(l).contains('\u{fe0f}')),
+                rows.iter()
+                    .all(|row| row.width() <= width && !line_text(row).contains('\u{fe0f}')),
                 "{width}: {rows:?}"
             );
-            assert!(rows.iter().map(line_text).collect::<String>().contains("ℹ INFO"));
+            assert!(rows.iter().map(line_text).collect::<String>().contains("\u{2139} INFO"));
         }
     }
 }

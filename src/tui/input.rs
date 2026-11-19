@@ -11,10 +11,10 @@ use std::collections::HashSet;
 pub(super) const KEYS: [(&str, &str, &str); 53] = [
     ("anywhere", "q", "quit"),
     ("anywhere", "?", "these keys; ? or esc closes"),
-    ("anywhere", "tab ⇧tab", "next / previous block"),
+    ("anywhere", "tab \u{21e7}tab", "next / previous block"),
     ("anywhere", "1-5", "targets, tests, history, dibs, problems"),
     ("anywhere", "z", "hide / show the sidebar"),
-    ("anywhere", "j/k ↑/↓", "move in the focused list"),
+    ("anywhere", "j/k \u{2191}/\u{2193}", "move in the focused list"),
     ("anywhere", "r", "run, build or restart"),
     ("anywhere", "F", "rerun the failed tests"),
     ("anywhere", "s", "stop"),
@@ -23,8 +23,8 @@ pub(super) const KEYS: [(&str, &str, &str); 53] = [
     ("anywhere", "f", "filter the logs"),
     ("anywhere", "/", "search the logs"),
     ("anywhere", "v", "metadata columns"),
-    ("running, history", "←/→", "previous / next section"),
-    ("logs", "j/k ↑/↓", "move the cursor a record"),
+    ("running, history", "\u{2190}/\u{2192}", "previous / next section"),
+    ("logs", "j/k \u{2191}/\u{2193}", "move the cursor a record"),
     ("logs", "enter", "expand / fold the record"),
     ("logs", "esc", "back to the sidebar"),
     ("logs, from anywhere", "m", "add a mark"),
@@ -34,16 +34,16 @@ pub(super) const KEYS: [(&str, &str, &str); 53] = [
     ("logs, from anywhere", "c", "clear"),
     ("logs, from anywhere", "g G", "top / end (home end)"),
     ("logs, from anywhere", "pgup pgdn", "a page up / down"),
-    ("report", "j/k ↑/↓", "select a failure"),
+    ("report", "j/k \u{2191}/\u{2193}", "select a failure"),
     ("report", "enter", "open it in the logs"),
     ("report", "r", "rerun it"),
     ("tests tab", "enter", "fold / open a failure"),
-    ("tests tab", "←/→", "fold / unfold"),
+    ("tests tab", "\u{2190}/\u{2192}", "fold / unfold"),
     ("tests tab", "space", "mark a test or group"),
     ("tests tab", "r", "run it, or the marked"),
     ("tests tab", "esc", "unmark all"),
     ("problems tab", "enter", "edit at the line / fold"),
-    ("problems tab", "←/→", "fold / unfold"),
+    ("problems tab", "\u{2190}/\u{2192}", "fold / unfold"),
     ("problems tab", "b", "new only / all"),
     ("problems tab", "w", "next kind"),
     ("problems tab", "u", "rescan"),
@@ -66,43 +66,43 @@ pub(super) const KEYS: [(&str, &str, &str); 53] = [
 
 impl App {
     /// False to quit.
-    pub(super) fn key(&mut self, k: KeyCode) -> bool {
+    pub(super) fn key(&mut self, code: KeyCode) -> bool {
         if self.list_open() {
-            self.key_list(k);
+            self.key_list(code);
             return true;
         }
         if self.input == Some(Input::Meta) {
-            self.key_meta(k);
+            self.key_meta(code);
             return true;
         }
         if self.input == Some(Input::Help) {
-            self.key_help(k);
+            self.key_help(code);
             return true;
         }
         if let Some(input) = self.input {
-            self.key_text(input, k);
+            self.key_text(input, code);
             return true;
         }
-        if let Some(p) = &self.prompt {
-            let a = match (p, k) {
+        if let Some(prompt) = &self.prompt {
+            let picked = match (prompt, code) {
                 (Prompt::Take(_, _, only), KeyCode::Char('y')) => Some(Act::Take(only.clone())),
                 (Prompt::Lease(id), KeyCode::Char('x')) => Some(Act::Release(*id)),
                 (Prompt::Lease(id), KeyCode::Char('n')) => Some(Act::Renew(*id)),
                 (_, KeyCode::Esc | KeyCode::Char('n')) => Some(Act::Cancel),
                 _ => None,
             };
-            if let Some(a) = a {
-                self.act(a);
+            if let Some(act) = picked {
+                self.act(act);
             }
             return true;
         }
-        match k {
+        match code {
             KeyCode::Char('q') => return false,
             KeyCode::Char('?') => self.act(Act::Edit(Input::Help)),
             KeyCode::Char('z') => self.act(Act::Sidebar),
-            KeyCode::Char(c @ '1'..='5') => {
-                if let Some(&(t, ..)) = TABS.get("12345".find(c).unwrap_or_default()) {
-                    self.act(Act::Tab(t));
+            KeyCode::Char(digit @ '1'..='5') => {
+                if let Some(&(tab, ..)) = TABS.get("12345".find(digit).unwrap_or_default()) {
+                    self.act(Act::Tab(tab));
                 }
             }
             KeyCode::Tab if self.sidebar => self.cycle_focus(false),
@@ -118,7 +118,9 @@ impl App {
                 }
             }
             KeyCode::Char('t')
-                if self.shown().is_some_and(|p| p["kind"] == "test" || !p["tests"].is_null()) =>
+                if self
+                    .shown()
+                    .is_some_and(|proc| proc["kind"] == "test" || !proc["tests"].is_null()) =>
             {
                 self.act(Act::View(!self.report_on()));
             }
@@ -148,15 +150,15 @@ impl App {
             | KeyCode::Menu
             | KeyCode::KeypadBegin
             | KeyCode::Media(_)
-            | KeyCode::Modifier(_) => self.key_focused(k),
+            | KeyCode::Modifier(_) => self.key_focused(code),
         }
         true
     }
 
     /// `key` in the focused logs, a test run's report or the dibs tab; any other key goes on to
     /// `key_tabs`.
-    fn key_focused(&mut self, k: KeyCode) {
-        match k {
+    fn key_focused(&mut self, code: KeyCode) {
+        match code {
             KeyCode::Char('j') | KeyCode::Down if self.focus == Focus::Logs && self.report_on() => {
                 self.report_sel = self
                     .report_sel
@@ -167,17 +169,17 @@ impl App {
                 self.report_sel = self.report_sel.saturating_sub(1);
             }
             KeyCode::Enter if self.focus == Focus::Logs && self.report_on() => {
-                let f = self.report_failures().get(self.report_sel).map(|t| {
+                let failure = self.report_failures().get(self.report_sel).map(|test| {
                     (
-                        text(t.at("process")).to_owned(),
-                        t.at("failure").at("cursor").as_str().map(String::from),
+                        text(test.at("process")).to_owned(),
+                        test.at("failure").at("cursor").as_str().map(String::from),
                     )
                 });
                 let build = self
                     .shown()
-                    .filter(|p| p["stage"] == "unbuilt" && !p["ended_at"].is_null())
-                    .map(|p| (text(&p["id"]).to_owned(), None));
-                if let Some((id, cursor)) = f.or(build) {
+                    .filter(|proc| proc["stage"] == "unbuilt" && !proc["ended_at"].is_null())
+                    .map(|proc| (text(&proc["id"]).to_owned(), None));
+                if let Some((id, cursor)) = failure.or(build) {
                     self.act(Act::Failure(id, cursor));
                 }
             }
@@ -219,15 +221,15 @@ impl App {
             | KeyCode::Menu
             | KeyCode::KeypadBegin
             | KeyCode::Media(_)
-            | KeyCode::Modifier(_) => self.key_tabs(k),
+            | KeyCode::Modifier(_) => self.key_tabs(code),
         }
     }
 
     /// `key` while the runtime or device list is open.
-    fn key_list(&mut self, k: KeyCode) {
+    fn key_list(&mut self, code: KeyCode) {
         let device = self.input == Some(Input::Device);
         let last = self.list().0.len().saturating_sub(1);
-        match k {
+        match code {
             KeyCode::Down | KeyCode::Tab => {
                 self.pick = if self.pick >= last {
                     0
@@ -248,8 +250,8 @@ impl App {
             // list height if they drift
             KeyCode::PageDown => self.pick = self.pick.saturating_add(self.page.max(1)).min(last),
             KeyCode::PageUp => self.pick = self.pick.saturating_sub(self.page.max(1)),
-            KeyCode::Char(c) if device => {
-                self.device.push(c);
+            KeyCode::Char(ch) if device => {
+                self.device.push(ch);
                 self.pick = 0;
             }
             KeyCode::Backspace if device => {
@@ -281,8 +283,8 @@ impl App {
     }
 
     /// `key` while the metadata toggles are open.
-    fn key_meta(&mut self, k: KeyCode) {
-        match k {
+    fn key_meta(&mut self, code: KeyCode) {
+        match code {
             KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
                 self.pick =
                     self.pick.saturating_add(1).checked_rem(Col::ALL.len()).unwrap_or_default();
@@ -318,8 +320,8 @@ impl App {
     }
 
     /// `key` while the help screen is open.
-    const fn key_help(&mut self, k: KeyCode) {
-        match k {
+    const fn key_help(&mut self, code: KeyCode) {
+        match code {
             KeyCode::Char('?') | KeyCode::Esc => self.input = None,
             KeyCode::Char('j') | KeyCode::Down => self.pick = self.pick.saturating_add(1),
             KeyCode::Char('k') | KeyCode::Up => self.pick = self.pick.saturating_sub(1),
@@ -351,15 +353,15 @@ impl App {
     }
 
     /// `key` while `input`, the filter or the search, is being typed into.
-    fn key_text(&mut self, input: Input, k: KeyCode) {
-        let s = if input == Input::Filter {
+    fn key_text(&mut self, input: Input, code: KeyCode) {
+        let typed = if input == Input::Filter {
             &mut self.filter
         } else {
             &mut self.search
         };
-        match k {
-            KeyCode::Char(c) => s.push(c),
-            KeyCode::Backspace => _ = s.pop(),
+        match code {
+            KeyCode::Char(ch) => typed.push(ch),
+            KeyCode::Backspace => _ = typed.pop(),
             KeyCode::Enter | KeyCode::Esc => self.input = None,
             KeyCode::Left
             | KeyCode::Right
@@ -388,31 +390,32 @@ impl App {
     }
 
     /// `key` in the problems tab; any other key goes on to `key_tests`.
-    fn key_tabs(&mut self, k: KeyCode) {
-        match k {
+    fn key_tabs(&mut self, code: KeyCode) {
+        match code {
             KeyCode::Enter | KeyCode::Left | KeyCode::Right if self.focus == Focus::Problems => {
                 let rows = self.problem_rows();
                 let Some(row) = rows.get(self.problems_sel) else {
                     return;
                 };
-                let unfolded =
-                    rows.get(self.problems_sel.saturating_add(1)).is_some_and(|r| r.depth == 1);
-                match (&row.item, k) {
-                    (Some(p), KeyCode::Enter) if p["path"] == "" => {
+                let unfolded = rows
+                    .get(self.problems_sel.saturating_add(1))
+                    .is_some_and(|next| next.depth == 1);
+                match (&row.item, code) {
+                    (Some(problem), KeyCode::Enter) if problem["path"] == "" => {
                         self.msg = "no file to open: the build failed without one".into();
                     }
-                    (Some(p), KeyCode::Enter) if p["resolved"] == false => {
-                        self.msg = format!("{} isn't in this worktree", text(&p["path"]));
+                    (Some(problem), KeyCode::Enter) if problem["resolved"] == false => {
+                        self.msg = format!("{} isn't in this worktree", text(&problem["path"]));
                     }
-                    (Some(p), KeyCode::Enter) => {
-                        self.edit(text(&p["path"]), p["line"].as_u64().unwrap_or(1));
+                    (Some(problem), KeyCode::Enter) => {
+                        self.edit(text(&problem["path"]), problem["line"].as_u64().unwrap_or(1));
                     }
                     (Some(_), KeyCode::Left) => {
                         self.problems_sel = rows
                             .get(..self.problems_sel)
                             .unwrap_or_default()
                             .iter()
-                            .rposition(|r| r.depth == 0)
+                            .rposition(|above| above.depth == 0)
                             .unwrap_or(0);
                     }
                     (None, KeyCode::Enter) => {
@@ -467,22 +470,22 @@ impl App {
             | KeyCode::Menu
             | KeyCode::KeypadBegin
             | KeyCode::Media(_)
-            | KeyCode::Modifier(_) => self.key_tests(k),
+            | KeyCode::Modifier(_) => self.key_tests(code),
         }
     }
 
     /// `key` in the tests tab; any other key goes on to `key_actions`.
-    fn key_tests(&mut self, k: KeyCode) {
-        match k {
+    fn key_tests(&mut self, code: KeyCode) {
+        match code {
             KeyCode::Enter if self.focus == Focus::Tests => {
                 let rows = self.tree_rows();
                 let Some(row) = rows.get(self.test_sel) else {
                     return;
                 };
                 match &row.item {
-                    Some(t) if t.at("status") == "failed" => self.act(Act::Failure(
-                        text(t.at("process")).into(),
-                        t.at("failure").at("cursor").as_str().map(String::from),
+                    Some(test) if test.at("status") == "failed" => self.act(Act::Failure(
+                        text(test.at("process")).into(),
+                        test.at("failure").at("cursor").as_str().map(String::from),
                     )),
                     None if !self.open.remove(&row.key) => _ = self.open.insert(row.key.clone()),
                     _ => {}
@@ -495,12 +498,13 @@ impl App {
                 };
                 if row.item.is_some() || !self.open.remove(&row.key) {
                     let above = rows.get(..self.test_sel).unwrap_or_default();
-                    let parent = above.iter().rposition(|r| r.depth < row.depth);
+                    let parent = above.iter().rposition(|candidate| candidate.depth < row.depth);
                     self.test_sel = parent.unwrap_or(self.test_sel);
                 }
             }
             KeyCode::Right if self.focus == Focus::Tests => {
-                if let Some(row) = self.tree_rows().get(self.test_sel).filter(|r| r.item.is_none())
+                if let Some(row) =
+                    self.tree_rows().get(self.test_sel).filter(|candidate| candidate.item.is_none())
                 {
                     _ = self.open.insert(row.key.clone());
                 }
@@ -531,14 +535,14 @@ impl App {
             | KeyCode::Menu
             | KeyCode::KeypadBegin
             | KeyCode::Media(_)
-            | KeyCode::Modifier(_) => self.key_actions(k),
+            | KeyCode::Modifier(_) => self.key_actions(code),
         }
     }
 
     /// `key`'s keys that `key_tests` leaves: moving, running and the simulator; any other key goes
     /// on to `key_logs`.
-    fn key_actions(&mut self, k: KeyCode) {
-        match k {
+    fn key_actions(&mut self, code: KeyCode) {
+        match code {
             KeyCode::Left => self.section_jump(false),
             KeyCode::Right => self.section_jump(true),
             KeyCode::Char('v') => self.act(Act::Edit(Input::Meta)),
@@ -552,11 +556,11 @@ impl App {
                 let id = self
                     .report_failures()
                     .get(self.report_sel)
-                    .and_then(|t| t["id"].as_str().map(String::from));
+                    .and_then(|test| test["id"].as_str().map(String::from));
                 self.act(Act::Run(id.into_iter().collect()));
             }
             KeyCode::Char('r' | 'R') if self.focus == Focus::Tests && self.marked().is_empty() => {
-                let id = self.tree_rows().get(self.test_sel).and_then(|r| self.row_id(r));
+                let id = self.tree_rows().get(self.test_sel).and_then(|row| self.row_id(row));
                 self.act(Act::Run(id.into_iter().collect()));
             }
             KeyCode::Char('r' | 'R') => self.act(Act::Run(self.marked())),
@@ -571,13 +575,15 @@ impl App {
             KeyCode::Char('f') => self.act(Act::Edit(Input::Filter)),
             KeyCode::Char('/') => self.act(Act::Edit(Input::Search)),
             KeyCode::Char('d')
-                if self.sim_choice().is_some_and(|(_, c)| !c.at("physical").is_object()) =>
+                if self
+                    .sim_choice()
+                    .is_some_and(|(_, choice)| !choice.at("physical").is_object()) =>
             {
                 self.act(Act::Edit(Input::Device));
             }
             KeyCode::Char('h') => {
                 if let Some((_, cur)) =
-                    self.sim_choice().filter(|(_, c)| !c.at("physical").is_object())
+                    self.sim_choice().filter(|(_, choice)| !choice.at("physical").is_object())
                 {
                     self.act(Act::Head(cur.at("head") != true));
                 }
@@ -607,21 +613,25 @@ impl App {
             | KeyCode::Menu
             | KeyCode::KeypadBegin
             | KeyCode::Media(_)
-            | KeyCode::Modifier(_) => self.key_logs(k),
+            | KeyCode::Modifier(_) => self.key_logs(code),
         }
     }
 
     /// `key_actions`' keys for the logs from anywhere: matches, marks, scrolling, folding and
     /// clearing.
-    fn key_logs(&mut self, k: KeyCode) {
-        match k {
+    fn key_logs(&mut self, code: KeyCode) {
+        match code {
             // `rows()` reverses matching lines; matching the row text instead would also hit the
             // metadata columns.
             KeyCode::Char('n') => {
-                self.jump(true, |_, (l, _)| l.style.add_modifier.contains(Modifier::REVERSED));
+                self.jump(true, |_, (line, _)| {
+                    line.style.add_modifier.contains(Modifier::REVERSED)
+                });
             }
             KeyCode::Char('N') => {
-                self.jump(false, |_, (l, _)| l.style.add_modifier.contains(Modifier::REVERSED));
+                self.jump(false, |_, (line, _)| {
+                    line.style.add_modifier.contains(Modifier::REVERSED)
+                });
             }
             KeyCode::Char('[') => {
                 self.jump(true, |app, (_, i)| app.view.get(*i).is_some_and(Option::is_none));
@@ -670,10 +680,10 @@ impl App {
         }
     }
 
-    pub(super) fn mouse(&mut self, m: MouseEvent) {
-        let at = Position::new(m.column, m.row);
+    pub(super) fn mouse(&mut self, mouse: MouseEvent) {
+        let at = Position::new(mouse.column, mouse.row);
         let last = self.list().0.len().saturating_sub(1);
-        match m.kind {
+        match mouse.kind {
             MouseEventKind::ScrollUp if self.list_open() => self.pick = self.pick.saturating_sub(3),
             MouseEventKind::ScrollDown if self.list_open() => {
                 self.pick = self.pick.saturating_add(3).min(last);
@@ -685,9 +695,10 @@ impl App {
                 self.pick = self.pick.saturating_add(3);
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                if let Some((_, a)) = self.hits.iter().rev().find(|(r, _)| r.contains(at)).cloned()
+                if let Some((_, act)) =
+                    self.hits.iter().rev().find(|(rect, _)| rect.contains(at)).cloned()
                 {
-                    self.act(a);
+                    self.act(act);
                 }
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
@@ -698,7 +709,7 @@ impl App {
                 } else {
                     self.tab
                 };
-                self.step(m.kind == MouseEventKind::ScrollDown);
+                self.step(mouse.kind == MouseEventKind::ScrollDown);
             }
             MouseEventKind::ScrollUp if self.logs_area.contains(at) => {
                 self.scroll = self.scroll.saturating_add(3);
@@ -720,13 +731,13 @@ impl App {
     /// The pinned run's row in the history.
     pub(super) fn run_row(&self) -> Option<usize> {
         let id = self.run.as_ref()?;
-        self.runs.iter().position(|r| text(&r["id"]) == id)
+        self.runs.iter().position(|run| text(&run["id"]) == id)
     }
 
     /// The pinned process's row in the running block.
     pub(super) fn live_row(&self) -> Option<usize> {
         let id = self.run.as_ref()?;
-        self.running.iter().position(|(_, p)| text(&p["id"]) == id)
+        self.running.iter().position(|(_, proc)| text(&proc["id"]) == id)
     }
 
     /// The dibs tab's selectable rows: leases, not queue waiters.
@@ -736,16 +747,16 @@ impl App {
 
     /// The logs keep what shows; the targets tab shows its selection's latest run; the running
     /// block and the history pin their first row unless one is.
-    pub(super) fn focus_on(&mut self, f: Focus) {
-        match f {
+    pub(super) fn focus_on(&mut self, focus: Focus) {
+        match focus {
             Focus::Logs => {
-                self.focus = f;
+                self.focus = focus;
                 self.cursor = self.scroll;
             }
             Focus::Running => self.act(Act::Live(self.live_row().unwrap_or(0))),
             Focus::Targets => self.act(Act::Select(self.sel)),
             Focus::History => self.act(Act::Past(self.run_row().unwrap_or(0))),
-            Focus::Tests | Focus::Dibs | Focus::Problems => self.focus = f,
+            Focus::Tests | Focus::Dibs | Focus::Problems => self.focus = focus,
         }
     }
 
@@ -753,17 +764,17 @@ impl App {
     /// list.
     fn cycle_focus(&mut self, back: bool) {
         let order = [self.tab, Focus::Running, Focus::Logs];
-        let at = order.iter().position(|f| *f == self.focus).unwrap_or(0);
-        for k in 1..order.len() {
+        let at = order.iter().position(|focus| *focus == self.focus).unwrap_or(0);
+        for step in 1..order.len() {
             let i = if back {
-                at.saturating_add(order.len()).saturating_sub(k)
+                at.saturating_add(order.len()).saturating_sub(step)
             } else {
-                at.saturating_add(k)
+                at.saturating_add(step)
             };
-            let Some(&f) = order.get(i.checked_rem(order.len()).unwrap_or_default()) else {
+            let Some(&next) = order.get(i.checked_rem(order.len()).unwrap_or_default()) else {
                 continue;
             };
-            let empty = match f {
+            let empty = match next {
                 Focus::Running => self.running.is_empty(),
                 Focus::Targets => self.items.is_empty(),
                 Focus::History => self.runs.is_empty(),
@@ -771,7 +782,7 @@ impl App {
                 Focus::Tests | Focus::Problems | Focus::Logs => false,
             };
             if !empty {
-                return self.focus_on(f);
+                return self.focus_on(next);
             }
         }
     }
@@ -781,8 +792,8 @@ impl App {
     fn step(&mut self, down: bool) {
         let to = |at: Option<usize>, len: usize| match at {
             None => 0,
-            Some(at) if down => at.saturating_add(1).min(len.saturating_sub(1)),
-            Some(at) => at.saturating_sub(1),
+            Some(pos) if down => pos.saturating_add(1).min(len.saturating_sub(1)),
+            Some(pos) => pos.saturating_sub(1),
         };
         match self.focus {
             Focus::Running => self.act(Act::Live(to(self.live_row(), self.running.len()))),
@@ -801,11 +812,12 @@ impl App {
     /// one (from a section's first row) / this one.
     fn section_jump(&mut self, next: bool) {
         let (secs, at): (Vec<&str>, usize) = match self.focus {
-            Focus::Running => {
-                (self.running.iter().map(|(s, _)| *s).collect(), self.live_row().unwrap_or(0))
-            }
+            Focus::Running => (
+                self.running.iter().map(|(section, _)| *section).collect(),
+                self.live_row().unwrap_or(0),
+            ),
             Focus::History => (
-                self.runs.iter().map(|r| self.run_place(r)).collect(),
+                self.runs.iter().map(|run| self.run_place(run)).collect(),
                 self.run_row().unwrap_or(0),
             ),
             Focus::Targets | Focus::Tests | Focus::Dibs | Focus::Problems | Focus::Logs => return,
@@ -817,7 +829,9 @@ impl App {
         } else {
             let start = (0..at).rev().take_while(|&i| sec(i) == Some(cur)).last().unwrap_or(at);
             let prev = if start == at { start.checked_sub(1) } else { Some(start) };
-            prev.map(|p| (0..=p).rev().take_while(|&i| sec(i) == sec(p)).last().unwrap_or(p))
+            prev.map(|last| {
+                (0..=last).rev().take_while(|&i| sec(i) == sec(last)).last().unwrap_or(last)
+            })
         };
         if let Some(i) = to {
             self.act(if self.focus == Focus::Running {

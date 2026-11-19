@@ -11,6 +11,8 @@ use ratatui_core::text::{Line, Span};
 use ratatui_widgets::block::Block;
 use ratatui_widgets::paragraph::{Paragraph, Wrap};
 use serde_json::Value;
+use std::fs;
+use std::fs::DirEntry;
 use std::path::Path;
 
 /// A lease's index among the selectable ones, and its id.
@@ -19,26 +21,27 @@ type LeaseAt = (usize, u64);
 impl App {
     /// Every live process, under section headers; the window follows the pinned one, and the title
     /// counts what is out of view.
-    pub(super) fn draw_running(&mut self, f: &mut Frame<'_>, area: Rect) {
-        let secs: Vec<&'static str> = self.running.iter().map(|(s, _)| *s).collect();
+    pub(super) fn draw_running(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        let secs: Vec<&'static str> = self.running.iter().map(|(section, _)| *section).collect();
         let mut rows: Vec<(Option<usize>, &'static str)> = vec![];
-        for (i, s) in secs.iter().enumerate() {
+        for (i, section) in secs.iter().enumerate() {
             if heads(&secs, i) {
-                rows.push((None, s));
+                rows.push((None, section));
             }
-            rows.push((Some(i), s));
+            rows.push((Some(i), section));
         }
-        let h = usize::from(area.height.saturating_sub(2));
+        let height = usize::from(area.height.saturating_sub(2));
         let sel = self.live_row();
-        let at = rows.iter().position(|(r, _)| r.is_some() && *r == sel).unwrap_or(0);
-        let first = window(&rows.iter().map(|(r, _)| r.is_none()).collect::<Vec<_>>(), at, h);
-        let below = rows.len().saturating_sub(first.saturating_add(h));
+        let at = rows.iter().position(|(row, _)| row.is_some() && *row == sel).unwrap_or(0);
+        let first =
+            window(&rows.iter().map(|(row, _)| row.is_none()).collect::<Vec<_>>(), at, height);
+        let below = rows.len().saturating_sub(first.saturating_add(height));
         let mut title = format!("running {}", self.running.len());
         if first > 0 {
-            title = format!("{title} ↑{first}");
+            title = format!("{title} \u{2191}{first}");
         }
         if below > 0 {
-            title = format!("{title} ↓{below}");
+            title = format!("{title} \u{2193}{below}");
         }
         let block = Block::bordered().title(title).border_style(if self.focus == Focus::Running {
             Style::new().cyan()
@@ -46,46 +49,47 @@ impl App {
             Style::new()
         });
         let inner = block.inner(area);
-        f.render_widget(block, area);
+        frame.render_widget(block, area);
         let (me, now) = (crate::holder(), now_ms());
-        for (k, (i, section)) in rows.into_iter().skip(first).take(h).enumerate() {
-            let row_y = inner.y.saturating_add(u16::try_from(k).unwrap_or(u16::MAX));
+        for (row_index, (i, section)) in rows.into_iter().skip(first).take(height).enumerate() {
+            let row_y = inner.y.saturating_add(u16::try_from(row_index).unwrap_or(u16::MAX));
             let row = Rect::new(inner.x, row_y, inner.width, 1);
-            let Some(i) = i else {
-                f.render_widget(Line::from(section).dim().italic(), row);
+            let Some(index) = i else {
+                frame.render_widget(Line::from(section).dim().italic(), row);
                 continue;
             };
-            let Some((_, p)) = self.running.get(i) else {
+            let Some((_, proc)) = self.running.get(index) else {
                 continue;
             };
             let mut spans = vec![
                 Span::raw(format!(
                     "{} {} ",
-                    if sel == Some(i) { "›" } else { " " },
-                    text(&p["target"])
+                    if sel == Some(index) { "\u{203a}" } else { " " },
+                    text(&proc["target"])
                 )),
-                badge(p),
+                badge(proc),
             ];
-            if let Some(s) = progress_text(&p["progress"], inner.width < 40) {
-                spans.push(format!(" {s}").dim());
+            if let Some(progress) = progress_text(&proc["progress"], inner.width < 40) {
+                spans.push(format!(" {progress}").dim());
             }
-            if p["kind"] == "exec" {
+            if proc["kind"] == "exec" {
                 spans.push(" (exec)".dim());
             }
-            if p["scope"] == "build-only" {
+            if proc["scope"] == "build-only" {
                 spans.push(" (build only)".dim());
             }
-            if let Some(q) = quiet_text(p, now) {
-                spans.push(format!(" {q}").yellow());
+            if let Some(quiet) = quiet_text(proc, now) {
+                spans.push(format!(" {quiet}").yellow());
             }
-            if text(&p["holder"]) != me {
-                spans.push(format!(" {}", who(text(&p["holder"]), p["agent"].as_str())).dim());
+            if text(&proc["holder"]) != me {
+                spans
+                    .push(format!(" {}", who(text(&proc["holder"]), proc["agent"].as_str())).dim());
             }
             if section.starts_with("other") {
                 spans.push(
                     format!(
-                        " · {}",
-                        Path::new(text(&p["dir"]))
+                        " \u{b7} {}",
+                        Path::new(text(&proc["dir"]))
                             .file_name()
                             .unwrap_or_default()
                             .to_string_lossy()
@@ -94,16 +98,17 @@ impl App {
                 );
             }
             spans.push(
-                format!(" {}", ago(now.saturating_sub(p["since"].as_u64().unwrap_or(now)))).dim(),
+                format!(" {}", ago(now.saturating_sub(proc["since"].as_u64().unwrap_or(now))))
+                    .dim(),
             );
             let line = Line::from(spans);
-            f.render_widget(if sel == Some(i) { line.reversed() } else { line }, row);
-            self.hits.push((row, Act::Live(i)));
+            frame.render_widget(if sel == Some(index) { line.reversed() } else { line }, row);
+            self.hits.push((row, Act::Live(index)));
         }
     }
 
     /// The tab strip over the block's top border, then the open tab inside it.
-    pub(super) fn draw_tabs(&mut self, f: &mut Frame<'_>, area: Rect) {
+    pub(super) fn draw_tabs(&mut self, frame: &mut Frame<'_>, area: Rect) {
         let focused = self.focus == self.tab;
         let block = Block::bordered().border_style(if focused {
             Style::new().cyan()
@@ -111,7 +116,7 @@ impl App {
             Style::new()
         });
         let inner = block.inner(area);
-        f.render_widget(block, area);
+        frame.render_widget(block, area);
         let line = Rect {
             x: area.x.saturating_add(1),
             height: 1,
@@ -121,26 +126,31 @@ impl App {
         let failed = self
             .results
             .values()
-            .flat_map(|(_, v)| v["tests"].as_array().into_iter().flatten())
-            .filter(|t| t["status"] == "failed")
+            .flat_map(|(_, results)| results["tests"].as_array().into_iter().flatten())
+            .filter(|test| test["status"] == "failed")
             .count();
-        let total = |k: &str| self.problems.at("totals").at(k).as_u64().unwrap_or_default();
+        let total = |key: &str| self.problems.at("totals").at(key).as_u64().unwrap_or_default();
         let (errors, warnings) = (total("error"), total("warning"));
         let added = self.problems.at("new_totals").as_object();
-        let new_else_all = |k: &str| {
-            added.map_or_else(|| total(k), |t| t.get(k).and_then(Value::as_u64).unwrap_or_default())
+        let new_else_all = |key: &str| {
+            added.map_or_else(
+                || total(key),
+                |totals| totals.get(key).and_then(Value::as_u64).unwrap_or_default(),
+            )
         };
         let new =
             added.map_or(0, |_| new_else_all("error").saturating_add(new_else_all("warning")));
-        let chips = |counts: bool, short: bool| -> Vec<(Span<'static>, Option<Act>)> {
-            let n = |t| match t {
+        let chips_for = |counts: bool, short: bool| -> Vec<(Span<'static>, Option<Act>)> {
+            let n = |tab| match tab {
                 Focus::Dibs if self.leases() > 0 => (format!(" {}", self.leases()), Style::new()),
-                Focus::Tests if failed > 0 => (format!(" ✗{failed}"), level_style(Level::Error)),
+                Focus::Tests if failed > 0 => {
+                    (format!(" \u{2717}{failed}"), level_style(Level::Error))
+                }
                 Focus::Problems => (
-                    [(errors, "✗"), (warnings, "⚠")]
+                    [(errors, "\u{2717}"), (warnings, "\u{26a0}")]
                         .iter()
-                        .filter(|(c, _)| *c > 0)
-                        .map(|(c, g)| format!(" {g}{c}"))
+                        .filter(|(count, _)| *count > 0)
+                        .map(|(count, glyph)| format!(" {glyph}{count}"))
                         .chain((new > 0).then(|| format!(" (+{new})")))
                         .collect(),
                     if new_else_all("error") > 0 {
@@ -159,49 +169,51 @@ impl App {
                 | Focus::Logs => (String::new(), Style::new()),
             };
             TABS.iter()
-                .map(|&(t, label, s)| {
-                    let (count, style) = n(t);
+                .map(|&(tab, label, short_label)| {
+                    let (count, style) = n(tab);
                     let (span, act) = chip(
                         &format!(
                             "{}{}",
-                            if short { s } else { label },
+                            if short { short_label } else { label },
                             if counts { count.as_str() } else { "" }
                         ),
-                        t == self.tab,
-                        Act::Tab(t),
+                        tab == self.tab,
+                        Act::Tab(tab),
                     );
                     (span.patch_style(style), act)
                 })
                 .collect()
         };
         // Counts go first, then the long labels, so every tab stays clickable.
-        let width = |c: &[(Span<'_>, Option<Act>)]| c.iter().map(|(s, _)| s.width()).sum::<usize>();
+        let width = |chips: &[(Span<'_>, Option<Act>)]| {
+            chips.iter().map(|(span, _)| span.width()).sum::<usize>()
+        };
         let tiers = [(true, false), (false, false), (true, true)];
         let (counts, short) = tiers
             .into_iter()
-            .find(|&(c, s)| width(&chips(c, s)) <= usize::from(line.width))
+            .find(|&(counts, short)| width(&chips_for(counts, short)) <= usize::from(line.width))
             .unwrap_or((false, true));
-        let chips = chips(counts, short);
-        self.strip(f, line, chips);
+        let chips = chips_for(counts, short);
+        self.strip(frame, line, chips);
         match self.tab {
-            Focus::History => self.draw_history(f, inner),
-            Focus::Dibs => self.draw_leases(f, inner),
-            Focus::Tests => self.draw_tests(f, inner),
-            Focus::Problems => self.draw_problems(f, inner),
-            Focus::Running | Focus::Targets | Focus::Logs => self.draw_targets(f, inner),
+            Focus::History => self.draw_history(frame, inner),
+            Focus::Dibs => self.draw_leases(frame, inner),
+            Focus::Tests => self.draw_tests(frame, inner),
+            Focus::Problems => self.draw_problems(frame, inner),
+            Focus::Running | Focus::Targets | Focus::Logs => self.draw_targets(frame, inner),
         }
     }
 
     /// This worktree's targets; the window follows the selection. Without any, why.
-    fn draw_targets(&mut self, f: &mut Frame<'_>, inner: Rect) {
-        let h = usize::from(inner.height);
+    fn draw_targets(&mut self, frame: &mut Frame<'_>, inner: Rect) {
+        let height = usize::from(inner.height);
         if self.items.is_empty() {
             let why = Paragraph::new(format!(" {}", self.no_targets)).wrap(Wrap { trim: false });
-            f.render_widget(why.dim(), inner);
+            frame.render_widget(why.dim(), inner);
             return;
         }
-        let first = self.sel.saturating_add(1).saturating_sub(h);
-        for i in (first..self.items.len()).take(h) {
+        let first = self.sel.saturating_add(1).saturating_sub(height);
+        for i in (first..self.items.len()).take(height) {
             let row = Rect::new(
                 inner.x,
                 inner
@@ -215,21 +227,21 @@ impl App {
             };
             let mut spans = vec![Span::raw(format!(
                 "{} {}",
-                if i == self.sel { "›" } else { " " },
+                if i == self.sel { "\u{203a}" } else { " " },
                 it.name
             ))];
             if self.only_builds(it) {
                 spans.push(" build".dim());
             }
-            if let Some(p) = self.proc_of(it) {
+            if let Some(proc) = self.proc_of(it) {
                 spans.push(" ".into());
-                spans.push(badge(p));
-                if let Some(s) = progress_text(&p["progress"], inner.width < 40) {
-                    spans.push(format!(" {s}").dim());
+                spans.push(badge(proc));
+                if let Some(progress) = progress_text(&proc["progress"], inner.width < 40) {
+                    spans.push(format!(" {progress}").dim());
                 }
             }
             let line = Line::from(spans);
-            f.render_widget(
+            frame.render_widget(
                 if i == self.sel && self.run.is_none() {
                     line.reversed()
                 } else {
@@ -242,79 +254,84 @@ impl App {
     }
 
     /// Every ended run, newest first; another worktree's dimmed, with its name.
-    fn draw_history(&mut self, f: &mut Frame<'_>, inner: Rect) {
+    fn draw_history(&mut self, frame: &mut Frame<'_>, inner: Rect) {
         if self.runs.is_empty() {
-            f.render_widget(
+            frame.render_widget(
                 Line::from(" no ended runs").dim(),
                 Rect { height: 1.min(inner.height), ..inner },
             );
             return;
         }
-        let h = usize::from(inner.height);
+        let height = usize::from(inner.height);
         let at = self.run_row();
         // The window follows the pinned run.
-        let first = at.map_or(0, |a| a.saturating_add(1).saturating_sub(h));
+        let first = at.map_or(0, |index| index.saturating_add(1).saturating_sub(height));
         let now = now_ms();
-        for (k, r) in self.runs.iter().enumerate().skip(first).take(h) {
-            let dir = Path::new(text(&r["dir"]));
+        for (index, run) in self.runs.iter().enumerate().skip(first).take(height) {
+            let dir = Path::new(text(&run["dir"]));
             let mut spans = vec![Span::raw(format!(
                 "{} {} ",
-                if at == Some(k) { "›" } else { " " },
-                text(&r["target"])
+                if at == Some(index) { "\u{203a}" } else { " " },
+                text(&run["target"])
             ))];
-            spans.extend(run_badge(r, now));
-            if r["scope"] == "some-tests" {
+            spans.extend(run_badge(run, now));
+            if run["scope"] == "some-tests" {
                 spans.push(" (only)".dim());
-            } else if r["scope"] == "build-only" {
+            } else if run["scope"] == "build-only" {
                 spans.push(" (build only)".dim());
             }
             let here = inside(&self.root, dir);
             if !here {
                 spans.push(
-                    format!(" · {}", dir.file_name().unwrap_or_default().to_string_lossy()).into(),
+                    format!(" \u{b7} {}", dir.file_name().unwrap_or_default().to_string_lossy())
+                        .into(),
                 );
             }
             let line = Line::from(spans);
-            let line = if here { line } else { line.dim() };
+            let styled = if here { line } else { line.dim() };
             let row = Rect::new(
                 inner.x,
                 inner
                     .y
-                    .saturating_add(u16::try_from(k.saturating_sub(first)).unwrap_or(u16::MAX)),
+                    .saturating_add(u16::try_from(index.saturating_sub(first)).unwrap_or(u16::MAX)),
                 inner.width,
                 1,
             );
-            f.render_widget(if at == Some(k) { line.reversed() } else { line }, row);
-            self.hits.push((row, Act::Past(k)));
+            frame.render_widget(if at == Some(index) { styled.reversed() } else { styled }, row);
+            self.hits.push((row, Act::Past(index)));
         }
     }
 
     /// Leases, each selectable (one or two rows), then the dim queue; the window follows the
     /// selection.
-    fn draw_leases(&mut self, f: &mut Frame<'_>, inner: Rect) {
+    fn draw_leases(&mut self, frame: &mut Frame<'_>, inner: Rect) {
         let now = now_ms();
-        let holder = |v: &Value| who(text(&v["holder"]), v["agent"].as_str());
+        let holder = |lease: &Value| who(text(&lease["holder"]), lease["agent"].as_str());
         let mut rows: Vec<(Line<'_>, Option<LeaseAt>)> = vec![];
-        for (i, l) in self.status.at("leases").as_array().into_iter().flatten().enumerate() {
-            let age = ago(now.saturating_sub(l["acquired_at"].as_u64().unwrap_or(now)));
-            let sim = if l["device"].is_object() {
-                &l["device"]
+        for (i, lease) in self.status.at("leases").as_array().into_iter().flatten().enumerate() {
+            let age = ago(now.saturating_sub(lease["acquired_at"].as_u64().unwrap_or(now)));
+            let sim = if lease["device"].is_object() {
+                &lease["device"]
             } else {
-                &l["simulator"]
+                &lease["simulator"]
             };
-            let what = match (sim["name"].as_str(), l["service"].is_object()) {
-                _ if l["resource"] == "build" => {
-                    format!("{} ", l["name"].as_str().unwrap_or("build slot"))
+            let what = match (sim["name"].as_str(), lease["service"].is_object()) {
+                _ if lease["resource"] == "build" => {
+                    format!("{} ", lease["name"].as_str().unwrap_or("build slot"))
                 }
                 (Some(name), _) => format!("{name} "),
-                (None, true) => format!("{} :{} ", text(&l["resource"]), l["port"]),
-                (None, false) => format!(":{} ", l["port"]),
+                (None, true) => format!("{} :{} ", text(&lease["resource"]), lease["port"]),
+                (None, false) => format!(":{} ", lease["port"]),
             };
-            let line = Line::from(vec![what.bold(), Span::raw(holder(l)), format!(" {age}").dim()]);
-            let id = l["id"].as_u64().map(|id| (i, id));
+            let line = Line::from(vec![
+                what.bold(),
+                Span::raw(holder(lease)),
+                format!(" {age}").dim(),
+            ]);
+            let id = lease["id"].as_u64().map(|id| (i, id));
             rows.push((line, id));
             if sim.is_object() {
-                let kind = format!("  {} · {}", text(&sim["device"]), text(&sim["runtime"]));
+                let kind = format!("  {} \u{b7} {}", text(&sim["device"]), text(&sim["runtime"]));
                 rows.push((Line::from(kind).dim(), id));
             }
         }
@@ -325,44 +342,44 @@ impl App {
                     w.at("name").as_str().map_or(String::new(), |n| format!(" ({n})"))
                 ),
                 (Some(name), _) => name.to_owned(),
-                (None, Some(p)) => format!(":{p}"),
+                (None, Some(port)) => format!(":{port}"),
                 (None, None) => "any port".into(),
             };
-            let process = w.at("process").as_str().map_or(String::new(), |p| format!(" ({p})"));
+            let process = w.at("process").as_str().map_or(String::new(), |id| format!(" ({id})"));
             rows.push((
-                Line::from(format!("… {}{process} waits for {want}", holder(w))).dim(),
+                Line::from(format!("\u{2026} {}{process} waits for {want}", holder(w))).dim(),
                 None,
             ));
         }
         if let Some(there) = remote_slots(self.status.at("builds").at("remote")) {
-            rows.push((Line::from(format!("⇄ {there}")).dim(), None));
+            rows.push((Line::from(format!("\u{21c4} {there}")).dim(), None));
         }
         if rows.is_empty() {
-            f.render_widget(
+            frame.render_widget(
                 Line::from(" no dibs").dim(),
                 Rect { height: 1.min(inner.height), ..inner },
             );
             return;
         }
         self.dibs_sel = self.dibs_sel.min(self.leases().saturating_sub(1));
-        let h = usize::from(inner.height);
+        let height = usize::from(inner.height);
         let at = rows
             .iter()
-            .rposition(|(_, l)| l.is_some_and(|(i, _)| i == self.dibs_sel))
+            .rposition(|(_, lease)| lease.is_some_and(|(i, _)| i == self.dibs_sel))
             .unwrap_or(0);
-        let first = at.saturating_add(1).saturating_sub(h);
+        let first = at.saturating_add(1).saturating_sub(height);
         let focused = self.focus == Focus::Dibs;
-        for (k, (line, lease)) in rows.into_iter().enumerate().skip(first).take(h) {
+        for (index, (line, lease)) in rows.into_iter().enumerate().skip(first).take(height) {
             let row = Rect::new(
                 inner.x,
                 inner
                     .y
-                    .saturating_add(u16::try_from(k.saturating_sub(first)).unwrap_or(u16::MAX)),
+                    .saturating_add(u16::try_from(index.saturating_sub(first)).unwrap_or(u16::MAX)),
                 inner.width,
                 1,
             );
             let on = focused && lease.is_some_and(|(i, _)| i == self.dibs_sel);
-            f.render_widget(if on { line.reversed() } else { line }, row);
+            frame.render_widget(if on { line.reversed() } else { line }, row);
             if let Some((_, id)) = lease {
                 self.hits.push((row, Act::Lease(id)));
             }
@@ -370,14 +387,14 @@ impl App {
     }
 }
 
-/// The first of `h` rows to show so row `at` is in view, scrolling no further than it needs;
+/// The first of `height` rows to show so row `at` is in view, scrolling no further than it needs;
 /// `header[i]` marks section headers. Back one row when that row is a header and `at` still fits,
 /// so a section's first item keeps its header.
-fn window(header: &[bool], at: usize, h: usize) -> usize {
-    let first = at.saturating_add(1).saturating_sub(h);
+fn window(header: &[bool], at: usize, height: usize) -> usize {
+    let first = at.saturating_add(1).saturating_sub(height);
     if let Some(prev) = first.checked_sub(1)
         && header.get(prev) == Some(&true)
-        && at.saturating_add(1) < first.saturating_add(h)
+        && at.saturating_add(1) < first.saturating_add(height)
     {
         prev
     } else {
@@ -389,37 +406,37 @@ fn window(header: &[bool], at: usize, h: usize) -> usize {
 /// except `yours` when it is all there is.
 pub(super) fn heads(secs: &[&str], i: usize) -> bool {
     let first = i == 0 || secs.get(i.saturating_sub(1)) != secs.get(i);
-    first && secs.iter().any(|s| *s != "yours")
+    first && secs.iter().any(|section| *section != "yours")
 }
 
 /// A history row's outcome and when it ended, then (dim) how long it ran: `✓ 4m ago`, `✗ 65 2h
 /// ago`, `⏱ 1h ago` timed out, `■ 3m ago` stopped; ` · 1m12s`. Last, so a narrow row cuts the
 /// duration first.
-fn run_badge(r: &Value, now: u64) -> [Span<'static>; 2] {
-    let end = r["ended_at"].as_u64().unwrap_or(now);
+fn run_badge(run: &Value, now: u64) -> [Span<'static>; 2] {
+    let end = run["ended_at"].as_u64().unwrap_or(now);
     let when = format!("{} ago", ago(now.saturating_sub(end)));
-    let outcome = match (text(&r["state"]), r["code"].as_i64(), r["signal"].as_i64()) {
-        ("exited", ..) => format!("✓ {when}").green(),
-        ("timed-out", ..) => format!("⏱ {when}").red(),
-        ("stopped", ..) => format!("■ {when}").dim(),
-        (_, Some(c), _) => format!("✗ {c} {when}").red(),
-        (_, None, Some(s)) => format!("✗ sig {s} {when}").red(),
-        (state, None, None) => format!("✗ {state} {when}").red(),
+    let outcome = match (text(&run["state"]), run["code"].as_i64(), run["signal"].as_i64()) {
+        ("exited", ..) => format!("\u{2713} {when}").green(),
+        ("timed-out", ..) => format!("\u{23f1} {when}").red(),
+        ("stopped", ..) => format!("\u{25a0} {when}").dim(),
+        (_, Some(code), _) => format!("\u{2717} {code} {when}").red(),
+        (_, None, Some(signal)) => format!("\u{2717} sig {signal} {when}").red(),
+        (state, None, None) => format!("\u{2717} {state} {when}").red(),
     };
     [
         outcome,
-        format!(" · {}", ago(end.saturating_sub(r["since"].as_u64().unwrap_or(end)))).dim(),
+        format!(" \u{b7} {}", ago(end.saturating_sub(run["since"].as_u64().unwrap_or(end)))).dim(),
     ]
 }
 
 /// The `[remote]`'s slots from `builds.remote`, e.g. `macmini: 1 of 2 slots free`, or why it takes
 /// no work; None without a `[remote]`.
-pub(super) fn remote_slots(r: &Value) -> Option<String> {
-    let host = r["host"].as_str()?;
-    if let Some(e) = r["error"].as_str() {
-        return Some(format!("{host}: {e}"));
+pub(super) fn remote_slots(remote: &Value) -> Option<String> {
+    let host = remote["host"].as_str()?;
+    if let Some(err) = remote["error"].as_str() {
+        return Some(format!("{host}: {err}"));
     }
-    let n = |k: &str| r[k].as_u64().unwrap_or_default();
+    let n = |key: &str| remote[key].as_u64().unwrap_or_default();
     let queued = if n("queued") > 0 {
         format!(", {} queued", n("queued"))
     } else {
@@ -432,45 +449,46 @@ pub(super) fn remote_slots(r: &Value) -> Option<String> {
     ))
 }
 
-pub(super) fn badge(p: &Value) -> Span<'static> {
-    let state = text(p.at("state"));
-    let code = match (p.at("code").as_i64(), p.at("signal").as_i64()) {
-        (Some(c), _) => format!("({c})"),
-        (None, Some(s)) => format!("(sig {s})"),
+pub(super) fn badge(proc: &Value) -> Span<'static> {
+    let state = text(proc.at("state"));
+    let code = match (proc.at("code").as_i64(), proc.at("signal").as_i64()) {
+        (Some(code), _) => format!("({code})"),
+        (None, Some(signal)) => format!("(sig {signal})"),
         (None, None) => String::new(),
     };
-    let port = p.at("port").as_u64().map_or(String::new(), |n| format!(" :{n}"));
-    let sim = p
+    let port = proc.at("port").as_u64().map_or(String::new(), |n| format!(" :{n}"));
+    let sim = proc
         .at("simulator")
         .at("name")
         .as_str()
-        .or_else(|| p.at("device").at("name").as_str())
+        .or_else(|| proc.at("device").at("name").as_str())
         .map_or(String::new(), |n| format!(" {n}"));
-    let lock = if p.at("blocked") == true {
-        " · waiting for a lock"
+    let lock = if proc.at("blocked") == true {
+        " \u{b7} waiting for a lock"
     } else {
         ""
     };
-    let on = match (p.at("remote").at("name").as_str(), p.at("remote").at("id").is_null()) {
-        (Some(h), true) => format!(" → {h}"),
-        (Some(h), false) => format!(" @{h}"),
+    let on = match (proc.at("remote").at("name").as_str(), proc.at("remote").at("id").is_null()) {
+        (Some(host), true) => format!(" \u{2192} {host}"),
+        (Some(host), false) => format!(" @{host}"),
         (None, _) => String::new(),
     };
-    let s = format!("[{state}{code}{port}{sim}{on}{lock}]");
+    let text = format!("[{state}{code}{port}{sim}{on}{lock}]");
     match state {
-        "running" => s.green(),
-        "building" | "queued" => s.yellow(),
-        "crashed" | "timed-out" => s.red(),
-        _ => s.dim(),
+        "running" => text.green(),
+        "building" | "queued" => text.yellow(),
+        "crashed" | "timed-out" => text.red(),
+        _ => text.dim(),
     }
 }
 
-/// `quiet 12m` while process `p` has had no output for long enough, by `daemon::quiet`'s rule, at
-/// `now`; None otherwise.
-pub(crate) fn quiet_text(p: &Value, now: u64) -> Option<String> {
-    let since = p["since"].as_u64().unwrap_or(now);
-    let silent = now.saturating_sub(p["output_at"].as_u64().unwrap_or(since));
-    quiet(text(&p["state"]), text(&p["kind"]), silent).then(|| format!("quiet {}", ago(silent)))
+/// `quiet 12m` while process `proc` has had no output for long enough, by `daemon::quiet`'s rule,
+/// at `now`; None otherwise.
+pub(crate) fn quiet_text(proc: &Value, now: u64) -> Option<String> {
+    let since = proc["since"].as_u64().unwrap_or(now);
+    let silent = now.saturating_sub(proc["output_at"].as_u64().unwrap_or(since));
+    quiet(text(&proc["state"]), text(&proc["kind"]), silent)
+        .then(|| format!("quiet {}", ago(silent)))
 }
 
 /// What the targets tab says when `targets` found none in `dir`, `err` being what it answered
@@ -479,13 +497,13 @@ pub(super) fn no_targets(dir: &Path, err: &str) -> String {
     if !err.is_empty() {
         return format!("no targets found in {}: {err}", dir.display());
     }
-    let xcode = |e: std::fs::DirEntry| {
-        e.path().extension().is_some_and(|x| x == "xcodeproj" || x == "xcworkspace")
+    let xcode = |entry: DirEntry| {
+        entry.path().extension().is_some_and(|x| x == "xcodeproj" || x == "xcworkspace")
     };
-    let generated = std::fs::read_dir(dir).into_iter().flatten().flatten().any(xcode);
+    let generated = fs::read_dir(dir).into_iter().flatten().flatten().any(xcode);
     let manifests = ["Workspace.swift", "Project.swift"];
-    match manifests.into_iter().find(|m| dir.join(m).is_file()) {
-        Some(m) if !generated => format!("{m} found, run `tuist generate`"),
+    match manifests.into_iter().find(|manifest| dir.join(manifest).is_file()) {
+        Some(manifest) if !generated => format!("{manifest} found, run `tuist generate`"),
         _ => format!("no targets found in {}", dir.display()),
     }
 }
@@ -497,6 +515,7 @@ mod tests {
     use ratatui_core::style::{Color, Modifier};
     use ratatui_core::terminal::Terminal;
     use serde_json::json;
+    use std::sync::mpsc;
 
     #[test]
     fn the_target_window_follows_the_selection() {
@@ -511,28 +530,36 @@ mod tests {
     #[test]
     fn a_silent_build_or_test_run_says_how_long_it_has_been_quiet() {
         let min = 60_000;
-        let p = |state: &str, kind: &str, at: Option<u64>| {
+        let make_proc = |state: &str, kind: &str, at: Option<u64>| {
             json!({
                 "state": state, "kind": kind, "since": 0_i32, "output_at": at
             })
         };
         assert_eq!(
-            quiet_text(&p("building", "app", Some(min)), 13 * min).as_deref(),
+            quiet_text(&make_proc("building", "app", Some(min)), 13 * min).as_deref(),
             Some("quiet 12m")
         );
         assert_eq!(
-            quiet_text(&p("running", "test", None), 5 * min).as_deref(),
+            quiet_text(&make_proc("running", "test", None), 5 * min).as_deref(),
             Some("quiet 5m"),
             "no output yet counts from the start"
         );
-        assert_eq!(quiet_text(&p("running", "test", Some(min)), 5 * min), None, "4m is not yet");
-        assert_eq!(quiet_text(&p("running", "app", Some(0)), 60 * min), None, "an app may idle");
-        assert_eq!(quiet_text(&p("exited", "test", Some(0)), 60 * min), None);
+        assert_eq!(
+            quiet_text(&make_proc("running", "test", Some(min)), 5 * min),
+            None,
+            "4m is not yet"
+        );
+        assert_eq!(
+            quiet_text(&make_proc("running", "app", Some(0)), 60 * min),
+            None,
+            "an app may idle"
+        );
+        assert_eq!(quiet_text(&make_proc("exited", "test", Some(0)), 60 * min), None);
     }
 
     #[test]
     fn a_running_row_shows_a_build_only_run_and_its_quiet_time() {
-        let mut app = App::new(std::sync::mpsc::channel().0, "/w".into());
+        let mut app = App::new(mpsc::channel().0, "/w".into());
         let (min, now) = (60_000, now_ms());
         app.running = vec![(
             "yours",
@@ -543,7 +570,7 @@ mod tests {
             }),
         )];
         let mut term = Terminal::new(TestBackend::new(60, 3)).unwrap();
-        _ = term.draw(|f| app.draw_running(f, f.area())).unwrap();
+        _ = term.draw(|frame| app.draw_running(frame, frame.area())).unwrap();
         let row: String = (0..60).map(|x| term.backend().buffer()[(x, 1)].symbol()).collect();
         assert!(row.contains("app [building] (build only) quiet 12m 13m"), "{row}");
     }
@@ -551,18 +578,18 @@ mod tests {
     #[test]
     fn an_empty_target_list_says_why() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp/no-targets");
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir).unwrap();
+        drop(fs::remove_dir_all(&dir));
+        fs::create_dir_all(&dir).unwrap();
         let shown = dir.display();
         assert_eq!(no_targets(&dir, ""), format!("no targets found in {shown}"));
-        std::fs::write(dir.join("Project.swift"), "").unwrap();
+        fs::write(dir.join("Project.swift"), "").unwrap();
         assert_eq!(no_targets(&dir, ""), "Project.swift found, run `tuist generate`");
         assert_eq!(
             no_targets(&dir, "collie.toml: bad"),
             format!("no targets found in {shown}: collie.toml: bad"),
             "the error detection gave comes first"
         );
-        std::fs::create_dir_all(dir.join("App.xcworkspace")).unwrap();
+        fs::create_dir_all(dir.join("App.xcworkspace")).unwrap();
         assert_eq!(
             no_targets(&dir, ""),
             format!("no targets found in {shown}"),
@@ -573,21 +600,21 @@ mod tests {
     #[test]
     fn a_history_row_says_when_a_run_ended_and_how_long_it_took() {
         let min = 60_000;
-        let text = |r: Value| {
-            run_badge(&r, 10 * min)
+        let text = |run: Value| {
+            run_badge(&run, 10 * min)
                 .iter()
-                .map(|s| s.content.to_string())
+                .map(|span| span.content.to_string())
                 .collect::<String>()
         };
         assert_eq!(
             text(json!({"state": "exited", "since": 4 * min, "ended_at": 6 * min})),
-            "✓ 4m ago · 2m"
+            "\u{2713} 4m ago \u{b7} 2m"
         );
         assert_eq!(
             text(json!({
                 "state": "crashed", "code": 65_i32, "since": 0_i32, "ended_at": 9 * min + 48_000
             })),
-            "✗ 65 12s ago · 9m"
+            "\u{2717} 65 12s ago \u{b7} 9m"
         );
         assert_eq!(
             run_badge(&json!({"state": "exited", "since": 0_i32, "ended_at": 0_i32}), 0)[0]
@@ -601,7 +628,7 @@ mod tests {
         );
         assert_eq!(
             (stopped[0].content.as_ref(), stopped[0].style.fg),
-            ("■ 3m ago", None),
+            ("\u{25a0} 3m ago", None),
             "not a red sig 15"
         );
         assert!(stopped[0].style.add_modifier.contains(Modifier::DIM));

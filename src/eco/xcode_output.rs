@@ -8,12 +8,12 @@ use std::borrow::Cow;
 /// log stream). Strict, so files and settings named after errors (`ErrorView.swift`,
 /// `…_AS_ERROR=YES`) stay info, on stderr too.
 pub(super) fn xcode_level(line: &str) -> Level {
-    let p = plain(line);
-    let l = p.trim();
-    let lower = l.to_lowercase();
+    let plain_text = plain(line);
+    let text = plain_text.trim();
+    let lower = text.to_lowercase();
     // xcodebuild 27 also says this of a script phase that succeeded (seen building an app's tests).
     let quiet_success = lower.starts_with("error: ")
-        && l.contains("failed with exit code 0 but produced no further output");
+        && text.contains("failed with exit code 0 but produced no further output");
     // `path: error: …` from the compiler, a bare `error: …` from the build system; a Swift crash's
     // `File.swift:12: Fatal error: …`; tuist's `[x]`, `❌`, `✖`; `** BUILD FAILED **`, `** TEST
     // FAILED **`.
@@ -21,13 +21,15 @@ pub(super) fn xcode_level(line: &str) -> Level {
         || lower.starts_with("error: ")
         || lower.starts_with("fatal error: ")
         || lower.contains(": fatal error: ")
-        || ["[x] ", "❌ ", "✖ "].iter().any(|m| l.starts_with(m))
-        || failed_banner(l)
-        || crash_line(l)
+        || ["[x] ", "\u{274c} ", "\u{2716} "].iter().any(|mark| text.starts_with(mark))
+        || failed_banner(text)
+        || crash_line(text)
         || test_failed(line);
     let warning = lower.contains(": warning: ")
         || lower.starts_with("warning: ")
-        || ["[!] ", "⚠️ ", "⚠ "].iter().any(|m| l.starts_with(m));
+        || ["[!] ", "\u{26a0}\u{fe0f} ", "\u{26a0} "]
+            .iter()
+            .any(|mark| text.starts_with(mark));
     if waits_for_lock(line) || quiet_success {
         Level::Warn
     } else if error {
@@ -46,52 +48,52 @@ pub(super) fn xcode_level(line: &str) -> Level {
 /// else stays, diagnostics with their indented excerpts and the tool's output included.
 pub(super) fn xcode_progress<'line>(
     line: &'line str,
-    p: &mut Option<Progress>,
+    progress: &mut Option<Progress>,
 ) -> Option<Cow<'line, str>> {
     let new = || Progress { unit: "steps", ..Default::default() };
     if line.trim().is_empty() {
-        if let Some(p) = p {
-            p.step = false;
+        if let Some(current) = progress {
+            current.step = false;
         }
         return None;
     }
     let indented = line.starts_with([' ', '\t']);
     let graph = line
         .strip_prefix("note: Target dependency graph (")
-        .and_then(|r| r.strip_suffix(" targets)").or_else(|| r.strip_suffix(" target)")));
+        .and_then(|rest| rest.strip_suffix(" targets)").or_else(|| rest.strip_suffix(" target)")));
     if let Some(n) = graph.and_then(|n| n.parse().ok()) {
-        let p = p.get_or_insert_with(new);
-        let started = u64::try_from(p.seen.len()).unwrap_or(u64::MAX);
-        p.targets = Some(Targets { started, total: n });
-        p.step = true;
+        let current = progress.get_or_insert_with(new);
+        let started = u64::try_from(current.seen.len()).unwrap_or(u64::MAX);
+        current.targets = Some(Targets { started, total: n });
+        current.step = true;
         return Some(line.into());
     }
-    if let Some(p) = p.as_mut().filter(|p| p.step) {
+    if let Some(current) = progress.as_mut().filter(|current| current.step) {
         if indented {
             return None;
         }
-        p.step = false;
+        current.step = false;
     }
     // A rule name (`SwiftCompile`, `Ld`) first: a warning about a target ends in `(in target …)`
     // too.
     let rule = |head: &str| {
         head.split(' ').next().is_some_and(|w| {
-            w.starts_with(|c: char| c.is_ascii_uppercase())
-                && w.chars().all(|c| c.is_ascii_alphanumeric())
+            w.starts_with(|ch: char| ch.is_ascii_uppercase())
+                && w.chars().all(|ch| ch.is_ascii_alphanumeric())
         })
     };
     let header = line
         .strip_suffix("')")
-        .and_then(|l| l.rsplit_once(" (in target '"))
+        .and_then(|located| located.rsplit_once(" (in target '"))
         .filter(|(head, _)| !indented && rule(head));
-    let Some((target, _)) = header.and_then(|(_, t)| t.split_once("' from project '")) else {
+    let Some((target, _)) = header.and_then(|(_, rest)| rest.split_once("' from project '")) else {
         return Some(line.into());
     };
-    let p = p.get_or_insert_with(new);
-    (p.done, p.step) = (p.done.saturating_add(1), true);
-    _ = p.seen.insert(target.into());
-    if let Some(t) = &mut p.targets {
-        t.started = u64::try_from(p.seen.len()).unwrap_or(u64::MAX);
+    let current = progress.get_or_insert_with(new);
+    (current.done, current.step) = (current.done.saturating_add(1), true);
+    _ = current.seen.insert(target.into());
+    if let Some(targets) = &mut current.targets {
+        targets.started = u64::try_from(current.seen.len()).unwrap_or(u64::MAX);
     }
     None
 }
@@ -99,16 +101,17 @@ pub(super) fn xcode_progress<'line>(
 /// The test cases in `xcresulttool get test-results tests` output. A case's runnable id is its
 /// nearest test bundle's name plus its `nodeIdentifier` (`SumTests/Outer/adds()`), never built from
 /// depth: test plans with several configurations or repetitions may add levels (unverified).
-pub(super) fn xcresult_tests(v: &Value, recs: &[(String, Record)]) -> Vec<Value> {
+pub(super) fn xcresult_tests(results: &Value, recs: &[(String, Record)]) -> Vec<Value> {
     fn walk(n: &Value, bundle: &str, recs: &[(String, Record)], out: &mut Vec<Value>) {
-        let bundle = if n["nodeType"] == "Unit test bundle" || n["nodeType"] == "UI test bundle" {
-            n["name"].as_str().unwrap_or(bundle)
-        } else {
-            bundle
-        };
+        let bundle_name =
+            if n["nodeType"] == "Unit test bundle" || n["nodeType"] == "UI test bundle" {
+                n["name"].as_str().unwrap_or(bundle)
+            } else {
+                bundle
+            };
         let mut kids = n["children"].as_array().into_iter().flatten();
         if n["nodeType"] != "Test Case" {
-            return kids.for_each(|c| walk(c, bundle, recs, out));
+            return kids.for_each(|child| walk(child, bundle_name, recs, out));
         }
         let name = n["name"].as_str().unwrap_or_default();
         let status = match n["result"].as_str() {
@@ -116,33 +119,34 @@ pub(super) fn xcresult_tests(v: &Value, recs: &[(String, Record)]) -> Vec<Value>
             Some("Skipped") => "skipped",
             _ => "failed",
         };
-        let failure = kids.find(|c| c["nodeType"] == "Failure Message").map(|f| {
+        let failure = kids.find(|child| child["nodeType"] == "Failure Message").map(|node| {
             // ponytail: the first error record naming the case (`-[SumTests.SumXCTests testFails]`,
             // `Test failsHere() recorded an issue`); a display-named test or a shared name can miss
             // or hit another's.
             let needle = name.trim_end_matches("()");
             let at = recs
                 .iter()
-                .find(|(_, r)| r.level == Level::Error && r.line.contains(needle))
-                .map(|(c, _)| c);
-            let loc = &f["sourceLocation"];
+                .find(|(_, record)| record.level == Level::Error && record.line.contains(needle))
+                .map(|(cursor, _)| cursor);
+            let loc = &node["sourceLocation"];
             json!({
-                "message": f["name"],
+                "message": node["name"],
                 "file": loc["filePath"],
                 "line": loc["lineNumber"],
                 "cursor": at
             })
         });
         out.push(json!({
-            "id": format!("{bundle}/{}", n["nodeIdentifier"].as_str().unwrap_or(name)),
+            "id": format!("{bundle_name}/{}", n["nodeIdentifier"].as_str().unwrap_or(name)),
             "name": name,
             "status": status,
-            "duration_ms": n["durationInSeconds"].as_f64().and_then(|s| round_u64(s * 1000.0)),
+            "duration_ms":
+                n["durationInSeconds"].as_f64().and_then(|secs| round_u64(secs * 1000.0)),
             "failure": failure,
         }));
     }
     let mut out = vec![];
-    for n in v["testNodes"].as_array().into_iter().flatten() {
+    for n in results["testNodes"].as_array().into_iter().flatten() {
         walk(n, "", recs, &mut out);
     }
     out
@@ -151,14 +155,16 @@ pub(super) fn xcresult_tests(v: &Value, recs: &[(String, Record)]) -> Vec<Value>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::group;
     use crate::eco::classify::heuristic;
     use crate::eco::testkit::*;
     use crate::eco::{Cargo, Ecosystem as _, Source, Xcode, XcodeTool, diagnostic};
+    use std::fs;
 
     #[test]
     fn xcresult_tests_take_ids_from_the_bundle_and_node_identifier() {
-        let v: Value =
-            serde_json::from_str(&std::fs::read_to_string(fixture("xcresult-tests.json")).unwrap())
+        let results: Value =
+            serde_json::from_str(&fs::read_to_string(fixture("xcresult-tests.json")).unwrap())
                 .unwrap();
         let rec = |level, line: &str| Record {
             ts: 0,
@@ -179,8 +185,8 @@ mod tests {
                 ),
             ),
         ];
-        let tests = xcresult_tests(&v, &recs);
-        let ids: Vec<&str> = tests.iter().map(|t| t["id"].as_str().unwrap()).collect();
+        let tests = xcresult_tests(&results, &recs);
+        let ids: Vec<&str> = tests.iter().map(|test| test["id"].as_str().unwrap()).collect();
         for want in [
             "SumTests/Outer/adds()",
             "SumTests/Outer/Inner/nested()",
@@ -189,7 +195,7 @@ mod tests {
         ] {
             assert!(ids.contains(&want), "{want} in {ids:?}");
         }
-        let by = |id: &str| tests.iter().find(|t| t["id"] == id).unwrap();
+        let by = |id: &str| tests.iter().find(|test| test["id"] == id).unwrap();
         assert_eq!(by("SumTests/Outer/adds()")["name"], "Adds with a display name");
         let fails = by("SumTests/SumXCTests/testFails()");
         assert_eq!(
@@ -205,29 +211,29 @@ mod tests {
             Value::Null,
             "no error record names it"
         );
-        assert_eq!(tests.iter().filter(|t| t["status"] == "passed").count(), 4);
+        assert_eq!(tests.iter().filter(|test| test["status"] == "passed").count(), 4);
     }
 
     #[test]
     fn xcodebuild_test_failures_are_errors_and_everything_else_info() {
         let levels = |name: &str| -> Vec<(Level, String)> {
-            let text = std::fs::read_to_string(fixture(name)).unwrap();
-            text.lines().map(|l| Xcode.classify(Source::Stdout, l)).collect()
+            let text = fs::read_to_string(fixture(name)).unwrap();
+            text.lines().map(|line| Xcode.classify(Source::Stdout, line)).collect()
         };
         // An app's test target on an iOS 26.5 simulator, all passing (trimmed to the test runner's
         // lines; names neutral).
         let pass = levels("xcodebuild-test-pass.txt");
         assert!(
-            pass.iter().all(|(l, _)| *l == Level::Info),
+            pass.iter().all(|(level, _)| *level == Level::Info),
             "{:#?}",
-            pass.iter().filter(|(l, _)| *l != Level::Info).collect::<Vec<_>>()
+            pass.iter().filter(|(level, _)| *level != Level::Info).collect::<Vec<_>>()
         );
         // One failing XCTest and one failing Swift Testing test on an iOS simulator.
         let fail = levels("xcodebuild-test-fail.txt");
         let errors: Vec<&str> = fail
             .iter()
-            .filter(|(l, _)| *l == Level::Error)
-            .map(|(_, s)| s.as_str())
+            .filter(|(level, _)| *level == Level::Error)
+            .map(|(_, text)| text.as_str())
             .collect();
         assert_eq!(
             errors,
@@ -235,17 +241,19 @@ mod tests {
                 "/tmp/xfail/Tests/SumTests/SumTests.swift:10: error: -[SumTests.SumXCTests \
                 testFails] :",
                 "Test Case '-[SumTests.SumXCTests testFails]' failed (1.194 seconds).",
-                "✘ Test failsSwiftTesting() recorded an issue at SumTests.swift:6:34: Expectation \
-                failed: Sum.add(1, 2) == 4",
-                "✘ Test failsSwiftTesting() failed after 0.017 seconds with 1 issue.",
-                "✘ Test run with 2 tests in 0 suites failed after 0.020 seconds with 1 issue.",
+                "\u{2718} Test failsSwiftTesting() recorded an issue at SumTests.swift:6:34: \
+                Expectation failed: Sum.add(1, 2) == 4",
+                "\u{2718} Test failsSwiftTesting() failed after 0.017 seconds with 1 issue.",
+                "\u{2718} Test run with 2 tests in 0 suites failed after 0.020 seconds with 1 \
+                issue.",
             ]
         );
-        assert!(fail.iter().all(|(l, _)| matches!(l, Level::Error | Level::Info)));
+        assert!(fail.iter().all(|(level, _)| matches!(level, Level::Error | Level::Info)));
         let outcomes = |name: &str| {
-            let text = std::fs::read_to_string(fixture(name)).unwrap();
-            let all: Vec<_> = text.lines().filter_map(|l| Xcode.outcome(l)).collect();
-            ["passed", "failed", "skipped"].map(|o| all.iter().filter(|a| **a == o).count())
+            let text = fs::read_to_string(fixture(name)).unwrap();
+            let all: Vec<_> = text.lines().filter_map(|line| Xcode.outcome(line)).collect();
+            ["passed", "failed", "skipped"]
+                .map(|outcome| all.iter().filter(|found| **found == outcome).count())
         };
         assert_eq!(
             outcomes("xcodebuild-test-fail.txt"),
@@ -267,23 +275,27 @@ mod tests {
         assert_eq!(
             heuristic(
                 Source::Stdout,
-                "✔ Test \"A decoding error maps to the empty feed\" passed after 0.001 seconds."
+                "\u{2714} Test \"A decoding error maps to the empty feed\" passed after 0.001 \
+                seconds."
             ),
             Level::Info
         );
         assert_eq!(
-            heuristic(Source::Stdout, "􁁛 Test addsSwiftTesting() passed after 0.001 seconds."),
+            heuristic(
+                Source::Stdout,
+                "\u{10105b} Test addsSwiftTesting() passed after 0.001 seconds."
+            ),
             Level::Info,
             "macOS"
         );
         // XCTest's format, with "error" in passing names (made up; the captures had none).
-        for l in [
+        for line in [
             "Test Case '-[FeedTests testDecodingErrorMapsToEmpty]' started.",
             "Test Case '-[FeedTests testDecodingErrorMapsToEmpty]' passed (0.001 seconds).",
             "Test Suite 'ErrorHandlingTests' started at 2026-10-28 22:29:57.792.",
             "Test Suite 'ErrorHandlingTests' passed at 2026-10-28 22:29:58.995.",
         ] {
-            assert_eq!(heuristic(Source::Stdout, l), Level::Info, "{l}");
+            assert_eq!(heuristic(Source::Stdout, line), Level::Info, "{line}");
         }
         assert_eq!(
             heuristic(
@@ -301,13 +313,14 @@ mod tests {
             "[IssueReporting] Compiling ErrorReporting.swift",
             "[WidgetsUI] Compiling ErrorView.swift",
             r"    export __DIAGNOSE_INVALID_DEPLOYMENT_TARGET_AS_ERROR\=YES",
-            "    ✔ \"parse returns unknown route error for unsupported path\" (0.001 seconds)",
+            "    \u{2714} \"parse returns unknown route error for unsupported path\" (0.001 \
+            seconds)",
             "LLVM Profile Error: Failed to write file \"default.profraw\": Operation not permitted",
-            "   ▸ If the error is actionable, address it",
+            "   \u{25b8} If the error is actionable, address it",
             "Compiling Error+Extensions.swift",
         ];
-        for l in infos {
-            assert_eq!(xcode_level(l), Level::Info, "{l}");
+        for line in infos {
+            assert_eq!(xcode_level(line), Level::Info, "{line}");
         }
         assert_eq!(Xcode.classify(Source::Build, "Linting 'ErrorView.swift' (3/4)").0, Level::Info);
         assert_eq!(
@@ -317,25 +330,25 @@ mod tests {
         );
         let warns = [
             "[!]  /x/SpeechService.swift:132:20: Todo Violation: TODOs should be resolved \
-            (Propagate error in…)",
-            "/x/ProfileClient.swift:64:30: warning: Simplify error composition…",
+            (Propagate error in\u{2026})",
+            "/x/ProfileClient.swift:64:30: warning: Simplify error composition\u{2026}",
             "error: the following command failed with exit code 0 but produced no further output",
         ];
-        for l in warns {
-            assert_eq!(xcode_level(l), Level::Warn, "{l}");
+        for line in warns {
+            assert_eq!(xcode_level(line), Level::Warn, "{line}");
         }
         let errors = [
             "[x] xcodebuild: error: The workspace named \"Demo\" does not contain a scheme named \
             \"Demo-Dev\".",
-            "  xcodebuild: error: …",
-            "✖ Error ",
+            "  xcodebuild: error: \u{2026}",
+            "\u{2716} Error ",
             "  ** TEST FAILED ** ",
             "** BUILD FAILED **",
-            "error: Build input files cannot be found: '…'",
+            "error: Build input files cannot be found: '\u{2026}'",
             "/tmp/xfail/Tests/SumTests/SumTests.swift:10: error: -[SumTests.SumXCTests \
             testFails] :",
-            "✘ Test failsSwiftTesting() recorded an issue at SumTests.swift:6:34: Expectation \
-            failed",
+            "\u{2718} Test failsSwiftTesting() recorded an issue at SumTests.swift:6:34: \
+            Expectation failed",
             "Test Case '-[SumTests.SumXCTests testFails]' failed (1.194 seconds).",
             "MyApp/File.swift:12: Fatal error: Unexpectedly found nil",
             // A failed `build-for-testing` whose only failure line this was.
@@ -350,21 +363,21 @@ mod tests {
             "  thread 'main' (3287462) panicked at build.rs:1:13:",
             "Fatal error: Unexpectedly found nil while unwrapping an Optional value",
         ];
-        for l in errors {
-            assert_eq!(xcode_level(l), Level::Error, "{l}");
+        for line in errors {
+            assert_eq!(xcode_level(line), Level::Error, "{line}");
         }
     }
 
     #[test]
     fn xcode_counts_steps_and_targets_and_keeps_diagnostics_inside_a_step() {
-        let diag = std::fs::read_to_string(fixture("swiftc-diagnostic.txt")).unwrap();
+        let diag = fs::read_to_string(fixture("swiftc-diagnostic.txt")).unwrap();
         let header =
             "SwiftCompile normal arm64 /p/Sources/C/F.swift (in target 'C' from project 'Prog')";
         let mut lines = vec![
             "note: Building targets in dependency order",
             "note: Target dependency graph (4 targets)",
             "    Target 'C' in project 'Prog'",
-            "        ➜ Explicit dependency on target 'A' in project 'Prog'",
+            "        \u{279c} Explicit dependency on target 'A' in project 'Prog'",
             "    Target 'A' in project 'Prog' (no dependencies)",
             "",
             header,
@@ -386,39 +399,41 @@ mod tests {
             every build (in target 'D' from project 'Prog')",
         );
         lines.push("** BUILD SUCCEEDED **");
-        let mut p = None;
+        let mut progress = None;
         let kept: Vec<String> = lines
             .iter()
-            .filter_map(|l| Xcode.progress(l, &mut p).map(Cow::into_owned))
+            .filter_map(|line| Xcode.progress(line, &mut progress).map(Cow::into_owned))
             .collect();
-        let pr = p.unwrap();
+        let pr = progress.unwrap();
         assert_eq!(
             (pr.done, pr.total, pr.unit, pr.targets),
             (2, None, "steps", Some(Targets { started: 2, total: 4 })),
-            "the warning ending `(in target …)` is no step"
+            "the warning ending `(in target \u{2026})` is no step"
         );
-        let diag: Vec<&str> = diag.lines().filter(|l| !l.trim().is_empty()).collect();
+        let diag_lines: Vec<&str> = diag.lines().filter(|line| !line.trim().is_empty()).collect();
         let mut want: Vec<&str> = lines[..2].to_vec();
-        want.extend(&diag);
+        want.extend(&diag_lines);
         want.extend(&lines[lines.len() - 2..]);
         assert_eq!(
             kept, want,
             "left out: blanks, the graph's target lines, step headers and their indented commands"
         );
         assert!(
-            kept.iter().any(|l| l.starts_with(" 85 |")),
+            kept.iter().any(|line| line.starts_with(" 85 |")),
             "a diagnostic's indented excerpt stays"
         );
-        let recs = |ls: &[&str]| crate::daemon::group(ls, |h, l| Xcode.continues(h, l));
-        let kept: Vec<&str> = kept.iter().map(String::as_str).collect();
+        let recs = |ls: &[&str]| group(ls, |head, line| Xcode.continues(head, line));
+        let kept_strs: Vec<&str> = kept.iter().map(String::as_str).collect();
         assert!(
-            recs(&kept).windows(recs(&diag).len()).any(|w| w == recs(&diag)),
+            recs(&kept_strs)
+                .windows(recs(&diag_lines).len())
+                .any(|w| w == recs(&diag_lines)),
             "problems read the diagnostic with its excerpt and note as before: {:#?}",
-            recs(&kept)
+            recs(&kept_strs)
         );
         assert_eq!(
-            recs(&kept).iter().filter(|r| diagnostic(r).is_some()).count(),
-            1 + recs(&diag).iter().filter(|r| diagnostic(r).is_some()).count()
+            recs(&kept_strs).iter().filter(|record| diagnostic(record).is_some()).count(),
+            1 + recs(&diag_lines).iter().filter(|record| diagnostic(record).is_some()).count()
         );
     }
 }

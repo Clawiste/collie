@@ -1,3 +1,4 @@
+use crate::daemon::coded;
 use crate::eco::{Level, Source};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -19,16 +20,16 @@ pub(crate) fn cursor(process: &str, offset: u64) -> String {
     format!("{process}@{offset}")
 }
 
-pub(crate) fn parse_cursor(c: &str) -> Result<(String, u64)> {
+pub(crate) fn parse_cursor(cursor: &str) -> Result<(String, u64)> {
     // The id names a file in the logs dir: no separators, so it can't name one elsewhere.
-    let parsed = c
+    let parsed = cursor
         .rsplit_once('@')
-        .filter(|(p, _)| !p.contains('/') && !p.starts_with('.'))
-        .and_then(|(p, off)| Some((p.to_owned(), off.parse().ok()?)));
+        .filter(|(id, _)| !id.contains('/') && !id.starts_with('.'))
+        .and_then(|(id, off)| Some((id.to_owned(), off.parse().ok()?)));
     parsed.ok_or_else(|| {
         let grammar = "expected <process id>@<byte offset>, as --mark or a previous logs call \
                     prints it; logs --all reads a whole run";
-        crate::daemon::coded("bad_request", format!("malformed cursor {c:?}: {grammar}"))
+        coded("bad_request", format!("malformed cursor {cursor:?}: {grammar}"))
     })
 }
 
@@ -47,8 +48,8 @@ impl LogFile {
     pub(crate) fn append(&mut self, rec: &Record) -> u64 {
         let mut line = match serde_json::to_vec(rec) {
             Ok(line) => line,
-            Err(e) => {
-                crate::daemon::elog!("collie: not logging a record ({e}): {}", rec.line);
+            Err(err) => {
+                crate::daemon::elog!("collie: not logging a record ({err}): {}", rec.line);
                 return self.len;
             }
         };
@@ -58,8 +59,8 @@ impl LogFile {
         }
         // The file is O_APPEND and other handles append too (a remote run's mirror): the end is
         // where this record ended.
-        if let Ok(m) = self.file.metadata() {
-            self.len = m.len();
+        if let Ok(meta) = self.file.metadata() {
+            self.len = meta.len();
         }
         self.len
     }
@@ -76,28 +77,28 @@ pub(crate) struct Filter {
 }
 
 impl Filter {
-    pub(crate) fn keep(&self, r: &Record) -> bool {
-        self.level.is_none_or(|l| r.level >= l)
-            && self.source.is_none_or(|s| r.source == s)
-            && self.after.is_none_or(|a| r.ts >= a)
-            && self.grep.as_ref().is_none_or(|re| re.is_match(&r.line))
+    pub(crate) fn keep(&self, record: &Record) -> bool {
+        self.level.is_none_or(|level| record.level >= level)
+            && self.source.is_none_or(|source| record.source == source)
+            && self.after.is_none_or(|after| record.ts >= after)
+            && self.grep.as_ref().is_none_or(|re| re.is_match(&record.line))
     }
 }
 
 /// Complete records from `offset` on, and the offset after the last complete one.
 pub(crate) fn read(path: &Path, offset: u64) -> Result<(Vec<Record>, u64)> {
-    let mut f = File::open(path)?;
-    let end = f.metadata()?.len();
-    _ = f.seek(SeekFrom::Start(offset))?;
+    let mut file = File::open(path)?;
+    let end = file.metadata()?.len();
+    _ = file.seek(SeekFrom::Start(offset))?;
     let mut buf = vec![];
     // What the file held when opened: a concurrent appender can't keep the read going.
-    _ = f.take(end.saturating_sub(offset)).read_to_end(&mut buf)?;
+    _ = file.take(end.saturating_sub(offset)).read_to_end(&mut buf)?;
     // A record being appended concurrently may be half-written; stop at the last newline.
-    let complete = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i.saturating_add(1));
+    let complete = buf.iter().rposition(|&byte| byte == b'\n').map_or(0, |i| i.saturating_add(1));
     buf.truncate(complete);
     let recs = buf
-        .split(|&b| b == b'\n')
-        .filter_map(|l| serde_json::from_slice(l).ok())
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| serde_json::from_slice(line).ok())
         .collect();
     Ok((recs, offset.saturating_add(u64::try_from(complete).unwrap_or(u64::MAX))))
 }
@@ -105,20 +106,22 @@ pub(crate) fn read(path: &Path, offset: u64) -> Result<(Vec<Record>, u64)> {
 // ponytail: reads the whole file to take the tail; seek backwards if logs grow past a few MB
 pub(crate) fn tail(path: &Path, n: usize, filter: &Filter) -> Result<(Vec<Record>, u64)> {
     let (mut recs, end) = read(path, 0)?;
-    recs.retain(|r| filter.keep(r));
+    recs.retain(|record| filter.keep(record));
     Ok((recs.split_off(recs.len().saturating_sub(n)), end))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::Coded;
+    use std::fs;
 
     #[test]
     fn since_mark_returns_only_new_records() {
         let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/target/tmp/logs-test"));
-        std::fs::create_dir_all(dir).unwrap();
+        fs::create_dir_all(dir).unwrap();
         let path = dir.join("p.log");
-        drop(std::fs::remove_file(&path));
+        drop(fs::remove_file(&path));
         let mut log = LogFile::open(&path).unwrap();
         let rec = |level, line: &str| Record {
             ts: 0,
@@ -137,7 +140,7 @@ mod tests {
         let (_, off) = parse_cursor(&mark).unwrap();
         let (recs, end) = read(&path, off).unwrap();
         assert_eq!(
-            recs.iter().map(|r| r.line.as_str()).collect::<Vec<_>>(),
+            recs.iter().map(|record| record.line.as_str()).collect::<Vec<_>>(),
             ["new 0", "new 1", "new 2"]
         );
         assert_eq!(end, log.len);
@@ -160,9 +163,9 @@ mod tests {
 
     #[test]
     fn a_cursor_names_a_log_in_the_logs_dir_only() {
-        for c in ["../x@0", "a/b@0", ".hidden@0", "p", "p@x"] {
-            let e = parse_cursor(c).unwrap_err();
-            assert_eq!(e.downcast_ref::<crate::daemon::Coded>().unwrap().0, "bad_request", "{c}");
+        for cursor in ["../x@0", "a/b@0", ".hidden@0", "p", "p@x"] {
+            let err = parse_cursor(cursor).unwrap_err();
+            assert_eq!(err.downcast_ref::<Coded>().unwrap().0, "bad_request", "{cursor}");
         }
         assert_eq!(parse_cursor("cargo test-17@42").unwrap(), ("cargo test-17".to_owned(), 42));
     }

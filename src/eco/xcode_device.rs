@@ -1,6 +1,7 @@
 use super::classify::crash_line;
 use super::{Ctx, Ecosystem, Level, Platform, Resource, Source, Target, Xcode};
 use anyhow::Result;
+use std::ops::Range;
 use std::path::Path;
 use std::process::Command;
 
@@ -19,16 +20,16 @@ impl Ecosystem for XcodeDevice {
         Xcode.detect(dir)
     }
 
-    fn needs(&self, t: &Target) -> Vec<Resource> {
-        Xcode.needs(t)
+    fn needs(&self, target: &Target) -> Vec<Resource> {
+        Xcode.needs(target)
     }
 
-    fn build(&self, t: &Target, ctx: &Ctx) -> Option<Command> {
-        Xcode.build(t, ctx)
+    fn build(&self, target: &Target, ctx: &Ctx) -> Option<Command> {
+        Xcode.build(target, ctx)
     }
 
-    fn run(&self, t: &Target, ctx: &Ctx) -> Command {
-        Xcode.run(t, ctx)
+    fn run(&self, target: &Target, ctx: &Ctx) -> Command {
+        Xcode.run(target, ctx)
     }
 
     /// A mirrored line's level is the message's own (`message_level`), a crash line's Error;
@@ -64,8 +65,9 @@ impl Ecosystem for XcodeDevice {
 /// (`2026-10-29 15:58:06.441197+0100 Demo_Dev[41709:12033783] …`); None for any other line.
 fn mirrored(line: &str) -> Option<usize> {
     let stamp = line.get(..31)?.as_bytes();
-    let digits =
-        |r: std::ops::Range<usize>| stamp.get(r).is_some_and(|d| d.iter().all(u8::is_ascii_digit));
+    let digits = |range: Range<usize>| {
+        stamp.get(range).is_some_and(|digits| digits.iter().all(u8::is_ascii_digit))
+    };
     let seps = [
         (4, b'-'),
         (7, b'-'),
@@ -75,7 +77,7 @@ fn mirrored(line: &str) -> Option<usize> {
         (19, b'.'),
     ]
     .iter()
-    .all(|&(i, c)| stamp.get(i) == Some(&c));
+    .all(|&(i, byte)| stamp.get(i) == Some(&byte));
     let ok = seps
         && matches!(stamp.get(26), Some(b'+' | b'-'))
         && [0..4, 5..7, 8..10, 11..13, 14..16, 17..19, 20..26, 27..31]
@@ -87,10 +89,10 @@ fn mirrored(line: &str) -> Option<usize> {
     // `<process>[<pid>:<tid>] `: the process name may hold spaces and brackets, so the first
     // `[digits:digits] `.
     line.get(32..)?.match_indices('[').find_map(|(i, _)| {
-        let r = line.get(i.saturating_add(32 + 1)..)?;
-        let (ids, _) = r.split_once("] ")?;
+        let rest = line.get(i.saturating_add(32 + 1)..)?;
+        let (ids, _) = rest.split_once("] ")?;
         let (pid, tid) = ids.split_once(':')?;
-        let num = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let num = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
         (num(pid) && num(tid))
             .then_some(i.saturating_add(32 + 1).saturating_add(ids.len()).saturating_add(2))
     })
@@ -103,33 +105,33 @@ fn mirrored(line: &str) -> Option<usize> {
 // ponytail: a level word must lead the message (a passing "…to debug" doesn't count); per-app
 // markers if one leads with something else.
 fn message_level(message: &str) -> Level {
-    let mut m = message.trim_start();
+    let mut msg = message.trim_start();
     // Leading `[…]` groups, nested ones too (`[[FirebaseAnalytics]]`).
-    while m.starts_with('[') {
+    while msg.starts_with('[') {
         let mut depth = 0_i32;
-        let end = m.char_indices().find_map(|(i, c)| {
-            depth = depth.saturating_add(match c {
+        let end = msg.char_indices().find_map(|(i, ch)| {
+            depth = depth.saturating_add(match ch {
                 '[' => 1_i32,
                 ']' => -1_i32,
                 _ => 0_i32,
             });
             (depth == 0_i32).then_some(i.saturating_add(1))
         });
-        let Some(end) = end else { break };
-        m = m.get(end..).unwrap_or_default().trim_start();
+        let Some(stop) = end else { break };
+        msg = msg.get(stop..).unwrap_or_default().trim_start();
     }
-    let lead = m.split_whitespace().find(|w| w.chars().any(|c| c.is_ascii_alphabetic()));
-    let lead = lead.map(|w| {
-        w.trim_matches(|c| matches!(c, '<' | '>' | '[' | ']' | ':'))
+    let lead = msg.split_whitespace().find(|w| w.chars().any(|ch| ch.is_ascii_alphabetic()));
+    let lead_word = lead.map(|w| {
+        w.trim_matches(|ch| matches!(ch, '<' | '>' | '[' | ']' | ':'))
             .to_ascii_lowercase()
     });
-    match lead.as_deref() {
+    match lead_word.as_deref() {
         Some("debug") => Level::Debug,
         Some("info" | "notice") => Level::Info,
         Some("warn" | "warning") => Level::Warn,
         Some("error" | "fault" | "critical") => Level::Error,
         _ if message
-            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
             .any(|w| matches!(w.to_ascii_lowercase().as_str(), "error" | "fault" | "critical")) =>
         {
             Level::Error
@@ -141,17 +143,19 @@ fn message_level(message: &str) -> Level {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::group;
     use crate::eco::testkit::*;
     use serde_json::json;
     use std::collections::HashMap;
+    use std::fs;
 
     fn shape(ls: &[&str]) -> Vec<(Level, usize)> {
-        let recs = crate::daemon::group(ls, |h, l| XcodeDevice.continues(h, l));
+        let recs = group(ls, |head, line| XcodeDevice.continues(head, line));
         recs.iter()
-            .map(|r| {
+            .map(|record| {
                 (
-                    XcodeDevice.classify(Source::Stderr, r.lines().next().unwrap()).0,
-                    r.lines().count(),
+                    XcodeDevice.classify(Source::Stderr, record.lines().next().unwrap()).0,
+                    record.lines().count(),
                 )
             })
             .collect()
@@ -161,9 +165,9 @@ mod tests {
     fn a_device_apps_mirrored_log_keeps_its_level_and_its_lines() {
         // Real stderr of an app's run on a phone (names neutral): entries with their
         // `Time:`/`Details:`/… lines.
-        let text = std::fs::read_to_string(fixture("device-stderr.txt")).unwrap();
+        let text = fs::read_to_string(fixture("device-stderr.txt")).unwrap();
         let lines: Vec<&str> = text.lines().collect();
-        let recs = crate::daemon::group(&lines, |h, l| XcodeDevice.continues(h, l));
+        let recs = group(&lines, |head, line| XcodeDevice.continues(head, line));
         assert_eq!(
             shape(&lines),
             [
@@ -201,23 +205,25 @@ mod tests {
         );
         // An app's own multi-line error message (an app on a phone) is one record, error words and
         // all.
-        let dump_text = std::fs::read_to_string(fixture("device-error-dump.txt")).unwrap();
+        let dump_text = fs::read_to_string(fixture("device-error-dump.txt")).unwrap();
         let dump: Vec<&str> = dump_text.lines().collect();
         assert_eq!(shape(&dump), [(Level::Error, dump.len() - 1), (Level::Debug, 1)]);
         // devicectl's own lines (stdout, before the app's) stay records of their own, as do the
         // app's prints.
         let devicectl = [
             "App installed:",
-            "• bundleID: com.example.demo.dev",
+            "\u{2022} bundleID: com.example.demo.dev",
             "Launched application with com.example.demo.dev bundle identifier.",
-            "Waiting for the application to terminate…",
+            "Waiting for the application to terminate\u{2026}",
         ];
-        assert_eq!(crate::daemon::group(&devicectl, |h, l| XcodeDevice.continues(h, l)).len(), 4);
+        assert_eq!(group(&devicectl, |head, line| XcodeDevice.continues(head, line)).len(), 4);
         assert_eq!(
             XcodeDevice
-                .classify(Source::Stderr, "Waiting for the application to terminate…")
+                .classify(Source::Stderr, "Waiting for the application to terminate\u{2026}")
                 .0,
-            Xcode.classify(Source::Stderr, "Waiting for the application to terminate…").0,
+            Xcode
+                .classify(Source::Stderr, "Waiting for the application to terminate\u{2026}")
+                .0,
             "unprefixed: Xcode's rules"
         );
         assert!(XcodeDevice.launched(Source::Stdout, devicectl[2]));
@@ -236,19 +242,19 @@ mod tests {
     fn assert_levels_of_app_lines() {
         // Not seen from that app on a device yet (it logs debug only once this ships): a probe
         // app's line, and the app's own markers.
-        let c = |l: &str| XcodeDevice.classify(Source::Stderr, l).0;
+        let level = |line: &str| XcodeDevice.classify(Source::Stderr, line).0;
         let at = |msg: &str| {
-            c(&format!("2026-10-30 16:45:41.006930+0100 Demo_Dev[41709:12033783] {msg}"))
+            level(&format!("2026-10-30 16:45:41.006930+0100 Demo_Dev[41709:12033783] {msg}"))
         };
         assert_eq!(at("[system] DEBUG: probe"), Level::Debug);
         assert_eq!(
-            c("2026-10-30 16:45:41.006930+0100 Demo Dev[1:2] [system] 🐛 DEBUG: x"),
+            level("2026-10-30 16:45:41.006930+0100 Demo Dev[1:2] [system] \u{1f41b} DEBUG: x"),
             Level::Debug,
             "a process name with a space"
         );
-        assert_eq!(at("[system] ℹ️ INFO: x"), Level::Info);
-        assert_eq!(at("[system] ⚠️ WARN: x"), Level::Warn);
-        assert_eq!(at("[system] 🚨 ERROR: x"), Level::Error);
+        assert_eq!(at("[system] \u{2139}\u{fe0f} INFO: x"), Level::Info);
+        assert_eq!(at("[system] \u{26a0}\u{fe0f} WARN: x"), Level::Warn);
+        assert_eq!(at("[system] \u{1f6a8} ERROR: x"), Level::Error);
         assert_eq!(
             at("<Notice> fault-tolerant"),
             Level::Info,
@@ -283,7 +289,7 @@ mod tests {
 
     fn assert_device_launch_env() {
         // A device launch asks for debug-level mirroring, over the caller's env.
-        let t = Target {
+        let target = Target {
             name: "A".into(),
             ecosystem: "xcode".into(),
             dir: "/w".into(),
@@ -302,9 +308,9 @@ mod tests {
         let mut xb = Command::new("xcodebuild");
         _ = xb.env("DEVICECTL_CHILD_OS_ACTIVITY_MODE", "info");
         let env = |ctx: &Ctx| -> HashMap<String, String> {
-            let cmd = Xcode::launch_script(&t, ctx, &settings, &xb);
+            let cmd = Xcode::launch_script(&target, ctx, &settings, &xb);
             cmd.get_envs()
-                .filter_map(|(k, v)| Some((k.to_str()?.into(), v?.to_str()?.into())))
+                .filter_map(|(key, value)| Some((key.to_str()?.into(), value?.to_str()?.into())))
                 .collect()
         };
         let phone = env(&Ctx {

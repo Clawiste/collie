@@ -1,9 +1,11 @@
 use super::leases::Lease;
-use super::{D, now_ms};
+use super::{Shared, now_ms};
 use crate::eco::{self, Level, Platform, Sim, SimKind};
 use anyhow::Result;
+use std::process;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+use tokio::task;
 use tokio::time::sleep;
 
 /// The device `new_sim` creates.
@@ -21,7 +23,7 @@ pub(super) struct SimSpec {
 /// slimming went: when it failed, the lease still holds the device, in whatever state the platform
 /// left it.
 pub(super) async fn new_sim(
-    d: &D,
+    daemon: &Shared,
     pf: &'static dyn Platform,
     holder: &str,
     agent: Option<String>,
@@ -33,19 +35,19 @@ pub(super) async fn new_sim(
     // killed in between leaves a device the next start can find by one or the other. Lease ids
     // repeat across daemons, so `collie <id>` alone could name another daemon's device.
     let (id, temp) = {
-        let mut st = d.lock();
+        let mut st = daemon.lock();
         st.leases.creating = st.leases.creating.saturating_add(1);
         let id = st.leases.reserve();
-        let temp = format!("collie {id} creating {}-{}", std::process::id(), now_ms());
+        let temp = format!("collie {id} creating {}-{}", process::id(), now_ms());
         st.leases.pending.push(temp.clone());
         st.leases.save();
         drop(st);
         (id, temp)
     };
-    let (t, k, dv) = (temp.clone(), kind.clone(), dev.clone());
-    let sim = tokio::task::spawn_blocking(move || {
-        let (mut sim, note) = if let Some(src) = template_for(template.as_ref(), &k) {
-            match pf.clone_device(src, &t, dv.as_deref()) {
+    let (temp_owned, kind_owned, dv) = (temp.clone(), kind.clone(), dev.clone());
+    let created = task::spawn_blocking(move || {
+        let (mut sim, note) = if let Some(src) = template_for(template.as_ref(), &kind_owned) {
+            match pf.clone_device(src, &temp_owned, dv.as_deref()) {
                 Ok(sim) => (
                     sim,
                     Some((
@@ -56,27 +58,28 @@ pub(super) async fn new_sim(
                         ),
                     )),
                 ),
-                Err(e) => {
+                Err(err) => {
                     let warn = format!(
-                        "collie: cloning template {} failed, so this simulator starts empty: {e:#}",
+                        "collie: cloning template {} failed, so this simulator starts \
+                        empty: {err:#}",
                         src.name
                     );
-                    (pf.create(&t, &k, dv.as_deref())?, Some((Level::Warn, warn)))
+                    (pf.create(&temp_owned, &kind_owned, dv.as_deref())?, Some((Level::Warn, warn)))
                 }
             }
         } else {
-            let warn = template.map(|s| {
-                let want = format!("{} · {}", k.device_name, k.runtime_name);
+            let warn = template.map(|sim| {
+                let want = format!("{} \u{b7} {}", kind_owned.device_name, kind_owned.runtime_name);
                 (
                     Level::Warn,
                     format!(
-                        "collie: the template is {} · {}, this run wants {want}, so this \
+                        "collie: the template is {} \u{b7} {}, this run wants {want}, so this \
                         simulator starts empty",
-                        s.device, s.runtime
+                        sim.device, sim.runtime
                     ),
                 )
             });
-            (pf.create(&t, &k, dv.as_deref())?, warn)
+            (pf.create(&temp_owned, &kind_owned, dv.as_deref())?, warn)
         };
         let slimmed =
             slim.as_ref().map_or(Ok(()), |except| pf.slim(&mut sim, except, dv.as_deref()));
@@ -84,18 +87,18 @@ pub(super) async fn new_sim(
     })
     .await;
     let (note, slimmed);
-    let mut l = {
-        let mut st = d.lock();
+    let mut lease = {
+        let mut st = daemon.lock();
         st.leases.creating = st.leases.creating.saturating_sub(1);
         st.leases.pending.retain(|n| *n != temp);
-        let mut sim = match sim.map_err(anyhow::Error::from).and_then(|r| r) {
+        let mut sim = match created.map_err(anyhow::Error::from).and_then(|result| result) {
             Ok((sim, got_note, got_slimmed)) => {
                 (note, slimmed) = (got_note, got_slimmed);
                 sim
             }
-            Err(e) => {
+            Err(err) => {
                 st.leases.save();
-                return Err(e);
+                return Err(err);
             }
         };
         sim.name = format!("collie {id}");
@@ -111,28 +114,26 @@ pub(super) async fn new_sim(
             ..Default::default()
         })
     };
-    let (udid, name) = l
+    let (udid, name) = lease
         .simulator
         .as_ref()
-        .map(|s| (s.udid.clone(), s.name.clone()))
+        .map(|device| (device.udid.clone(), device.name.clone()))
         .unwrap_or_default();
-    if let Err(e) =
-        tokio::task::spawn_blocking(move || pf.rename(&udid, &name, dev.as_deref())).await?
-    {
+    if let Err(err) = task::spawn_blocking(move || pf.rename(&udid, &name, dev.as_deref())).await? {
         // The device works under its temporary name and is retired by UDID either way; show the
         // name it really has.
-        elog!("warn: {e:#}");
-        if let Some(s) = l.simulator.as_mut() {
-            s.name = temp;
+        elog!("warn: {err:#}");
+        if let Some(device) = lease.simulator.as_mut() {
+            device.name = temp;
         }
-        let mut st = d.lock();
-        if let Some(x) = st.leases.held.iter_mut().find(|x| x.id == l.id) {
-            x.simulator.clone_from(&l.simulator);
+        let mut st = daemon.lock();
+        if let Some(x) = st.leases.held.iter_mut().find(|x| x.id == lease.id) {
+            x.simulator.clone_from(&lease.simulator);
         }
         st.leases.save();
     }
-    d.changed();
-    Ok((l, note, slimmed))
+    daemon.changed();
+    Ok((lease, note, slimmed))
 }
 
 /// The template a new simulator of `kind` clones: only one of the very same device and runtime,
@@ -141,16 +142,16 @@ pub(super) fn template_for<'template>(
     template: Option<&'template Sim>,
     kind: &SimKind,
 ) -> Option<&'template Sim> {
-    template.filter(|s| s.device == kind.device_name && s.runtime == kind.runtime_name)
+    template.filter(|sim| sim.device == kind.device_name && sim.runtime == kind.runtime_name)
 }
 
-pub(super) async fn retire_sims(d: D, mut rx: mpsc::UnboundedReceiver<String>) {
+pub(super) async fn retire_sims(daemon: Shared, mut rx: mpsc::UnboundedReceiver<String>) {
     while let Some(udid) = rx.recv().await {
-        let u = udid.clone();
+        let owned = udid.clone();
         // Kept on failure, so the next daemon start retries it.
-        match tokio::task::spawn_blocking(move || eco::retire_device(&eco::PLATFORMS, &u)).await {
-            Ok(Ok(())) => d.lock().leases.forget_deleted(&udid),
-            _ => d.lock().leases.retire_failed.push(udid),
+        match task::spawn_blocking(move || eco::retire_device(&eco::PLATFORMS, &owned)).await {
+            Ok(Ok(())) => daemon.lock().leases.forget_deleted(&udid),
+            _ => daemon.lock().leases.retire_failed.push(udid),
         }
     }
 }
@@ -158,9 +159,9 @@ pub(super) async fn retire_sims(d: D, mut rx: mpsc::UnboundedReceiver<String>) {
 /// Lets queued retirements (and creations still in flight, which a stopped run then retires) finish
 /// before a graceful exit, so stopping doesn't leave devices until the next start.
 /// Capped at 15 s: a retirement takes 1–5 s, and launchd kills a job 20 s after SIGTERM by default.
-pub(super) async fn drain_retirements(d: &D) {
+pub(super) async fn drain_retirements(daemon: &Shared) {
     let deadline = Instant::now().checked_add(Duration::from_secs(15));
-    while d.lock().leases.retiring() && deadline.is_some_and(|at| Instant::now() < at) {
+    while daemon.lock().leases.retiring() && deadline.is_some_and(|at| Instant::now() < at) {
         sleep(Duration::from_millis(100)).await;
     }
 }
@@ -174,7 +175,9 @@ mod tests {
     use crate::daemon::{Coded, Daemon, State};
     use serde_json::Value;
     use std::collections::HashSet;
+    use std::sync::PoisonError;
     use std::sync::{Arc, Mutex};
+    use tokio::sync::Notify;
     use tokio::sync::broadcast;
 
     /// A platform made of the required methods alone, recording what the daemon asks of it.
@@ -206,7 +209,7 @@ mod tests {
         fn create(&self, name: &str, kind: &SimKind, _: Option<&str>) -> Result<Sim> {
             TOY_CALLS
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unwrap_or_else(PoisonError::into_inner)
                 .push(format!("create {name}"));
             Ok(Sim {
                 udid: "FAKE1".into(),
@@ -220,7 +223,7 @@ mod tests {
         fn retire(&self, id: &str) -> Result<()> {
             TOY_CALLS
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unwrap_or_else(PoisonError::into_inner)
                 .push(format!("retire {id}"));
             Ok(())
         }
@@ -231,11 +234,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_platform_needs_only_the_trait_to_create_and_retire_devices() {
-        let code = |e: anyhow::Error| e.downcast_ref::<Coded>().unwrap().0.clone();
+        let code = |err: anyhow::Error| err.downcast_ref::<Coded>().unwrap().0.clone();
         let kind = ToyPlatform.resolve(&[], &Value::Null, None, None).unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let ls = Leases { retire: Some(tx), ..Default::default() };
-        let d: D = Arc::new(Daemon {
+        let daemon: Shared = Arc::new(Daemon {
             st: Mutex::new(State {
                 procs: vec![],
                 leases: ls,
@@ -248,7 +251,7 @@ mod tests {
             dir: scratch(),
             logs: scratch(),
             built: 0,
-            wake: tokio::sync::Notify::default(),
+            wake: Notify::default(),
         });
         // A template of the same kind: the default clone refuses, so the device is created instead.
         let tm = Sim {
@@ -259,8 +262,8 @@ mod tests {
             slim: None,
             platform: "toy".into(),
         };
-        let (l, note, slimmed) = new_sim(
-            &d,
+        let (lease, note, slimmed) = new_sim(
+            &daemon,
             &ToyPlatform,
             "w1:p1",
             None,
@@ -280,27 +283,26 @@ mod tests {
             "{line}"
         );
         assert_eq!(code(slimmed.unwrap_err()), "bad_request", "nor slimming");
-        let s = l.simulator.clone().unwrap();
-        assert_eq!((s.udid.as_str(), s.platform.as_str(), s.slim.as_ref()), ("FAKE1", "toy", None));
+        let sim = lease.simulator.clone().unwrap();
+        assert_eq!(
+            (sim.udid.as_str(), sim.platform.as_str(), sim.slim.as_ref()),
+            ("FAKE1", "toy", None)
+        );
         assert!(
             TOY_CALLS
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unwrap_or_else(PoisonError::into_inner)
                 .iter()
-                .any(|c| c.starts_with("create collie ")),
+                .any(|cmd| cmd.starts_with("create collie ")),
             "created through the trait"
         );
-        assert_eq!(d.lock().leases.devices, ["toy:FAKE1"], "recorded under its platform");
+        assert_eq!(daemon.lock().leases.devices, ["toy:FAKE1"], "recorded under its platform");
         // Released, it is retired on its own platform.
-        drop(d.lock().leases.release(l.id, 0));
+        drop(daemon.lock().leases.release(lease.id, 0));
         let key = rx.try_recv().unwrap();
         eco::retire_device(&[&eco::Ios, &ToyPlatform], &key).unwrap();
         assert_eq!(
-            TOY_CALLS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .last()
-                .unwrap(),
+            TOY_CALLS.lock().unwrap_or_else(PoisonError::into_inner).last().unwrap(),
             "retire FAKE1"
         );
         // What it doesn't implement is refused by name.

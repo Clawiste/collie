@@ -2,13 +2,22 @@ use crate::builds::{Slots, Usage};
 use crate::eco::{self, Sim, Target};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use serde_json::value::Index;
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::env;
+use std::error::Error;
+use std::fmt;
+use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::PoisonError;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::Notify;
 use tokio::sync::broadcast;
+use tokio::task;
 
 /// `eprintln!` into daemon.log, its first line stamped with the UTC time.
 macro_rules! elog {
@@ -56,23 +65,23 @@ pub(crate) use serve::{start, wait_gone};
 const VERSION: &str = env!("COLLIE_COMMIT");
 
 fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+    env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
 }
 
 pub(crate) fn state_dir() -> PathBuf {
-    std::env::var_os("COLLIE_STATE_DIR")
+    env::var_os("COLLIE_STATE_DIR")
         .map_or_else(|| home().join(".local/state/collie"), PathBuf::from)
 }
 
 /// Run logs. Disposable, so in the user's cache dir, which cleaners (and macOS under storage
 /// pressure) may empty; beside the state when `COLLIE_STATE_DIR` isolates a daemon (tests).
 pub(crate) fn logs_dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("COLLIE_STATE_DIR") {
-        return PathBuf::from(d).join("logs");
+    if let Some(dir) = env::var_os("COLLIE_STATE_DIR") {
+        return PathBuf::from(dir).join("logs");
     }
-    let cache = match std::env::var_os("XDG_CACHE_HOME").filter(|d| !d.is_empty()) {
+    let cache = match env::var_os("XDG_CACHE_HOME").filter(|dir| !dir.is_empty()) {
         _ if cfg!(target_os = "macos") => home().join("Library/Caches"),
-        Some(d) => PathBuf::from(d),
+        Some(dir) => PathBuf::from(dir),
         None => home().join(".cache"),
     };
     cache.join("collie/logs")
@@ -85,8 +94,8 @@ pub(crate) fn socket_path() -> PathBuf {
 /// When this binary was built: its file's modification time, Unix ms; 0 when unreadable. A daemon
 /// takes it at start, so a rebuild since shows as a newer client.
 pub(crate) fn build_time() -> u64 {
-    let modified = std::env::current_exe().and_then(std::fs::metadata).and_then(|m| m.modified());
-    modified.map_or(0, |t| unix_ms(t.duration_since(UNIX_EPOCH).unwrap_or_default()))
+    let modified = env::current_exe().and_then(fs::metadata).and_then(|meta| meta.modified());
+    modified.map_or(0, |time| unix_ms(time.duration_since(UNIX_EPOCH).unwrap_or_default()))
 }
 
 pub(crate) fn now_ms() -> u64 {
@@ -115,17 +124,19 @@ pub(crate) fn stamp(ms: u64) -> String {
             .saturating_sub(yoe.div_euclid(100)),
     );
     let mp = doy.saturating_mul(5).saturating_add(2).div_euclid(153);
-    let d = doy
+    let day = doy
         .saturating_sub(mp.saturating_mul(153).saturating_add(2).div_euclid(5))
         .saturating_add(1);
-    let m = if mp < 10 {
+    let month = if mp < 10 {
         mp.saturating_add(3)
     } else {
         mp.saturating_sub(9)
     };
-    let y = yoe.saturating_add(era.saturating_mul(400)).saturating_add(u64::from(m <= 2));
+    let y = yoe
+        .saturating_add(era.saturating_mul(400))
+        .saturating_add(u64::from(month <= 2));
     format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z",
+        "{y:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
         rem.div_euclid(3_600_000),
         rem.div_euclid(60_000) % 60,
         rem.div_euclid(1000) % 60,
@@ -159,20 +170,23 @@ pub(crate) fn pick<'procs, T>(
     if !build_only(first) {
         return Some(first);
     }
-    newest_first.clone().find(|p| !build_only(p) && !ended(p)).or(Some(first))
+    newest_first
+        .clone()
+        .find(|proc| !build_only(proc) && !ended(proc))
+        .or(Some(first))
 }
 
 /// An error carrying a protocol error code such as `held`.
 #[derive(Debug)]
 pub(crate) struct Coded(pub String, pub String);
 
-impl std::fmt::Display for Coded {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for Coded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.1)
     }
 }
 
-impl std::error::Error for Coded {}
+impl Error for Coded {}
 
 pub(crate) fn coded(code: &str, msg: impl Into<String>) -> anyhow::Error {
     Coded(code.into(), msg.into()).into()
@@ -185,7 +199,7 @@ pub(crate) trait At {
     /// object nor an array.
     fn at<I>(&self, i: I) -> &Value
     where
-        I: serde_json::value::Index;
+        I: Index;
     /// `&mut self[key]`: the value at `key`, inserted as `Null` when missing. A `self` that isn't
     /// an object becomes an empty one first (where `self[key]` would panic, unless it is `Null`).
     fn at_mut(&mut self, key: &str) -> &mut Value;
@@ -194,7 +208,7 @@ pub(crate) trait At {
 impl At for Value {
     fn at<I>(&self, i: I) -> &Value
     where
-        I: serde_json::value::Index,
+        I: Index,
     {
         static NULL: Value = Value::Null;
         self.get(i).unwrap_or(&NULL)
@@ -205,7 +219,7 @@ impl At for Value {
             *self = Self::Object(serde_json::Map::new());
         }
         match self {
-            Self::Object(m) => m.entry(key).or_insert(Self::Null),
+            Self::Object(map) => map.entry(key).or_insert(Self::Null),
             other @ (Self::Null
             | Self::Bool(_)
             | Self::Number(_)
@@ -333,7 +347,7 @@ struct Proc {
     #[serde(skip)]
     forward: Option<Value>,
     #[serde(skip)]
-    t: Target,
+    spec: Target,
 }
 
 impl Proc {
@@ -364,14 +378,14 @@ struct Daemon {
     /// `build_time()` at start.
     built: u64,
     /// Woken on every `changed`, so a process queued for a build slot looks again.
-    wake: tokio::sync::Notify,
+    wake: Notify,
 }
 
-type D = Arc<Daemon>;
+type Shared = Arc<Daemon>;
 
 impl Daemon {
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.st.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.st.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn snapshot(&self) -> Value {
@@ -395,7 +409,7 @@ impl Daemon {
 }
 
 pub(crate) fn who(holder: &str, agent: Option<&str>) -> String {
-    agent.map_or_else(|| holder.into(), |a| format!("{holder} ({a})"))
+    agent.map_or_else(|| holder.into(), |name| format!("{holder} ({name})"))
 }
 
 /// Processes named `target` (without one: held by `holder`), narrowed to cwd's repo when any are in
@@ -409,46 +423,50 @@ fn select<'procs>(
     target: Option<&str>,
     holder: &str,
 ) -> Vec<&'procs Proc> {
-    if let Some(p) = procs.iter().find(|p| target == Some(p.id.as_str())) {
-        return vec![p];
+    if let Some(proc) = procs.iter().find(|proc| target == Some(proc.id.as_str())) {
+        return vec![proc];
     }
-    let mut v: Vec<_> = procs
+    let mut selected: Vec<_> = procs
         .iter()
-        .filter(|p| target.map_or(p.holder == holder, |n| p.t.name == n))
+        .filter(|proc| target.map_or(proc.holder == holder, |n| proc.spec.name == n))
         .collect();
-    if v.iter().any(|p| cwd.starts_with(&p.t.dir)) {
-        v.retain(|p| cwd.starts_with(&p.t.dir));
+    if selected.iter().any(|proc| cwd.starts_with(&proc.spec.dir)) {
+        selected.retain(|proc| cwd.starts_with(&proc.spec.dir));
     } else if target.is_some() {
-        v.retain(|p| worktree.map_or_else(|| p.t.dir.starts_with(cwd), |w| p.worktree == w));
+        selected.retain(|proc| {
+            worktree.map_or_else(|| proc.spec.dir.starts_with(cwd), |w| proc.worktree == w)
+        });
         if worktree.is_none()
-            && v.first().is_some_and(|f| v.iter().any(|p| p.worktree != f.worktree))
+            && selected
+                .first()
+                .is_some_and(|first| selected.iter().any(|proc| proc.worktree != first.worktree))
         {
-            v.clear();
+            selected.clear();
         }
     }
-    v
+    selected
 }
 
 fn newest(
-    d: &D,
+    daemon: &Shared,
     cwd: &Path,
     worktree: Option<&Path>,
     target: Option<&str>,
     holder: &str,
 ) -> Result<String> {
-    let st = d.lock();
+    let st = daemon.lock();
     let found = select(&st.procs, cwd, worktree, target, holder);
-    let build_only = |p: &&Proc| target.is_some() && p.scope == Scope::BuildOnly;
-    if let Some(p) = pick(&found.iter().rev(), build_only, |p| p.ended()) {
-        return Ok(p.id.clone());
+    let build_only = |proc: &&Proc| target.is_some() && proc.scope == Scope::BuildOnly;
+    if let Some(proc) = pick(&found.iter().rev(), build_only, |proc| proc.ended()) {
+        return Ok(proc.id.clone());
     }
     let elsewhere: Vec<String> = st
         .procs
         .iter()
         .rev()
-        .filter(|p| target == Some(p.t.name.as_str()))
+        .filter(|proc| target == Some(proc.spec.name.as_str()))
         .take(3)
-        .map(|p| format!("{} in {}", p.id, p.worktree.display()))
+        .map(|proc| format!("{} in {}", proc.id, proc.worktree.display()))
         .collect();
     drop(st);
     let searched = worktree.map_or_else(
@@ -464,8 +482,8 @@ fn newest(
 }
 
 async fn detect(cwd: &Path) -> Result<Vec<Target>> {
-    let cwd = cwd.to_path_buf();
-    tokio::task::spawn_blocking(move || eco::detect_all(&cwd)).await?
+    let dir = cwd.to_path_buf();
+    task::spawn_blocking(move || eco::detect_all(&dir)).await?
 }
 
 /// The repo a simulator choice is stored under: its git common dir, so all worktrees of a repo
@@ -477,9 +495,9 @@ fn repo_of(dir: &Path) -> String {
 
 /// `git <args>`'s stdout in `dir`, trimmed; None when it fails or prints nothing.
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let o = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
-    let out = String::from_utf8_lossy(&o.stdout).trim().to_owned();
-    (o.status.success() && !out.is_empty()).then_some(out)
+    let output = Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
+    let out = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (output.status.success() && !out.is_empty()).then_some(out)
 }
 
 /// The git toplevel of the worktree `dir` is in; None outside git.
@@ -501,9 +519,10 @@ mod tests {
     #[test]
     fn a_name_picks_this_worktrees_processes_and_an_id_any() {
         let build = |id: &str, dir: &str, worktree: &str| {
-            let mut p = my_app(id, vec![], &Lease::default(), false);
-            (p.t.name, p.t.dir, p.worktree) = ("build".into(), dir.into(), worktree.into());
-            p
+            let mut proc = my_app(id, vec![], &Lease::default(), false);
+            (proc.spec.name, proc.spec.dir, proc.worktree) =
+                ("build".into(), dir.into(), worktree.into());
+            proc
         };
         let nested = "/wa/.claude/worktrees/x";
         let procs = vec![
@@ -515,7 +534,7 @@ mod tests {
         let ids = |cwd: &str, worktree: Option<&str>, target: Option<&str>| {
             select(&procs, Path::new(cwd), worktree.map(Path::new), target, "w1:p1")
                 .iter()
-                .map(|p| p.id.clone())
+                .map(|proc| proc.id.clone())
                 .collect::<Vec<_>>()
         };
         assert_eq!(
@@ -550,62 +569,66 @@ mod tests {
         );
         let mut st = state(Leases::default());
         st.procs = procs[..3].to_vec();
-        let d: D = Arc::new(Daemon {
+        let daemon: Shared = Arc::new(Daemon {
             st: Mutex::new(st),
             tx: broadcast::channel(1).0,
             dir: scratch(),
             logs: scratch(),
             built: 0,
-            wake: tokio::sync::Notify::default(),
+            wake: Notify::default(),
         });
-        let e = newest(&d, Path::new("/wc"), Some(Path::new("/wc")), Some("build"), "w1:p1")
+        let err = newest(&daemon, Path::new("/wc"), Some(Path::new("/wc")), Some("build"), "w1:p1")
             .unwrap_err()
             .to_string();
         assert!(
-            e.contains("nest-1 in /wa/.claude/worktrees/x, wb-1 in /wb, pkg-1 in /wa"),
-            "the others, newest first: {e}"
+            err.contains("nest-1 in /wa/.claude/worktrees/x, wb-1 in /wb, pkg-1 in /wa"),
+            "the others, newest first: {err}"
         );
     }
 
     #[test]
     fn a_name_means_the_live_full_run_over_a_newer_build_only_one() {
         let app = |id: &str, scope: Scope, ended: bool| {
-            let mut p = my_app(id, vec![], &Lease::default(), true);
-            (p.scope, p.worktree) = (scope, p.t.dir.clone());
+            let mut proc = my_app(id, vec![], &Lease::default(), true);
+            (proc.scope, proc.worktree) = (scope, proc.spec.dir.clone());
             if ended {
-                (p.state, p.ended_at) = (St::Exited, Some(1));
+                (proc.state, proc.ended_at) = (St::Exited, Some(1));
             }
-            p
+            proc
         };
         let mut st = state(Leases::default());
         st.procs = vec![
             app("full", Scope::Full, false),
             app("build", Scope::BuildOnly, true),
         ];
-        let dir = st.procs[0].t.dir.clone();
-        let name = st.procs[0].t.name.clone();
-        let d: D = Arc::new(Daemon {
+        let dir = st.procs[0].spec.dir.clone();
+        let name = st.procs[0].spec.name.clone();
+        let daemon: Shared = Arc::new(Daemon {
             st: Mutex::new(st),
             tx: broadcast::channel(1).0,
             dir: scratch(),
             logs: scratch(),
             built: 0,
-            wake: tokio::sync::Notify::default(),
+            wake: Notify::default(),
         });
-        let newest_id = |of: &D| newest(of, &dir, Some(&dir), Some(&name), "w1:p1").unwrap();
-        assert_eq!(newest_id(&d), "full", "the running app, not the build that ended after it");
-        d.lock().procs[0].state = St::Exited;
-        assert_eq!(newest_id(&d), "build", "with nothing live, the newest");
-        d.lock().procs = vec![
+        let newest_id = |of: &Shared| newest(of, &dir, Some(&dir), Some(&name), "w1:p1").unwrap();
+        assert_eq!(
+            newest_id(&daemon),
+            "full",
+            "the running app, not the build that ended after it"
+        );
+        daemon.lock().procs[0].state = St::Exited;
+        assert_eq!(newest_id(&daemon), "build", "with nothing live, the newest");
+        daemon.lock().procs = vec![
             app("full", Scope::Full, false),
             app("rerun", Scope::Full, true),
         ];
-        assert_eq!(newest_id(&d), "rerun", "an ended full run is the newest still");
-        d.lock().procs = vec![
+        assert_eq!(newest_id(&daemon), "rerun", "an ended full run is the newest still");
+        daemon.lock().procs = vec![
             app("full", Scope::Full, false),
             app("build", Scope::BuildOnly, true),
         ];
-        let unnamed = newest(&d, &dir, Some(&dir), None, "w1:p1").unwrap();
+        let unnamed = newest(&daemon, &dir, Some(&dir), None, "w1:p1").unwrap();
         assert_eq!(unnamed, "build", "no name: the newest, whatever its target");
     }
 

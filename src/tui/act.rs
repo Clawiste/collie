@@ -5,13 +5,15 @@ use crate::eco::Level;
 use crate::request;
 use serde_json::json;
 use std::collections::HashMap;
+use std::env;
+use std::process::{Command, Stdio};
 
 impl App {
-    pub(super) fn act(&mut self, a: Act) {
+    pub(super) fn act(&mut self, act: Act) {
         let item = self.current();
-        match (a, item) {
+        match (act, item) {
             (Act::Past(i), _) => {
-                let Some(id) = self.runs.get(i).map(|r| text(&r["id"]).to_owned()) else {
+                let Some(id) = self.runs.get(i).map(|run| text(&run["id"]).to_owned()) else {
                     return;
                 };
                 (self.focus, self.tab) = (Focus::History, Focus::History);
@@ -19,7 +21,8 @@ impl App {
                 self.sync();
             }
             (Act::Live(i), _) => {
-                let Some(id) = self.running.get(i).map(|(_, p)| text(&p["id"]).to_owned()) else {
+                let Some(id) = self.running.get(i).map(|(_, proc)| text(&proc["id"]).to_owned())
+                else {
                     return;
                 };
                 self.focus = Focus::Running;
@@ -32,12 +35,12 @@ impl App {
                 self.sel = i;
                 self.sync();
             }
-            (Act::Tab(t), _) => {
+            (Act::Tab(tab), _) => {
                 if !self.sidebar {
                     self.act(Act::Sidebar);
                 }
-                (self.focus, self.tab) = (t, t);
-                if t == Focus::Problems && self.problems.is_null() {
+                (self.focus, self.tab) = (tab, tab);
+                if tab == Focus::Problems && self.problems.is_null() {
                     self.fetch_problems(false);
                 }
             }
@@ -46,12 +49,12 @@ impl App {
                 if !self.sidebar {
                     self.focus_on(Focus::Logs);
                 }
-                if let Err(e) = save_ui(&state_dir().join("tui.json"), &self.meta, self.sidebar) {
-                    self.msg = format!("couldn't save the sidebar choice: {e}");
+                if let Err(err) = save_ui(&state_dir().join("tui.json"), &self.meta, self.sidebar) {
+                    self.msg = format!("couldn't save the sidebar choice: {err}");
                 }
             }
             (
-                a @ (Act::Test(_)
+                tree_act @ (Act::Test(_)
                 | Act::Check(_)
                 | Act::View(_)
                 | Act::Failure(..)
@@ -59,27 +62,20 @@ impl App {
                 | Act::ProblemsNew(_)
                 | Act::ProblemsKind(_)),
                 _,
-            ) => self.act_tree(a),
+            ) => self.act_tree(tree_act),
             (Act::Run(_) | Act::Take(_), Some(it)) if self.shown_exec() => {
                 self.msg =
                     format!("{} is a `collie exec` command: rerun it with collie exec", it.name);
             }
-            (a @ (Act::Run(_) | Act::Take(_)), Some(it)) => self.run_target(a, it),
-            // `stop` goes by name, so it would hit the target's live run instead.
-            (Act::Stop, Some(it)) if self.pinned().is_some_and(|p| !p["ended_at"].is_null()) => {
-                self.msg = format!("this run of {} has ended", it.name);
-            }
-            (Act::Stop, Some(it)) => {
-                self.msg = match Self::req("stop", &it, json!({})) {
-                    Ok(_) => format!("stopped {}", it.name),
-                    Err(e) => format!("{e:#}"),
-                }
-            }
+            (run_act @ (Act::Run(_) | Act::Take(_)), Some(it)) => self.run_target(run_act, it),
+            (Act::Stop, Some(it)) => self.stop_target(&it),
             (Act::Open, Some(it)) => self.open_target(&it),
             (Act::Mark, _) => self.view.push(None),
-            (Act::Level(l), _) => self.level = l,
-            (Act::Source(s), _) => self.source = s,
-            (a @ (Act::Lease(_) | Act::Release(_) | Act::Renew(_)), _) => self.act_dibs(&a),
+            (Act::Level(level), _) => self.level = level,
+            (Act::Source(source), _) => self.source = source,
+            (dibs_act @ (Act::Lease(_) | Act::Release(_) | Act::Renew(_)), _) => {
+                self.act_dibs(&dibs_act);
+            }
             (Act::Cancel, _) => {
                 self.prompt = None;
                 self.input = None;
@@ -92,14 +88,14 @@ impl App {
                 }
             }
             (
-                a @ (Act::Edit(_)
+                input_act @ (Act::Edit(_)
                 | Act::Pick(_)
                 | Act::Runtime(_)
                 | Act::Head(_)
                 | Act::Slim(_)
                 | Act::Meta(_)),
                 _,
-            ) => self.act_input(a),
+            ) => self.act_input(input_act),
             (Act::Cursor(n), _) => {
                 self.focus = Focus::Logs;
                 self.cursor = n;
@@ -110,14 +106,14 @@ impl App {
     }
 
     /// `act` for the tests and problems tabs and a test run's report.
-    fn act_tree(&mut self, a: Act) {
-        match a {
+    fn act_tree(&mut self, act: Act) {
+        match act {
             Act::Test(i) => {
                 let rows = self.tree_rows();
                 let Some(row) = rows.get(i) else { return };
                 let name = row.key.split('\t').next().unwrap_or_default();
-                if let Some(t) = self.items.iter().position(|it| it.name == name) {
-                    self.sel = t;
+                if let Some(index) = self.items.iter().position(|it| it.name == name) {
+                    self.sel = index;
                 }
                 (self.test_sel, self.focus, self.tab, self.run) =
                     (i, Focus::Tests, Focus::Tests, None);
@@ -126,11 +122,13 @@ impl App {
             Act::Check(i) => {
                 self.act(Act::Test(i));
                 let rows = self.tree_rows();
-                let Some((row, id)) = rows.get(i).and_then(|r| Some((r, self.row_id(r)?))) else {
+                let Some((row, id)) =
+                    rows.get(i).and_then(|found| Some((found, self.row_id(found)?)))
+                else {
                     return;
                 };
                 let target = format!("{}\t", row.key.split('\t').next().unwrap_or_default());
-                self.marks.retain(|m| m.starts_with(&target));
+                self.marks.retain(|mark| mark.starts_with(&target));
                 let key = format!("{target}{id}");
                 if !self.marks.remove(&key) {
                     _ = self.marks.insert(key);
@@ -139,8 +137,8 @@ impl App {
             Act::View(on) => (self.report, self.logs_for) = (Some(on), None),
             Act::Failure(id, cursor) => {
                 self.logs_for = Some(id.clone());
-                if let Err(e) = self.show_record(id, cursor.as_deref()) {
-                    self.msg = format!("{e:#}");
+                if let Err(err) = self.show_record(id, cursor.as_deref()) {
+                    self.msg = format!("{err:#}");
                 }
                 self.focus = Focus::Logs;
                 if cursor.is_none() {
@@ -152,15 +150,18 @@ impl App {
                 let rows = self.problem_rows();
                 let source = rows
                     .get(i)
-                    .and_then(|r| r.item.as_ref())
-                    .map(|p| p.at("sources").at(0).clone())
+                    .and_then(|row| row.item.as_ref())
+                    .map(|problem| problem.at("sources").at(0).clone())
                     .filter(serde_json::Value::is_object);
-                if let Some(s) = source {
+                if let Some(chosen) = source {
                     // Its record, also from a failing test run, which would show its report
                     // instead.
-                    self.logs_for = Some(text(s.at("process")).into());
+                    self.logs_for = Some(text(chosen.at("process")).into());
                     if self
-                        .show_record(text(s.at("process")).into(), s.at("cursor").as_str())
+                        .show_record(
+                            text(chosen.at("process")).into(),
+                            chosen.at("cursor").as_str(),
+                        )
                         .is_err()
                     {
                         self.msg = "log no longer kept".into();
@@ -168,9 +169,15 @@ impl App {
                 }
             }
             Act::ProblemsNew(on) => (self.problems_new, self.problems_sel) = (on, 0),
-            Act::ProblemsKind(k) => {
-                (self.problems_kind, self.problems_sel) =
-                    (if self.problems_kind == Some(k) { None } else { Some(k) }, 0);
+            Act::ProblemsKind(kind) => {
+                (self.problems_kind, self.problems_sel) = (
+                    if self.problems_kind == Some(kind) {
+                        None
+                    } else {
+                        Some(kind)
+                    },
+                    0,
+                );
             }
             Act::Select(_)
             | Act::Run(_)
@@ -199,12 +206,12 @@ impl App {
         }
     }
 
-    /// `act`'s `Run` or `Take` (`a`) of `it`: asks to take it over when someone else holds it.
-    fn run_target(&mut self, a: Act, it: Item) {
+    /// `act` (a `Run` or `Take`) of `it`: asks to take it over when someone else holds it.
+    fn run_target(&mut self, act: Act, it: Item) {
         self.prompt = None;
-        let env: HashMap<_, _> = std::env::vars().collect();
-        let take = matches!(a, Act::Take(_));
-        let (Act::Run(only) | Act::Take(only)) = a else {
+        let env: HashMap<_, _> = env::vars().collect();
+        let take = matches!(act, Act::Take(_));
+        let (Act::Run(only) | Act::Take(only)) = act else {
             return;
         };
         let what = if only.is_empty() {
@@ -217,56 +224,62 @@ impl App {
             Ok(_) => {
                 if !marked.is_empty()
                     && marked.len() == only.len()
-                    && marked.iter().all(|m| only.contains(m))
+                    && marked.iter().all(|mark| only.contains(mark))
                 {
                     self.marks.clear();
                 }
                 self.msg = format!("started {}{what}", it.name);
             }
-            Err(e) if e.downcast_ref::<Coded>().is_some_and(|c| c.0 == "held") => {
-                let by = self
-                    .proc_of(&it)
-                    .map_or(String::new(), |p| who(text(&p["holder"]), p["agent"].as_str()));
+            Err(err) if err.downcast_ref::<Coded>().is_some_and(|coded| coded.0 == "held") => {
+                let by = self.proc_of(&it).map_or(String::new(), |proc| {
+                    who(text(&proc["holder"]), proc["agent"].as_str())
+                });
                 self.prompt = Some(Prompt::Take(it, by, only));
             }
-            Err(e) => self.msg = format!("{e:#}"),
+            Err(err) => self.msg = format!("{err:#}"),
+        }
+    }
+
+    /// `act`'s `Stop` of `it`, unless the run pinned is one that ended.
+    fn stop_target(&mut self, it: &Item) {
+        // `stop` goes by name, so it would hit the target's live run instead.
+        if self.pinned().is_some_and(|proc| !proc["ended_at"].is_null()) {
+            self.msg = format!("this run of {} has ended", it.name);
+            return;
+        }
+        self.msg = match Self::req("stop", it, json!({})) {
+            Ok(_) => format!("stopped {}", it.name),
+            Err(err) => format!("{err:#}"),
         }
     }
 
     /// Opens `it`'s port in the browser, or its running simulator in `DeviceHub`.
     fn open_target(&mut self, it: &Item) {
-        let p = self.proc_of(it);
-        let port = p.and_then(|p| p.at("port").as_u64());
-        let live =
-            p.is_some_and(|p| matches!(text(p.at("state")), "running" | "building" | "queued"));
-        let sim = p.filter(|_| live).and_then(|p| {
+        let current = self.proc_of(it);
+        let port = current.and_then(|proc| proc.at("port").as_u64());
+        let live = current.is_some_and(|proc| {
+            matches!(text(proc.at("state")), "running" | "building" | "queued")
+        });
+        let sim = current.filter(|_| live).and_then(|proc| {
             Some((
-                p.at("simulator").at("udid").as_str()?.to_owned(),
-                text(p.at("simulator").at("name")).to_owned(),
+                proc.at("simulator").at("udid").as_str()?.to_owned(),
+                text(proc.at("simulator").at("name")).to_owned(),
             ))
         });
         self.msg = match (port, sim) {
-            (Some(port), _) => {
+            (Some(open_port), _) => {
                 let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-                let url = format!("http://localhost:{port}");
-                match std::process::Command::new(opener)
-                    .arg(&url)
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                {
+                let url = format!("http://localhost:{open_port}");
+                match Command::new(opener).arg(&url).stderr(Stdio::null()).spawn() {
                     Ok(_) => format!("opened {url}"),
-                    Err(e) => format!("{opener}: {e}"),
+                    Err(err) => format!("{opener}: {err}"),
                 }
             }
             (None, Some((udid, name))) => {
                 let url = format!("devices://device/open?id={udid}");
-                match std::process::Command::new("open")
-                    .arg(&url)
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                {
+                match Command::new("open").arg(&url).stderr(Stdio::null()).spawn() {
                     Ok(_) => format!("opened DeviceHub on {name}"),
-                    Err(e) => format!("open: {e}"),
+                    Err(err) => format!("open: {err}"),
                 }
             }
             (None, None) => format!("{} has no port or running simulator", it.name),
@@ -274,8 +287,8 @@ impl App {
     }
 
     /// `act` for a lease in the dibs tab: its prompt, and releasing or renewing it.
-    fn act_dibs(&mut self, a: &Act) {
-        match *a {
+    fn act_dibs(&mut self, act: &Act) {
+        match *act {
             Act::Lease(id) => {
                 if let Some(i) = self
                     .status
@@ -283,7 +296,7 @@ impl App {
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .position(|l| l["id"] == id)
+                    .position(|lease| lease["id"] == id)
                 {
                     (self.dibs_sel, self.focus) = (i, Focus::Dibs);
                 }
@@ -293,14 +306,14 @@ impl App {
                 self.prompt = None;
                 self.msg = match request("lease.release", json!({"id": id})) {
                     Ok(_) => format!("released dibs {id}"),
-                    Err(e) => format!("{e:#}"),
+                    Err(err) => format!("{err:#}"),
                 }
             }
             Act::Renew(id) => {
                 self.prompt = None;
                 self.msg = match request("lease.renew", json!({"id": id})) {
                     Ok(_) => format!("renewed dibs {id} for 2h"),
-                    Err(e) => format!("{e:#}"),
+                    Err(err) => format!("{err:#}"),
                 }
             }
             Act::Select(_)
@@ -336,16 +349,16 @@ impl App {
 
     /// `act` for the inputs: opening one, picking from the open list, and the simulator and
     /// metadata toggles.
-    fn act_input(&mut self, a: Act) {
-        match a {
+    fn act_input(&mut self, act: Act) {
+        match act {
             // The destination list still opens with physical devices when no runtime is installed.
             Act::Edit(i @ (Input::Runtime | Input::Device))
-                if self.runtimes.as_ref().is_none_or(|r| {
-                    r.is_empty() && (i == Input::Device || self.physical.is_empty())
+                if self.runtimes.as_ref().is_none_or(|runtimes| {
+                    runtimes.is_empty() && (i == Input::Device || self.physical.is_empty())
                 }) =>
             {
                 self.msg = if self.runtimes.is_none() {
-                    "loading simulators…"
+                    "loading simulators\u{2026}"
                 } else {
                     "no iOS runtimes installed"
                 }
@@ -364,7 +377,7 @@ impl App {
                     return;
                 };
                 let devices = rt.at("devices").as_array().cloned().unwrap_or_default();
-                if devices.iter().any(|d| d.at("id") == cur.at("device")) {
+                if devices.iter().any(|device| device.at("id") == cur.at("device")) {
                     return self.set_sim(
                         &it,
                         &json!({"device": cur.at("device"), "runtime": rt.at("id")}),
@@ -374,13 +387,13 @@ impl App {
                 // The runtime's first iPhone stands in for a device it doesn't support.
                 let Some(dev) = devices
                     .iter()
-                    .find(|d| text(d.at("name")).starts_with("iPhone"))
+                    .find(|device| text(device.at("name")).starts_with("iPhone"))
                     .or_else(|| devices.first())
                 else {
                     return;
                 };
                 let note = format!(
-                    "{} isn't on {} — using ",
+                    "{} isn't on {} \u{2014} using ",
                     text(cur.at("device_name")),
                     text(rt.at("name"))
                 );
@@ -393,7 +406,8 @@ impl App {
             }
             // Already on keeps its except list, which only the CLI edits.
             Act::Slim(on) => {
-                if let Some((it, _)) = self.sim_choice().filter(|(_, c)| c["slim"].is_null() == on)
+                if let Some((it, _)) =
+                    self.sim_choice().filter(|(_, choice)| choice["slim"].is_null() == on)
                 {
                     self.set_sim(&it, &json!({"slim": if on { "on" } else { "off" }}), "");
                 }
@@ -405,8 +419,8 @@ impl App {
                 {
                     _ = self.meta.shown.insert(col);
                 }
-                if let Err(e) = save_ui(&state_dir().join("tui.json"), &self.meta, self.sidebar) {
-                    self.msg = format!("couldn't save the metadata choice: {e}");
+                if let Err(err) = save_ui(&state_dir().join("tui.json"), &self.meta, self.sidebar) {
+                    self.msg = format!("couldn't save the metadata choice: {err}");
                 }
             }
             Act::Select(_)
@@ -441,22 +455,26 @@ impl App {
     fn pick_row(&mut self, i: usize) {
         match (self.input, self.sim_choice()) {
             (Some(Input::Runtime), Some((it, _)))
-                if let Some(d) = self.physical_row(i).cloned() =>
+                if let Some(device) = self.physical_row(i).cloned() =>
             {
-                if d.at("state") == "unavailable" {
+                if device.at("state") == "unavailable" {
                     self.msg = format!(
                         "{} is unavailable: unlock it and bring it onto this Mac's network, or \
                         connect it by cable",
-                        text(d.at("name"))
+                        text(device.at("name"))
                     );
                     return;
                 }
                 self.input = None;
-                self.set_sim(&it, &json!({"physical": d.at("udid")}), "");
+                self.set_sim(&it, &json!({"physical": device.at("udid")}), "");
             }
             (Some(Input::Runtime), Some(_)) => {
-                let Some(id) =
-                    self.runtimes.iter().flatten().nth(i).map(|r| text(&r["id"]).to_owned())
+                let Some(id) = self
+                    .runtimes
+                    .iter()
+                    .flatten()
+                    .nth(i)
+                    .map(|runtime| text(&runtime["id"]).to_owned())
                 else {
                     return;
                 };
@@ -464,11 +482,11 @@ impl App {
                 self.act(Act::Runtime(id));
             }
             (Some(Input::Device), Some((it, cur))) => match self.matches().get(i) {
-                Some(d) => {
+                Some(device) => {
                     self.input = None;
                     self.set_sim(
                         &it,
-                        &json!({"device": d.at("id"), "runtime": cur.at("runtime")}),
+                        &json!({"device": device.at("id"), "runtime": cur.at("runtime")}),
                         "",
                     );
                 }
