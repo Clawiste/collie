@@ -8,6 +8,7 @@ too-large-for-stack = 200
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
 allow-mixed-uninlined-format-args = false
 avoid-breaking-exported-api = false
 inherent-impl-lint-scope = "file"

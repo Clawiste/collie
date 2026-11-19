@@ -99,22 +99,36 @@ fn unix_ms(since_epoch: Duration) -> u64 {
 
 /// Unix ms `ms` as RFC 3339 UTC with milliseconds, e.g. `2026-11-19T14:03:22.123Z`.
 pub(crate) fn stamp(ms: u64) -> String {
-    let (days, rem) = (ms / 86_400_000, ms % 86_400_000);
+    let (days, rem) = (ms.div_euclid(86_400_000), ms % 86_400_000);
     // Hinnant's civil_from_days:
     // https://howardhinnant.github.io/date_algorithms.html#civil_from_days
-    let z = days + 719_468;
-    let (era, doe) = (z / 146_097, z % 146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + u64::from(m <= 2);
+    let z = days.saturating_add(719_468);
+    let (era, doe) = (z.div_euclid(146_097), z % 146_097);
+    let yoe = doe
+        .saturating_sub(doe.div_euclid(1460))
+        .saturating_add(doe.div_euclid(36_524))
+        .saturating_sub(doe.div_euclid(146_096))
+        .div_euclid(365);
+    let doy = doe.saturating_sub(
+        yoe.saturating_mul(365)
+            .saturating_add(yoe.div_euclid(4))
+            .saturating_sub(yoe.div_euclid(100)),
+    );
+    let mp = doy.saturating_mul(5).saturating_add(2).div_euclid(153);
+    let d = doy
+        .saturating_sub(mp.saturating_mul(153).saturating_add(2).div_euclid(5))
+        .saturating_add(1);
+    let m = if mp < 10 {
+        mp.saturating_add(3)
+    } else {
+        mp.saturating_sub(9)
+    };
+    let y = yoe.saturating_add(era.saturating_mul(400)).saturating_add(u64::from(m <= 2));
     format!(
         "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z",
-        rem / 3_600_000,
-        rem / 60_000 % 60,
-        rem / 1000 % 60,
+        rem.div_euclid(3_600_000),
+        rem.div_euclid(60_000) % 60,
+        rem.div_euclid(1000) % 60,
         rem % 1000
     )
 }
@@ -162,6 +176,43 @@ impl std::error::Error for Coded {}
 
 pub(crate) fn coded(code: &str, msg: impl Into<String>) -> anyhow::Error {
     Coded(code.into(), msg.into()).into()
+}
+
+/// `Value`'s `[]` as methods, for where `clippy::indexing_slicing` forbids the operator: `at` reads
+/// like `self[i]`; `at_mut` is `&mut self[key]` but never panics.
+pub(crate) trait At {
+    /// `self[i]`: the value at key or index `i`; `Null` when it is missing or `self` is neither an
+    /// object nor an array.
+    fn at<I>(&self, i: I) -> &Value
+    where
+        I: serde_json::value::Index;
+    /// `&mut self[key]`: the value at `key`, inserted as `Null` when missing. A `self` that isn't
+    /// an object becomes an empty one first (where `self[key]` would panic, unless it is `Null`).
+    fn at_mut(&mut self, key: &str) -> &mut Value;
+}
+
+impl At for Value {
+    fn at<I>(&self, i: I) -> &Value
+    where
+        I: serde_json::value::Index,
+    {
+        static NULL: Value = Value::Null;
+        self.get(i).unwrap_or(&NULL)
+    }
+
+    fn at_mut(&mut self, key: &str) -> &mut Value {
+        if !self.is_object() {
+            *self = Self::Object(serde_json::Map::new());
+        }
+        match self {
+            Self::Object(m) => m.entry(key).or_insert(Self::Null),
+            other @ (Self::Null
+            | Self::Bool(_)
+            | Self::Number(_)
+            | Self::String(_)
+            | Self::Array(_)) => other,
+        }
+    }
 }
 
 /// True when something accepts TCP connections on the loopback port.
@@ -369,7 +420,9 @@ fn select<'procs>(
         v.retain(|p| cwd.starts_with(&p.t.dir));
     } else if target.is_some() {
         v.retain(|p| worktree.map_or_else(|| p.t.dir.starts_with(cwd), |w| p.worktree == w));
-        if worktree.is_none() && v.iter().any(|p| p.worktree != v[0].worktree) {
+        if worktree.is_none()
+            && v.first().is_some_and(|f| v.iter().any(|p| p.worktree != f.worktree))
+        {
             v.clear();
         }
     }

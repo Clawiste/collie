@@ -234,11 +234,11 @@ pub(super) async fn lifecycle(d: D, e: &'static dyn Ecosystem, launch: Launch) {
     let command = eco::command_of(&t, &args);
     let reader = output_reader(&t, &command, on_device, e);
     if t.kind == "exec" && eco::runs_cargo(&command) {
-        cmd.envs(eco::cargo_progress_env(&env));
+        _ = cmd.envs(eco::cargo_progress_env(&env));
     }
-    cmd.args(args);
+    _ = cmd.args(args);
     if let Some(u) = to {
-        cmd.env("COLLIE_UDID", u);
+        _ = cmd.env("COLLIE_UDID", u);
     }
     // Started with the run phase only: a cold build may legitimately take long.
     let (ended, ended_rx) = oneshot::channel();

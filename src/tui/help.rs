@@ -21,22 +21,30 @@ impl App {
             return;
         }
         let screen = f.area();
-        let rows = usize::from(bottom_y - 2);
+        let rows = usize::from(bottom_y.saturating_sub(2));
         let mut per_col = rows;
         let mut cols = help_columns(per_col);
-        let col_w = cols.iter().flatten().map(Line::width).max().unwrap_or(0) + 3;
-        let room = (usize::from(screen.width).saturating_sub(2) / col_w).max(1);
+        let col_w = cols.iter().flatten().map(Line::width).max().unwrap_or(0).saturating_add(3);
+        let room = usize::from(screen.width)
+            .saturating_sub(2)
+            .checked_div(col_w)
+            .unwrap_or_default()
+            .max(1);
         while cols.len() > room {
-            per_col += 1;
+            per_col = per_col.saturating_add(1);
             cols = help_columns(per_col);
         }
         let tallest = cols.iter().map(Vec::len).max().unwrap_or(0);
         self.pick = self.pick.min(tallest.saturating_sub(rows));
-        let width = u16::try_from(cols.len() * col_w + 2).unwrap_or(u16::MAX).min(screen.width);
-        let height = u16::try_from(rows.min(tallest) + 2).unwrap_or(u16::MAX).min(bottom_y);
+        let width = u16::try_from(cols.len().saturating_mul(col_w).saturating_add(2))
+            .unwrap_or(u16::MAX)
+            .min(screen.width);
+        let height = u16::try_from(rows.min(tallest).saturating_add(2))
+            .unwrap_or(u16::MAX)
+            .min(bottom_y);
         let area = Rect::new(
-            (screen.width - width) / 2,
-            bottom_y.saturating_sub(height) / 2,
+            screen.width.saturating_sub(width).div_euclid(2),
+            bottom_y.saturating_sub(height).div_euclid(2),
             width,
             height,
         );
@@ -51,14 +59,17 @@ impl App {
         f.render_widget(block, area);
         self.hits.push((screen, Act::Cancel));
         for (c, col) in cols.iter().enumerate() {
-            let left = inner.x.saturating_add(u16::try_from(c * col_w).unwrap_or(u16::MAX));
+            let left = inner
+                .x
+                .saturating_add(u16::try_from(c.saturating_mul(col_w)).unwrap_or(u16::MAX));
             if left >= inner.right() {
                 break;
             }
             let shown = col.iter().skip(self.pick).take(usize::from(inner.height));
             for (k, line) in shown.enumerate() {
-                let top = inner.y + u16::try_from(k).unwrap_or(u16::MAX);
-                f.render_widget(line.clone(), Rect::new(left, top, inner.right() - left, 1));
+                let top = inner.y.saturating_add(u16::try_from(k).unwrap_or(u16::MAX));
+                let w = inner.right().saturating_sub(left);
+                f.render_widget(line.clone(), Rect::new(left, top, w, 1));
             }
         }
     }
@@ -72,14 +83,16 @@ fn help_columns(rows: usize) -> Vec<Vec<Line<'static>>> {
     let (mut cols, mut col): (Vec<Vec<Line<'static>>>, Vec<Line<'static>>) = (vec![], vec![]);
     let mut place = "";
     for (at, key, what) in KEYS {
-        if !col.is_empty() && col.len() + usize::from(at != place) + 1 > rows {
+        if !col.is_empty()
+            && col.len().saturating_add(usize::from(at != place)).saturating_add(1) > rows
+        {
             cols.push(std::mem::take(&mut col));
         }
         if at != place || col.is_empty() {
             col.push(Line::from(at.bold()));
             place = at;
         }
-        let pad = " ".repeat(key_w - Span::raw(key).width());
+        let pad = " ".repeat(key_w.saturating_sub(Span::raw(key).width()));
         col.push(Line::from(vec![format!(" {key}{pad}  ").cyan(), what.into()]));
     }
     cols.push(col);
@@ -129,7 +142,7 @@ mod tests {
         let mut app = App::new(mpsc::channel().0, "/w".into());
         app.input = Some(Input::Help);
         let mut term = Terminal::new(TestBackend::new(80, 3)).unwrap();
-        term.draw(|f| app.draw_help(f, 2)).unwrap();
+        _ = term.draw(|f| app.draw_help(f, 2)).unwrap();
         assert!(app.input.is_none());
         assert_eq!(app.msg, "pane too short for the keys");
     }
@@ -157,12 +170,12 @@ mod tests {
         assert!(app.input == Some(Input::Help));
         assert!(app.key(KeyCode::Char('q')), "q doesn't quit under the help");
         assert!(app.input == Some(Input::Help), "nor closes it");
-        app.key(KeyCode::Char('j'));
+        _ = app.key(KeyCode::Char('j'));
         assert_eq!(app.pick, 1, "j scrolls it");
-        app.key(KeyCode::Char('?'));
+        _ = app.key(KeyCode::Char('?'));
         assert!(app.input.is_none());
-        app.key(KeyCode::Char('?'));
-        app.key(KeyCode::Esc);
+        _ = app.key(KeyCode::Char('?'));
+        _ = app.key(KeyCode::Esc);
         assert!(app.input.is_none());
     }
 }

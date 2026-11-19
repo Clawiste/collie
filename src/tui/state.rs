@@ -1,6 +1,7 @@
 use super::fmt::text;
 use super::sidebar::no_targets;
 use super::{App, Focus, Input, Item, SECTIONS, VIEW_CAP};
+use crate::daemon::At as _;
 use crate::eco::Target;
 use crate::logs::Record;
 use crate::{request, request_with};
@@ -66,7 +67,7 @@ impl App {
 
     /// `it`'s process, by `daemon::pick`'s rule.
     pub(super) fn proc_of(&self, it: &Item) -> Option<&Value> {
-        let procs = self.status["processes"].as_array()?;
+        let procs = self.status.at("processes").as_array()?;
         let mine = procs.iter().rev().filter(|p| {
             text(&p["target"]) == it.name && text(&p["dir"]) == it.dir.to_string_lossy()
         });
@@ -92,7 +93,7 @@ impl App {
         };
         let needle = self.device.to_lowercase();
         let devices = self
-            .runtime(&cur["runtime"])
+            .runtime(cur.at("runtime"))
             .and_then(|r| r["devices"].as_array())
             .cloned()
             .unwrap_or_default();
@@ -122,14 +123,14 @@ impl App {
                 }
                 (
                     rows,
-                    if cur["physical"].is_object() {
-                        &cur["physical"]["udid"]
+                    if cur.at("physical").is_object() {
+                        cur.at("physical").at("udid")
                     } else {
-                        &cur["runtime"]
+                        cur.at("runtime")
                     },
                 )
             }
-            Some(Input::Device) => (self.matches().iter().map(row).unzip(), &cur["device"]),
+            Some(Input::Device) => (self.matches().iter().map(row).unzip(), cur.at("device")),
             _ => return (vec![], None),
         };
         let at = ids.iter().position(|id| id == now);
@@ -152,7 +153,7 @@ impl App {
     pub(super) fn set_sim(&mut self, it: &Item, params: &Value, note: &str) {
         match Self::req("sim.set", it, params.clone()) {
             Ok(v) => {
-                let s = v["sim"].clone();
+                let s = v.at("sim").clone();
                 let running = self.proc_of(it).is_some_and(|p| {
                     matches!(text(&p["state"]), "running" | "building" | "queued")
                 });
@@ -166,14 +167,14 @@ impl App {
                     (_, Some(slim)) => format!(" · slim {slim}"),
                     _ => String::new(),
                 };
-                let ph = &s["physical"];
+                let ph = s.at("physical");
                 let to = if ph.is_object() {
                     format!("{} · {} · {}", text(&ph["name"]), text(&ph["model"]), text(&ph["os"]))
                 } else {
-                    format!("{} · {}", text(&s["device_name"]), text(&s["runtime_name"]))
+                    format!("{} · {}", text(s.at("device_name")), text(s.at("runtime_name")))
                 };
                 self.msg = format!("{note}{to}{head}{later}");
-                self.sim.insert(it.name.clone(), s);
+                drop(self.sim.insert(it.name.clone(), s));
             }
             Err(e) => self.msg = format!("{e:#}"),
         }
@@ -210,7 +211,9 @@ impl App {
     /// Every live process (`ended_at` null: an ended `collie exec` command stays in `status`),
     /// commands included, from anywhere, grouped by `SECTIONS`.
     fn rebuild_running(&mut self) {
-        let live = self.status["processes"]
+        let live = self
+            .status
+            .at("processes")
             .as_array()
             .into_iter()
             .flatten()
@@ -235,7 +238,9 @@ impl App {
     /// Every ended run, this session's (still in `status`) or recorded (`history`): this
     /// worktree's, the repo's other worktrees', then other projects'; newest first in each.
     fn rebuild_runs(&mut self) {
-        let ended: Vec<Value> = self.status["processes"]
+        let ended: Vec<Value> = self
+            .status
+            .at("processes")
             .as_array()
             .into_iter()
             .flatten()
@@ -264,7 +269,8 @@ impl App {
     /// too, so it stays shown when it ends.
     pub(super) fn pinned(&self) -> Option<&Value> {
         let id = self.run.as_ref()?;
-        self.status["processes"]
+        self.status
+            .at("processes")
             .as_array()
             .into_iter()
             .flatten()
@@ -294,7 +300,8 @@ impl App {
         }
         let Some(c) = cursor else { return Ok(()) };
         let v = request("logs", json!({"since": c}))?;
-        let recs = serde_json::from_value::<Vec<Record>>(v["records"].clone()).unwrap_or_default();
+        let recs =
+            serde_json::from_value::<Vec<Record>>(v.at("records").clone()).unwrap_or_default();
         self.view = recs.into_iter().take(VIEW_CAP).map(Some).collect();
         self.expanded.fold_rows();
         (self.scroll, self.cursor) = (usize::MAX, usize::MAX);
@@ -306,7 +313,7 @@ impl App {
     // ponytail: `+<line>` is understood by vim, nvim, nano and emacs, not VS Code or helix; a
     // per-editor table if needed.
     pub(super) fn edit(&mut self, path: &str, line: u64) {
-        let root = PathBuf::from(text(&self.problems["root"]));
+        let root = PathBuf::from(text(self.problems.at("root")));
         let Ok(editor) = std::env::var("EDITOR") else {
             drop(std::process::Command::new("open").arg(root.join(path)).spawn());
             self.msg = format!("{path}:{line}");
@@ -329,7 +336,9 @@ impl App {
                 .ok()
                 .filter(|o| o.status.success())
                 .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok());
-            if let Some(id) = pane.as_ref().and_then(|v| v["result"]["pane"]["pane_id"].as_str()) {
+            if let Some(id) =
+                pane.as_ref().and_then(|v| v.at("result").at("pane").at("pane_id").as_str())
+            {
                 // `exec`, so the pane ends with the editor.
                 let cmd = format!("exec $EDITOR +{line} '{}'", path.replace('\'', r"'\''"));
                 if std::process::Command::new("herdr")
@@ -407,8 +416,8 @@ impl App {
     /// Requests about `it` run in its own directory, so processes elsewhere resolve like local
     /// ones.
     pub(super) fn req(method: &str, it: &Item, mut params: Value) -> Result<Value> {
-        params["target"] = it.name.clone().into();
-        params["cwd"] = it.dir.to_string_lossy().into();
+        *params.at_mut("target") = it.name.clone().into();
+        *params.at_mut("cwd") = it.dir.to_string_lossy().into();
         request(method, params)
     }
 
@@ -432,7 +441,7 @@ impl App {
         };
         match request("logs", json!({"process": shown_id})) {
             Ok(v) => {
-                self.view = serde_json::from_value::<Vec<Record>>(v["records"].clone())
+                self.view = serde_json::from_value::<Vec<Record>>(v.at("records").clone())
                     .unwrap_or_default()
                     .into_iter()
                     .map(Some)
@@ -449,10 +458,10 @@ impl App {
     }
 
     pub(super) fn on_event(&mut self, frame: &Value) {
-        match frame["event"].as_str() {
+        match frame.at("event").as_str() {
             Some("status") => self.on_status(frame),
             Some("targets") => {
-                let ts = frame["data"].as_array().cloned().unwrap_or_default();
+                let ts = frame.at("data").as_array().cloned().unwrap_or_default();
                 self.local =
                     ts.iter().filter_map(|t| serde_json::from_value(t.clone()).ok()).collect();
                 self.sim = ts
@@ -470,9 +479,9 @@ impl App {
                             tx.send(json!({"event": "sims", "error": format!("simulators: {e:#}")}))
                         }
                     };
-                    std::thread::spawn(sims);
+                    drop(std::thread::spawn(sims));
                 }
-                self.msg = text(&frame["msg"]).into();
+                self.msg = text(frame.at("msg")).into();
                 self.no_targets = if self.local.is_empty() {
                     let cwd = std::env::current_dir().unwrap_or_else(|_| self.root.clone());
                     no_targets(&cwd, &self.msg)
@@ -482,7 +491,7 @@ impl App {
                 // With `targets` because both come on (re)connect; runs ending later arrive in
                 // `status`.
                 if let Ok(v) = request_with("history", json!({}), false) {
-                    self.history = v["runs"].as_array().cloned().unwrap_or_default();
+                    self.history = v.at("runs").as_array().cloned().unwrap_or_default();
                 }
                 self.rebuild_items();
                 self.refresh_tests();
@@ -493,28 +502,29 @@ impl App {
             Some("gone") => self.status = Value::Null,
             Some("problems") => {
                 self.fetching = false;
-                match frame["error"].as_str() {
+                match frame.at("error").as_str() {
                     Some(e) => self.msg = e.replace('\n', " "),
-                    None => self.problems = frame["data"].clone(),
+                    None => self.problems = frame.at("data").clone(),
                 }
                 self.refresh_problems();
             }
             // `runtimes` stays None, so the next `targets` event (a reconnect) asks again.
-            Some("sims") if frame["error"].is_string() => {
-                self.msg = text(&frame["error"]).replace('\n', " ");
+            Some("sims") if frame.at("error").is_string() => {
+                self.msg = text(frame.at("error")).replace('\n', " ");
             }
             Some("sims") => {
                 self.runtimes =
-                    Some(frame["data"]["runtimes"].as_array().cloned().unwrap_or_default());
-                self.physical = frame["data"]["physical"].as_array().cloned().unwrap_or_default();
+                    Some(frame.at("data").at("runtimes").as_array().cloned().unwrap_or_default());
+                self.physical =
+                    frame.at("data").at("physical").as_array().cloned().unwrap_or_default();
             }
             Some("log")
                 if self
                     .proc_id
                     .as_deref()
-                    .is_some_and(|id| text(&frame["data"]["process"]) == id) =>
+                    .is_some_and(|id| text(frame.at("data").at("process")) == id) =>
             {
-                if let Ok(r) = serde_json::from_value::<Record>(frame["data"].clone()) {
+                if let Ok(r) = serde_json::from_value::<Record>(frame.at("data").clone()) {
                     // `scroll` and `cursor` count rows from the bottom, so while scrolled up, or
                     // with the cursor off the last line, they grow by the rows this record adds (as
                     // `rows()` draws it; 0 when filtered out) to keep the visible lines and the
@@ -524,14 +534,14 @@ impl App {
                         if self.keeps(&r, &filter, &needle) {
                             let added =
                                 self.record_rows(self.view.len(), &r, self.logs_width()).len();
-                            self.scroll += added;
-                            self.cursor += added;
+                            self.scroll = self.scroll.saturating_add(added);
+                            self.cursor = self.cursor.saturating_add(added);
                         }
                     }
                     self.view.push(Some(r));
                     let excess = self.view.len().saturating_sub(VIEW_CAP);
                     if excess > 0 {
-                        self.view.drain(..excess);
+                        drop(self.view.drain(..excess));
                         self.expanded.fold_rows();
                     }
                 }
@@ -557,7 +567,7 @@ impl App {
             frame["dropped"] == true || !ids(&self.status).is_subset(&ids(&frame["data"]));
         self.status = frame["data"].clone();
         if dropped && let Ok(v) = request_with("history", json!({}), false) {
-            self.history = v["runs"].as_array().cloned().unwrap_or_default();
+            self.history = v.at("runs").as_array().cloned().unwrap_or_default();
         }
         self.rebuild_items();
         self.refresh_tests();
@@ -685,12 +695,12 @@ mod tests {
         app.run = Some("6".into());
         assert_eq!(app.pinned().map(|run| text(&run["id"])), Some("6"));
         let six = app.status["processes"][5].clone();
-        app.status["processes"].as_array_mut().unwrap().pop();
+        drop(app.status["processes"].as_array_mut().unwrap().pop());
         app.history.push(six);
         app.rebuild_items();
         assert_eq!(app.pinned().map(|run| text(&run["id"])), Some("6"));
         // Found nowhere: unpinned, so the view falls back to the selected target.
-        app.history.pop();
+        drop(app.history.pop());
         app.rebuild_items();
         assert_eq!(app.run, None);
     }

@@ -14,7 +14,7 @@ use cli::{
     cmd_history, cmd_lease, cmd_logs, cmd_problems, cmd_sims, cmd_start, cmd_status, cmd_tests,
     cmd_wait, print,
 };
-use daemon::{Coded, coded};
+use daemon::{At as _, Coded, coded};
 use serde_json::{Value, json};
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::net::UnixStream;
@@ -403,7 +403,7 @@ fn main() {
         const SIG_DFL: usize = 0;
         // SAFETY: a plain syscall restoring a default disposition, before any thread starts.
         unsafe {
-            signal(SIGPIPE, SIG_DFL);
+            _ = signal(SIGPIPE, SIG_DFL);
         }
     }
     let res = run(&cli);
@@ -423,8 +423,8 @@ fn main() {
         let mut holders = std::fs::read(&path)
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .filter(|seen| seen["built"] == built)
-            .and_then(|mut seen| seen["holders"].as_array_mut().map(std::mem::take))
+            .filter(|seen| seen.at("built") == built)
+            .and_then(|mut seen| seen.at_mut("holders").as_array_mut().map(std::mem::take))
             .unwrap_or_default();
         let me = holder();
         if !holders.iter().any(|h| h == me.as_str()) {
@@ -451,9 +451,9 @@ fn main() {
         Err(e) if waits && e.downcast_ref::<Coded>().is_some_and(|c| c.0 == "timeout") => {
             STILL_RUNNING_EXIT
         }
-        Err(_) => 1,
+        Err(_) => 1_i32,
     };
-    if code != 0 {
+    if code != 0_i32 {
         std::process::exit(code);
     }
 }
@@ -494,7 +494,9 @@ fn run(cli: &Cli) -> Result<i32> {
             let (mut stopped, mut failed) = (vec![], vec![]);
             for t in unique.iter().map(Some).chain(unique.is_empty().then_some(None)) {
                 match request("stop", json!({"target": t})) {
-                    Ok(v) => stopped.extend(v["stopped"].as_array().cloned().unwrap_or_default()),
+                    Ok(v) => {
+                        stopped.extend(v.at("stopped").as_array().cloned().unwrap_or_default());
+                    }
                     Err(e) => failed.push(e),
                 }
             }
@@ -502,7 +504,8 @@ fn run(cli: &Cli) -> Result<i32> {
                 out(json!({"stopped": stopped}));
             }
             if failed.len() > 1 {
-                let code = failed[0].downcast_ref::<Coded>().map_or("error", |c| &c.0).to_owned();
+                let first = failed.first().and_then(|e| e.downcast_ref::<Coded>());
+                let code = first.map_or("error", |c| &c.0).to_owned();
                 let all: Vec<_> = failed.iter().map(|e| format!("{e:#}")).collect();
                 bail!(coded(&code, all.join("; ")));
             }
@@ -538,7 +541,7 @@ fn run(cli: &Cli) -> Result<i32> {
             cmd_logs(cli.json, p, *follow, *mark)?;
         }
         Cmd::Wait { until, timeout, targets } => {
-            let deadline = timeout.map(|ms| started + Duration::from_millis(ms));
+            let deadline = timeout.and_then(|ms| started.checked_add(Duration::from_millis(ms)));
             for t in targets.iter().map(Some).chain(targets.is_empty().then_some(None)) {
                 let left = deadline.map(|dl| {
                     let left = dl.saturating_duration_since(Instant::now()).as_millis();
@@ -602,10 +605,10 @@ pub(crate) fn send_with(
     mut params: Value,
     start: bool,
 ) -> Result<impl Iterator<Item = Result<Value>> + use<>> {
-    if params["cwd"].is_null() {
-        params["cwd"] = std::env::current_dir()?.to_string_lossy().into();
+    if params.at("cwd").is_null() {
+        *params.at_mut("cwd") = std::env::current_dir()?.to_string_lossy().into();
     }
-    params["holder"] = holder().into();
+    *params.at_mut("holder") = holder().into();
     let mut s = match UnixStream::connect(daemon::socket_path()) {
         Ok(s) => s,
         Err(e) if !start => return Err(e.into()),
@@ -630,14 +633,14 @@ pub(crate) fn send_with(
     {
         const SOL_SOCKET: i32 = 0xffff;
         const SO_NOSIGPIPE: i32 = 0x1022;
-        let on = 1;
+        let on = 1_i32;
         let fd = std::os::fd::AsRawFd::as_raw_fd(&s);
         // SAFETY: `fd` is `s`'s open socket for the call, which only reads `on`'s 4 bytes.
         unsafe {
-            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &raw const on, 4);
+            _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &raw const on, 4);
         }
     }
-    writeln!(s, "{}", json!({"id": 1, "method": method, "params": params}))?;
+    writeln!(s, "{}", json!({"id": 1_i32, "method": method, "params": params}))?;
     let check = method != "daemon.stop";
     Ok(BufReader::new(s).lines().map(move |l| {
         let v: Value = serde_json::from_str(&l?)?;
@@ -665,7 +668,7 @@ pub(crate) fn request_with(method: &str, params: Value, start: bool) -> Result<V
     let frame = send_with(method, params, start)?
         .next()
         .context("daemon closed the connection")??;
-    Ok(frame["result"].clone())
+    Ok(frame.at("result").clone())
 }
 
 #[cfg(test)]

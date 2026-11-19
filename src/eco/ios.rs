@@ -1,5 +1,6 @@
 use super::platform::ios;
 use super::{Physical, Platform, Sim, SimKind};
+use crate::daemon::At as _;
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -10,7 +11,7 @@ use std::process::Command;
 fn simctl(args: &[&str], developer_dir: Option<&str>) -> Result<Vec<u8>> {
     let mut cmd = Command::new("xcrun");
     if let Some(dev) = developer_dir {
-        cmd.env("DEVELOPER_DIR", dev);
+        _ = cmd.env("DEVELOPER_DIR", dev);
     }
     let out = cmd.arg("simctl").args(args).output()?;
     ensure!(
@@ -208,9 +209,9 @@ pub(super) fn verify_args(udid: &str, except: &[String]) -> Vec<String> {
 fn simslim(args: &[String], developer_dir: Option<&str>) -> Result<Vec<u8>> {
     use crate::daemon::coded;
     let mut cmd = Command::new("simslim");
-    cmd.args(args);
+    _ = cmd.args(args);
     if let Some(dev) = developer_dir {
-        cmd.env("DEVELOPER_DIR", dev);
+        _ = cmd.env("DEVELOPER_DIR", dev);
     }
     let out = match cmd.output() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(coded(
@@ -228,7 +229,8 @@ fn simslim(args: &[String], developer_dir: Option<&str>) -> Result<Vec<u8>> {
         let mut tail: Vec<&str> =
             text.lines().filter(|l| !l.trim().is_empty()).rev().take(3).collect();
         tail.reverse();
-        bail!(coded("slim_failed", format!("simslim {}: {}", args[0], tail.join(" / "))));
+        let verb = args.first().map_or("", String::as_str);
+        bail!(coded("slim_failed", format!("simslim {verb}: {}", tail.join(" / "))));
     }
     Ok(out.stdout)
 }
@@ -252,13 +254,13 @@ pub(super) fn slim_sim(
 ) -> Result<()> {
     let persistent = slim_persists(&sim.runtime);
     if !persistent {
-        simctl(&["bootstatus", &sim.udid, "-b"], developer_dir)?;
+        drop(simctl(&["bootstatus", &sim.udid, "-b"], developer_dir)?);
     }
-    simslim(&slim_args(&sim.udid, except, persistent), developer_dir)?;
+    drop(simslim(&slim_args(&sim.udid, except, persistent), developer_dir)?);
     let v: Value =
         serde_json::from_slice(&simslim(&verify_args(&sim.udid, except), developer_dir)?)?;
-    if v["ok"] != true {
-        let missing = v["missing"].as_array().map_or(0, Vec::len);
+    if v.at("ok") != true {
+        let missing = v.at("missing").as_array().map_or(0, Vec::len);
         bail!(crate::daemon::coded(
             "slim_failed",
             format!("simslim verify: {missing} daemons still run on {}", sim.udid)
@@ -304,23 +306,27 @@ pub(super) fn retire_sim(udid: &str) -> Result<()> {
 /// The physical iOS devices in `devicectl list devices -j -` output, which lists simulators too.
 fn physical(list: &Value) -> Vec<Physical> {
     let s = |v: &Value| v.as_str().unwrap_or_default().to_owned();
-    let devices = list["result"]["devices"]
+    let devices = list
+        .at("result")
+        .at("devices")
         .as_array()
         .into_iter()
         .flatten()
         .map(|d| &d["properties"]);
     devices
-        .filter(|p| p["hardware"]["reality"] == "physical" && p["hardware"]["platform"] == "iOS")
+        .filter(|p| {
+            p.at("hardware").at("reality") == "physical" && p.at("hardware").at("platform") == "iOS"
+        })
         .map(|p| Physical {
-            udid: s(&p["hardware"]["udid"]),
-            name: s(&p["state"]["name"]),
-            model: s(&p["hardware"]["marketingName"]),
-            os: format!("iOS {}", s(&p["software"]["osVersionNumber"]["stringValue"])),
-            state: s(&p["connection"]["state"]),
+            udid: s(p.at("hardware").at("udid")),
+            name: s(p.at("state").at("name")),
+            model: s(p.at("hardware").at("marketingName")),
+            os: format!("iOS {}", s(p.at("software").at("osVersionNumber").at("stringValue"))),
+            state: s(p.at("connection").at("state")),
             // An enum: `{"enabled": {"mode": 1}}`, `disabled`, `notSupported` (before iOS 16) or
             // `unknown`; only `disabled` is known to refuse a launch.
-            developer_mode: p["state"]["developerModeStatus"].get("disabled").is_none(),
-            paired: p["connection"]["pairingState"] == "paired",
+            developer_mode: p.at("state").at("developerModeStatus").get("disabled").is_none(),
+            paired: p.at("connection").at("pairingState") == "paired",
         })
         .collect()
 }

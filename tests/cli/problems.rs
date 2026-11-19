@@ -41,7 +41,7 @@ fn a_targets_build_warning_is_a_problem_and_an_exec_adds_none() {
     let w = warnings[0];
     assert_eq!(
         (&w["path"], &w["line"]),
-        (&"tests/fixtures/cargo-tests/src/lib.rs".into(), &2.into()),
+        (&"tests/fixtures/cargo-tests/src/lib.rs".into(), &2_i32.into()),
         "{w}"
     );
     let sources: Vec<&Value> =

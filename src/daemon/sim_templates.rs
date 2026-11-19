@@ -2,7 +2,7 @@ use super::leases::drop_leases;
 use super::run_leases::carry;
 use super::sims::{SIMS, store, stored};
 use super::stop::stop_where;
-use super::{D, coded, detect, now_ms};
+use super::{At as _, D, coded, detect, now_ms};
 use crate::eco::{self, Resource, Sim, Target};
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
@@ -21,9 +21,9 @@ pub(super) fn store_template(
 ) -> Result<Option<Sim>> {
     let _sims = SIMS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let (repo, mut choice) = stored(path, t);
-    let old = serde_json::from_value(choice["template"].clone()).ok();
+    let old = serde_json::from_value(choice.at("template").clone()).ok();
     match template {
-        Some(s) => choice["template"] = json!(s),
+        Some(s) => *choice.at_mut("template") = json!(s),
         None => drop(choice.as_object_mut().map(|m| m.remove("template"))),
     }
     let empty = choice.as_object().is_none_or(serde_json::Map::is_empty);
@@ -60,7 +60,7 @@ pub(super) async fn save_template(
         drop(st);
         (pid, lease)
     };
-    stop_where(d, |p| p.id == pid).await;
+    drop(stop_where(d, |p| p.id == pid).await);
     let src = lease.simulator.clone().context("a simulator lease")?;
     let pf =
         eco::platform(&src.platform).with_context(|| format!("no platform {}", src.platform))?;
@@ -85,7 +85,7 @@ pub(super) async fn save_template(
         Ok(sim) => {
             let (path, tt, tm) = (d.dir.join("sims.json"), t.clone(), sim.clone());
             queued = tokio::task::spawn_blocking(move || {
-                stored(&path, &tt).1["template"]["udid"].as_str().map(String::from)
+                stored(&path, &tt).1.at("template").at("udid").as_str().map(String::from)
             })
             .await?;
             if let Some(u) = &queued {
@@ -135,11 +135,14 @@ pub(super) async fn save_template(
         Ok(()) => {
             template.name = name;
             let (path, tt, tm) = (d.dir.join("sims.json"), t.clone(), template.clone());
-            tokio::task::spawn_blocking(move || store_template(&path, &tt, Some(&tm))).await??;
+            drop(
+                tokio::task::spawn_blocking(move || store_template(&path, &tt, Some(&tm)))
+                    .await??,
+            );
         }
         Err(e) => elog!("warn: {e:#}"),
     }
-    drop_leases(d, |ls| ls.release(lease.id, now_ms())).await;
+    drop(drop_leases(d, |ls| ls.release(lease.id, now_ms())).await);
     Ok(json!({"target": t.name, "template": template}))
 }
 
@@ -166,7 +169,7 @@ pub(super) fn template_udids(sims: &Value) -> Vec<String> {
         .flat_map(|m| m.values())
         .flat_map(|t| t.as_object().into_iter().flat_map(|m| m.values()));
     choices
-        .filter_map(|c| c["template"]["udid"].as_str().map(String::from))
+        .filter_map(|c| c.at("template").at("udid").as_str().map(String::from))
         .collect()
 }
 
@@ -195,7 +198,7 @@ pub(super) async fn template(
     // Queued before it is dropped from sims.json, so a kill in between can't orphan the device.
     let (path, tt) = (d.dir.join("sims.json"), t.clone());
     if let Some(u) = tokio::task::spawn_blocking(move || {
-        stored(&path, &tt).1["template"]["udid"].as_str().map(String::from)
+        stored(&path, &tt).1.at("template").at("udid").as_str().map(String::from)
     })
     .await?
     {
@@ -299,7 +302,7 @@ mod tests {
         assert_eq!(store_template(&path, &t, None).unwrap(), Some(newer));
         assert_eq!(stored(&path, &t).1, json!({"device": "d", "runtime": "r", "head": true}));
         store(&path, &repo, &t.name, None).unwrap();
-        store_template(&path, &t, Some(&tm)).unwrap();
+        drop(store_template(&path, &t, Some(&tm)).unwrap());
         assert_eq!(store_template(&path, &t, None).unwrap().map(|s| s.udid), Some("TMPL".into()));
         assert_eq!(
             stored(&path, &t).1,
@@ -313,7 +316,7 @@ mod tests {
         // A restart's sweep spares what sims.json stores as a template, even when queued in
         // devices.json for deletion (a kill between queueing a replaced template and storing the
         // new one).
-        store_template(&path, &t, Some(&tm)).unwrap();
+        drop(store_template(&path, &t, Some(&tm)).unwrap());
         assert_eq!(template_udids(&file()), ["TMPL"]);
         std::fs::write(dir.join("devices.json"), r#"["RUN","TMPL"]"#).unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();

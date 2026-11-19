@@ -1,4 +1,5 @@
 use super::print;
+use crate::daemon::At as _;
 use crate::{daemon, holder, request, tui};
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -14,7 +15,7 @@ pub(crate) fn cmd_status(json: bool, all: bool) -> Result<()> {
         return Ok(());
     }
     let (now, me, here) = (daemon::now_ms(), holder(), daemon::worktree(&std::env::current_dir()?));
-    let procs: Vec<&Value> = v["processes"].as_array().into_iter().flatten().collect();
+    let procs: Vec<&Value> = v.at("processes").as_array().into_iter().flatten().collect();
     let tree = |p: &Value| PathBuf::from(p["worktree"].as_str().unwrap_or_default());
     if all {
         let mut trees: Vec<PathBuf> = vec![];
@@ -46,7 +47,7 @@ pub(crate) fn cmd_status(json: bool, all: bool) -> Result<()> {
     if let Some(dibs) = dibs_line(&v, &me, all) {
         println!("{dibs}");
     }
-    let b = &v["builds"];
+    let b = v.at("builds");
     let ids = |k: &str| b[k].as_array().cloned().unwrap_or_default();
     let (running, queued) = (ids("running"), ids("queued"));
     let names: Vec<String> = running
@@ -54,7 +55,7 @@ pub(crate) fn cmd_status(json: bool, all: bool) -> Result<()> {
         .filter_map(Value::as_str)
         .map(|id| {
             let dib: Option<u64> = id.strip_prefix("dibs:").and_then(|n| n.parse().ok());
-            let mut leases = v["leases"].as_array().into_iter().flatten();
+            let mut leases = v.at("leases").as_array().into_iter().flatten();
             let lease = leases.find(|l| dib.is_some() && l["id"].as_u64() == dib);
             let named = procs.iter().find(|p| p["id"] == id).map(|p| &p["target"]);
             named
@@ -86,17 +87,21 @@ fn dibs_line(v: &Value, me: &str, all: bool) -> Option<String> {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|l| l["run"] != true)
+        .filter(|l| l.at("run") != true)
         .collect();
     let (mine, others): (Vec<&Value>, Vec<&Value>) =
-        free.iter().copied().partition(|l| l["holder"] == me);
+        free.iter().copied().partition(|l| l.at("holder") == me);
     let shown = if all { &free } else { &mine };
     let dibs: Vec<String> = shown
         .iter()
         .map(|l| {
-            let s = |k: &str| l[k].as_str().unwrap_or_default();
-            let name = l["simulator"]["device"].as_str().or_else(|| l["device"]["name"].as_str());
-            let what = match (s("resource"), l["port"].as_u64()) {
+            let s = |k: &str| l.at(k).as_str().unwrap_or_default();
+            let name = l
+                .at("simulator")
+                .at("device")
+                .as_str()
+                .or_else(|| l.at("device").at("name").as_str());
+            let what = match (s("resource"), l.at("port").as_u64()) {
                 ("port", Some(port)) => format!("port {port}"),
                 (r, Some(port)) => format!("{r} :{port}"),
                 (r, None) => format!("{r} {}", name.unwrap_or_else(|| s("name"))),
@@ -104,9 +109,9 @@ fn dibs_line(v: &Value, me: &str, all: bool) -> Option<String> {
             let by = if s("holder") == me {
                 String::new()
             } else {
-                format!(" held by {}", daemon::who(s("holder"), l["agent"].as_str()))
+                format!(" held by {}", daemon::who(s("holder"), l.at("agent").as_str()))
             };
-            format!("#{} {}{by}", l["id"], what.trim_end())
+            format!("#{} {}{by}", l.at("id"), what.trim_end())
         })
         .collect();
     let more = if all || others.is_empty() {
@@ -125,19 +130,19 @@ fn dibs_line(v: &Value, me: &str, all: bool) -> Option<String> {
 /// what applies of its build slot or queue, port, device, host, progress, tests, quiet time, build
 /// only, and its holder when that isn't `me`.
 fn status_line(v: &Value, p: &Value, wt: &Path, me: &str, now: u64) -> String {
-    let s = |k: &str| p[k].as_str().unwrap_or_default();
+    let s = |k: &str| p.at(k).as_str().unwrap_or_default();
     let dir = Path::new(s("dir"));
     let rel = match dir.strip_prefix(wt) {
         Ok(r) if r.as_os_str().is_empty() => String::new(),
         Ok(r) => format!(" ({})", r.display()),
         Err(_) => format!(" ({})", dir.display()),
     };
-    let since = p["since"].as_u64().unwrap_or(now);
-    let head = p["ended_at"].as_u64().map_or_else(
+    let since = p.at("since").as_u64().unwrap_or(now);
+    let head = p.at("ended_at").as_u64().map_or_else(
         || format!("{}{rel} · {} {}", s("target"), s("state"), tui::ago(now.saturating_sub(since))),
         |end| {
-            let code = p["code"].as_i64().map(|c| format!(" ({c})"));
-            let code = code.or_else(|| p["signal"].as_i64().map(|sig| format!(" (sig {sig})")));
+            let code = p.at("code").as_i64().map(|c| format!(" ({c})"));
+            let code = code.or_else(|| p.at("signal").as_i64().map(|sig| format!(" (sig {sig})")));
             let state = format!("{}{}", s("state"), code.unwrap_or_default());
             let ago = tui::ago(now.saturating_sub(end));
             format!("{}{rel} · {state} · ended {ago} ago", s("target"))
@@ -146,33 +151,35 @@ fn status_line(v: &Value, p: &Value, wt: &Path, me: &str, now: u64) -> String {
     let mut parts = vec![head];
     let b = &v["builds"];
     let at = |k: &str| b[k].as_array()?.iter().position(|x| x == s("id"));
-    let (queued, dev) = (s("state") == "queued", &p["device"]);
+    let (queued, dev) = (s("state") == "queued", p.at("device"));
     if let Some(i) = at("running") {
-        parts.push(format!("slot {}/{}", i + 1, b["cap"]));
+        parts.push(format!("slot {}/{}", i.saturating_add(1), b["cap"]));
     } else if let Some(i) = at("queued") {
-        parts.push(format!("queued for a build slot (#{})", i + 1));
+        parts.push(format!("queued for a build slot (#{})", i.saturating_add(1)));
     } else if let (true, Some(udid)) = (queued, dev["udid"].as_str()) {
         let mut leases = v["leases"].as_array().into_iter().flatten();
-        let behind = leases.find(|l| l["device"]["udid"] == udid).map_or_else(
+        let behind = leases.find(|l| l.at("device").at("udid") == udid).map_or_else(
             || "—".to_owned(),
-            |l| daemon::who(l["holder"].as_str().unwrap_or_default(), l["agent"].as_str()),
+            |l| daemon::who(l.at("holder").as_str().unwrap_or_default(), l.at("agent").as_str()),
         );
         parts.push(format!(
             "queued for {} behind {behind}",
             dev["name"].as_str().unwrap_or_default()
         ));
     }
-    if let Some(port) = p["port"].as_u64() {
+    if let Some(port) = p.at("port").as_u64() {
         parts.push(format!(":{port}"));
     }
-    let on = p["simulator"]["device"]
+    let on = p
+        .at("simulator")
+        .at("device")
         .as_str()
         .or_else(|| dev["name"].as_str().filter(|_| !queued));
     parts.extend(on.map(String::from));
-    parts.extend(p["remote"]["name"].as_str().map(|host| format!("@{host}")));
-    parts.extend(tui::progress_text(&p["progress"], true));
+    parts.extend(p.at("remote").at("name").as_str().map(|host| format!("@{host}")));
+    parts.extend(tui::progress_text(p.at("progress"), true));
     if let (Some(passed), Some(failed)) =
-        (p["tests"]["passed"].as_u64(), p["tests"]["failed"].as_u64())
+        (p.at("tests").at("passed").as_u64(), p.at("tests").at("failed").as_u64())
     {
         parts.push(format!("tests {passed} passed, {failed} failed"));
     }
@@ -181,7 +188,7 @@ fn status_line(v: &Value, p: &Value, wt: &Path, me: &str, now: u64) -> String {
         parts.push("build only".into());
     }
     if s("holder") != me {
-        parts.push(format!("held by {}", daemon::who(s("holder"), p["agent"].as_str())));
+        parts.push(format!("held by {}", daemon::who(s("holder"), p.at("agent").as_str())));
     }
     parts.join(" · ")
 }
@@ -194,7 +201,7 @@ pub(crate) fn cmd_history(json: bool, p: Value, all: bool) -> Result<()> {
         return Ok(());
     }
     let now = daemon::now_ms();
-    for r in v["runs"].as_array().into_iter().flatten() {
+    for r in v.at("runs").as_array().into_iter().flatten() {
         let s = |k: &str| r[k].as_str().unwrap_or_default().to_owned();
         let code = r["code"]
             .as_i64()

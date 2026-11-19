@@ -12,7 +12,7 @@ fn a_wait_that_times_out_says_on_stdout_what_still_runs() {
         .output()
         .unwrap();
     drop(d);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(1_i32));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("still running") && stdout.contains("elapsed"), "{stdout}");
 }
@@ -68,7 +68,7 @@ fn stop_fails_not_found_for_a_missing_name_stops_the_rest_and_a_repeated_name_on
     let (twice_ok, twice) = d.collie("t:p1", &["stop", "b", "b"]);
     let (bare_ok, bare) = d.collie("t:p1", &["stop"]);
     drop(d);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(1_i32));
     let ids = |v: &Value| -> Vec<String> {
         let ids = v["stopped"].as_array().into_iter().flatten();
         ids.filter_map(|id| id.as_str().map(String::from)).collect()
@@ -100,17 +100,17 @@ fn exec_wait_prints_a_verdict_and_exits_by_it() {
         (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())
     };
     let (ok_code, ok) = plain(&["exec", "--wait", "--name", "ok", "--", "true"]);
-    assert_eq!((ok_code, ok.split(" · ").next()), (Some(0), Some("ok: ok")), "{ok}");
+    assert_eq!((ok_code, ok.split(" · ").next()), (Some(0_i32), Some("ok: ok")), "{ok}");
     let failing = "echo 'error: x' >&2; exit 3";
     let (bad_code, bad) = plain(&["exec", "--wait", "--name", "bad", "--", "sh", "-c", failing]);
-    assert_eq!(bad_code, Some(1), "{bad}");
+    assert_eq!(bad_code, Some(1_i32), "{bad}");
     assert!(
         bad.starts_with("bad: failed (code 3) · 1 error · ") && bad.contains("\n  error: x"),
         "{bad}"
     );
     let (slow_code, slow) = plain(&["exec", "--wait=500", "--name", "slow", "--", "sleep", "30"]);
     drop(d);
-    assert_eq!(slow_code, Some(124), "{slow}");
+    assert_eq!(slow_code, Some(124_i32), "{slow}");
     assert!(
         slow.contains("still running")
             && slow.contains("continue: collie wait --timeout 540000 slow"),
@@ -135,6 +135,6 @@ fn run_wait_fails_a_server_that_ends_before_it_is_ready() {
         .unwrap();
     drop(d);
     let text = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert_eq!(out.status.code(), Some(1_i32), "{text}");
     assert!(text.starts_with("dev: exited (0) before it was ready · "), "{text}");
 }

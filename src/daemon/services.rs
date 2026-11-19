@@ -64,7 +64,7 @@ async fn await_ready(
     ready: &'static [&'static str],
     limit: Duration,
 ) -> Result<()> {
-    let deadline = Instant::now() + limit;
+    let deadline = Instant::now().checked_add(limit);
     loop {
         let c = container.to_owned();
         let probe =
@@ -89,7 +89,7 @@ async fn await_ready(
         {
             bail!("{container} ({image}) exited while starting; check the image");
         }
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|at| Instant::now() >= at) {
             bail!(coded(
                 "timeout",
                 format!("{container} ({image}) not ready within {} ms", limit.as_millis())
@@ -162,10 +162,12 @@ pub(super) async fn new_service(
             );
         }
         args.push(image.clone());
-        tokio::task::spawn_blocking(move || {
-            docker(&args.iter().map(String::as_str).collect::<Vec<_>>())
-        })
-        .await??;
+        drop(
+            tokio::task::spawn_blocking(move || {
+                docker(&args.iter().map(String::as_str).collect::<Vec<_>>())
+            })
+            .await??,
+        );
         await_ready(&container, &image, kind, ready, limit).await
     }
     .await;
@@ -181,14 +183,14 @@ pub(super) async fn new_service(
     };
     let l = {
         let mut st = d.lock();
-        st.leases.grant(Lease {
+        drop(st.leases.grant(Lease {
             id,
             holder: holder.into(),
             agent,
             port: Some(port),
             acquired_at: now_ms(),
             ..Default::default()
-        });
+        }));
         let l = st.leases.held.iter_mut().find(|l| l.id == id).context("lease just granted")?;
         (l.resource, l.service) = (kind.into(), Some(Service { image, container, url }));
         let l = l.clone();
@@ -248,9 +250,9 @@ mod tests {
             held: vec![l],
             ..Default::default()
         };
-        ls.acquire(Ask { holder: "w1:p2", ..Default::default() }, false, 0).unwrap();
+        drop(ls.acquire(Ask { holder: "w1:p2", ..Default::default() }, false, 0).unwrap());
         assert!(!ls.retiring());
-        ls.release(4, 0);
+        drop(ls.release(4, 0));
         assert_eq!(rx.try_recv().unwrap(), "collie-4-1793225844000");
         assert!(ls.retiring(), "a graceful stop waits for the removal");
         assert!(rx.try_recv().is_err(), "a port lease has no container");

@@ -77,13 +77,13 @@ async fn read_output(
     if held {
         // Drained, not closed: a closed pipe would kill the leftover with SIGPIPE on its next
         // write.
-        tokio::spawn(async move {
+        drop(tokio::spawn(async move {
             let (mut a, mut b) = (tokio::io::sink(), tokio::io::sink());
             drop(tokio::join!(
                 tokio::io::copy(&mut stdout, &mut a),
                 tokio::io::copy(&mut stderr, &mut b)
             ));
-        });
+        }));
     }
     (status, steps, killed)
 }
@@ -108,15 +108,16 @@ pub(super) async fn exec(
     let mut cmd = tokio::process::Command::from(cmd);
     // Line by line through the pipe unless the caller says otherwise. ponytail: C programs on stdio
     // still buffer a pipe; only a pty covers them (dropped for launches in cac2a18).
-    cmd.envs([("PYTHONUNBUFFERED", "1"), ("NSUnbufferedIO", "YES")]);
-    cmd.envs(env)
+    _ = cmd
+        .envs([("PYTHONUNBUFFERED", "1"), ("NSUnbufferedIO", "YES")])
+        .envs(env)
         .envs(own)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
     if let Some(p) = port {
-        cmd.env("PORT", p.to_string());
+        _ = cmd.env("PORT", p.to_string());
     }
     let (out, err) = if phase == St::Building {
         (Source::Build, Source::Build)
@@ -165,7 +166,7 @@ pub(super) async fn exec(
             None => None,
         };
         if watch.is_some() {
-            st.writing.insert(id.to_owned());
+            _ = st.writing.insert(id.to_owned());
         }
         watch
     };
@@ -193,14 +194,14 @@ pub(super) async fn exec(
         && slot.is_some()
         && let Some(pid) = pid
     {
-        await_group(pid).await;
+        _ = await_group(pid).await;
     }
     {
         let mut st = d.lock();
         if let Some(p) = st.procs.iter_mut().find(|p| p.id == id) {
             p.progress = None;
         }
-        st.writing.remove(id);
+        _ = st.writing.remove(id);
         st.leases.groups.retain(|(g, _)| Some(*g) != pid);
         st.leases.save();
     }
@@ -215,7 +216,7 @@ pub(super) fn finish(d: &D, id: &str, status: Option<ExitStatus>) {
         // A run that ends while queued (its build failed) mustn't be handed the device later, nor
         // keep one handed to it during the build.
         leases.queue.retain(|w| w.process.as_deref() != Some(id));
-        leases.remove(|l| l.process.as_deref() == Some(id), now_ms());
+        drop(leases.remove(|l| l.process.as_deref() == Some(id), now_ms()));
         let Some(p) = procs.iter_mut().find(|p| p.id == id) else {
             return;
         };
@@ -249,7 +250,7 @@ pub(super) fn finish(d: &D, id: &str, status: Option<ExitStatus>) {
             .filter(|lease_id| !kept.contains(lease_id))
             .collect();
         p.leases = kept;
-        leases.remove(|l| ids.contains(&l.id), now_ms());
+        drop(leases.remove(|l| ids.contains(&l.id), now_ms()));
         record(&d.dir, p);
         drop(st);
     }
@@ -328,7 +329,7 @@ mod tests {
         let v = json!(st.procs[1]);
         assert_eq!(
             (&v["state"], &v["signal"], v["ended_at"].is_u64()),
-            (&json!("timed-out"), &json!(15), true),
+            (&json!("timed-out"), &json!(15_i32), true),
             "finish keeps the state"
         );
         assert!(st.procs[1].ended() && st.procs[1].leases.is_empty());
@@ -434,7 +435,7 @@ mod tests {
         let log = Mutex::new(LogFile::open(&tmp.join("device-launched.log")).unwrap());
         let t0 = now_ms();
         for proc_id in ["APP-1", "NODE-1"] {
-            exec(
+            _ = exec(
                 Sink {
                     d: &d,
                     id: proc_id,
@@ -488,12 +489,12 @@ mod tests {
         let log = Mutex::new(LogFile::open(&tmp.join("lock-wait.log")).unwrap());
         let sh = |script: &str| {
             let mut c = std::process::Command::new("sh");
-            c.args(["-c", script]);
+            _ = c.args(["-c", script]);
             c
         };
         let blocked = |daemon: &D| daemon.lock().procs[0].blocked;
         let lock = "echo '    Blocking waiting for file lock on build directory' >&2";
-        exec(
+        _ = exec(
             Sink {
                 d: &d,
                 id: "TASK-1",
@@ -507,7 +508,7 @@ mod tests {
         )
         .await;
         assert!(blocked(&d));
-        exec(
+        _ = exec(
             Sink {
                 d: &d,
                 id: "TASK-1",
@@ -521,7 +522,7 @@ mod tests {
         )
         .await;
         assert!(!blocked(&d), "a newer line clears it");
-        exec(
+        _ = exec(
             Sink {
                 d: &d,
                 id: "TASK-1",
@@ -540,14 +541,14 @@ mod tests {
         assert!(v["ended_at"].as_u64().is_some_and(|t| t <= now_ms()), "{v}");
         assert_eq!(
             (&v["blocked"], &v["state"], &v["code"], &v["signal"]),
-            (&json!(false), &json!("exited"), &json!(0), &Value::Null)
+            (&json!(false), &json!("exited"), &json!(0_i32), &Value::Null)
         );
         // Killed by SIGKILL (a raw wait status of 9): no exit code, the signal instead.
         finish(&d, "TASK-1", Some(ExitStatus::from_raw(9)));
         let killed = json!(d.lock().procs[0]);
         assert_eq!(
             (&killed["state"], &killed["code"], &killed["signal"]),
-            (&json!("crashed"), &Value::Null, &json!(9))
+            (&json!("crashed"), &Value::Null, &json!(9_i32))
         );
     }
 
@@ -569,7 +570,7 @@ mod tests {
         // Its leader dies on TERM; the rest of its group ignores it for 1 s, away from the pipes.
         let ready = scratch().join("ready");
         let mut cmd = std::process::Command::new("sh");
-        cmd.env("READY", &ready).args([
+        _ = cmd.env("READY", &ready).args([
             "-c",
             "(trap '' TERM; touch \"$READY\"; sleep 1) >/dev/null 2>&1 & exec sleep 30",
         ]);
@@ -594,7 +595,7 @@ mod tests {
                 }
                 sleep(Duration::from_millis(10)).await;
             };
-            for _ in 0..500 {
+            for _ in 0_i32..500_i32 {
                 if ready.exists() {
                     break;
                 }

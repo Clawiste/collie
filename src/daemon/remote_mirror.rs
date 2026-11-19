@@ -3,7 +3,7 @@ use super::methods::send;
 use super::output::{emit, emit_line};
 use super::problems::save_problems;
 use super::remote::{map_paths, remote_call, remote_sock, remote_stop, start_remote};
-use super::{D, St, Stage, State, now_ms};
+use super::{At as _, D, St, Stage, State, now_ms};
 use crate::builds;
 use crate::eco::Level;
 use crate::logs::{self, LogFile, Record};
@@ -101,20 +101,20 @@ async fn pull_logs(
     let Follow { cursor, offsets, .. } = follow;
     let v = remote_call(sock, "logs", &json!({"since": cursor}), Duration::from_secs(30)).await?;
     let mut at = logs::parse_cursor(cursor)?.1;
-    for r in v["result"]["records"].as_array().into_iter().flatten() {
+    for r in v.at("result").at("records").as_array().into_iter().flatten() {
         let Ok(mut rec) = serde_json::from_value::<Record>(r.clone()) else {
             continue;
         };
         // Its length in the remote's file, which `LogFile::append` writes as this same
         // serialisation.
-        let len =
-            serde_json::to_vec(&rec).map_or(0, |b| u64::try_from(b.len()).unwrap_or(u64::MAX) + 1);
+        let len = serde_json::to_vec(&rec)
+            .map_or(0, |b| u64::try_from(b.len()).unwrap_or(u64::MAX).saturating_add(1));
         rec.line = map_paths(&rec.line, paths, true);
         offsets.push((at, log.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len));
         emit(d, id, log, rec);
-        at += len;
+        at = at.saturating_add(len);
     }
-    if let Some(c) = v["result"]["cursor"].as_str() {
+    if let Some(c) = v.at("result").at("cursor").as_str() {
         *cursor = c.into();
     }
     Ok(())
@@ -135,7 +135,7 @@ async fn follow_remote(
 ) -> Result<Option<Value>> {
     let rid = follow.rid;
     let (rd, mut w) = UnixStream::connect(sock).await?.into_split();
-    send(&mut w, &json!({"id": 1, "method": "subscribe", "params": {}})).await?;
+    send(&mut w, &json!({"id": 1_i32, "method": "subscribe", "params": {}})).await?;
     let mut lines = BufReader::new(rd).lines();
     // Log records are pulled at most this often, not per line: the file is the source of truth.
     let mut tick = tokio::time::interval(Duration::from_millis(250));
@@ -146,9 +146,9 @@ async fn follow_remote(
                 let line = line?.context("the remote closed the connection")?;
                 follow.contact = true;
                 let f: Value = serde_json::from_str(&line).unwrap_or_default();
-                match f["event"].as_str() {
+                match f.at("event").as_str() {
                     Some("status") => {
-                        let rp = f["data"]["processes"]
+                        let rp = f.at("data").at("processes")
                             .as_array()
                             .and_then(|ps| ps.iter().find(|p| p["id"] == rid))
                             .cloned();
@@ -158,7 +158,7 @@ async fn follow_remote(
                             let runs =
                                 remote_call(sock, "history", &json!({}), Duration::from_secs(10))
                                     .await?;
-                            let run = runs["result"]["runs"]
+                            let run = runs.at("result").at("runs")
                                 .as_array()
                                 .and_then(|rs| rs.iter().find(|x| x["id"] == rid))
                                 .cloned();
@@ -171,16 +171,16 @@ async fn follow_remote(
                         }
                         d.changed();
                         if matches!(
-                            rp["state"].as_str(),
+                            rp.at("state").as_str(),
                             Some("exited" | "crashed" | "timed-out" | "stopped")
                         ) {
                             ended = Some(rp);
                         }
                         dirty = true;
                     }
-                    Some("log") if f["data"]["process"] == rid => dirty = true,
+                    Some("log") if f.at("data").at("process") == rid => dirty = true,
                     _ if f.get("error").is_some() => {
-                        bail!("{}: {}", r.name(), f["error"]["message"])
+                        bail!("{}: {}", r.name(), f.at("error").at("message"))
                     }
                     _ => {}
                 }
@@ -188,7 +188,8 @@ async fn follow_remote(
             _ = tick.tick(), if dirty => {
                 dirty = false;
                 let pulled = pull_logs(d, id, sock, &r.paths, log, follow).await;
-                follow.failed_pulls = if pulled.is_ok() { 0 } else { follow.failed_pulls + 1 };
+                follow.failed_pulls =
+                    if pulled.is_ok() { 0 } else { follow.failed_pulls.saturating_add(1) };
                 match pulled {
                     // Ended there and its log won't come: it ends here with the records it has.
                     Err(e) if ended.is_some() && follow.failed_pulls >= 3 => {
@@ -235,22 +236,25 @@ async fn pull_results(
 ) {
     if let Ok(v) =
         remote_call(sock, "tests", &json!({"process": rid}), Duration::from_secs(30)).await
-        && v["result"].is_object()
+        && v.at("result").is_object()
     {
         let mut v: Value =
-            serde_json::from_str(&map_paths(&v["result"].to_string(), &r.paths, true))
+            serde_json::from_str(&map_paths(&v.at("result").to_string(), &r.paths, true))
                 .unwrap_or_default();
-        v["process"] = id.into();
-        for x in v["tests"].as_array_mut().into_iter().flatten() {
-            x["process"] = id.into();
+        *v.at_mut("process") = id.into();
+        for x in v.at_mut("tests").as_array_mut().into_iter().flatten() {
+            *x.at_mut("process") = id.into();
             // A failure's cursor points into the remote's log: the same record's offset in this
             // one.
-            let here = x["failure"]["cursor"]
+            let here = x
+                .at("failure")
+                .at("cursor")
                 .as_str()
                 .and_then(|c| logs::parse_cursor(c).ok())
                 .and_then(|(_, off)| offsets.iter().find(|(there, _)| *there == off));
-            if x["failure"].is_object() {
-                x["failure"]["cursor"] = here.map(|(_, h)| logs::cursor(id, *h)).into();
+            if x.at("failure").is_object() {
+                *x.at_mut("failure").at_mut("cursor") =
+                    here.map(|(_, h)| logs::cursor(id, *h)).into();
             }
         }
         if let Err(x) = std::fs::write(d.logs.join(format!("{id}.tests.json")), v.to_string()) {
@@ -261,9 +265,9 @@ async fn pull_results(
             .procs
             .iter_mut()
             .find(|p| p.id == id)
-            .filter(|_| v["totals"].is_object())
+            .filter(|_| v.at("totals").is_object())
         {
-            p.tests = Some(v["totals"].clone());
+            p.tests = Some(v.at("totals").clone());
         }
     }
 }
@@ -327,7 +331,7 @@ pub(super) async fn mirror(d: D, id: String, rid: Option<String>, log: Mutex<Log
     let Some(t) = d.lock().procs.iter().find(|p| p.id == id).map(|p| p.t.clone()) else {
         return;
     };
-    d.lock().writing.insert(id.clone());
+    _ = d.lock().writing.insert(id.clone());
     let (mut lost, mut backoff) = (false, 1);
     let mut follow = Follow {
         rid: &rid,
@@ -362,7 +366,7 @@ pub(super) async fn mirror(d: D, id: String, rid: Option<String>, log: Mutex<Log
                 if let (Some(r), Some(holder)) = (builds::remote(&builds::config_path()), holder) {
                     remote_stop(&d, &r, &t, &holder, &rid).await;
                 }
-                d.lock().writing.remove(&id);
+                _ = d.lock().writing.remove(&id);
                 finish(&d, &id, None);
                 return;
             }
@@ -373,9 +377,9 @@ pub(super) async fn mirror(d: D, id: String, rid: Option<String>, log: Mutex<Log
             Err(_) => {}
         }
         sleep(Duration::from_secs(backoff)).await;
-        backoff = (backoff * 2).min(30);
+        backoff = backoff.saturating_mul(2).min(30);
     };
-    d.lock().writing.remove(&id);
+    _ = d.lock().writing.remove(&id);
     // Stopped here: `stop_where` recorded it and stopped it there.
     let Some((end, sock, r)) = end else { return };
     if matches!(t.kind.as_str(), "test" | "exec" | "task") {
@@ -384,7 +388,7 @@ pub(super) async fn mirror(d: D, id: String, rid: Option<String>, log: Mutex<Log
     let (failed, ending) = remote_end(&end);
     // Only where its twin saved them: where `lifecycle` saves none (stopped first, a build-only
     // run with no build step), neither does this one.
-    if !end["problems"].is_null() {
+    if !end.at("problems").is_null() {
         // As `lifecycle`: the build's records only for a target with a build step (cargo, Xcode),
         // and for a failed build or prepare.
         let builds = failed || !matches!(t.ecosystem.as_str(), "node" | "task");
@@ -393,7 +397,7 @@ pub(super) async fn mirror(d: D, id: String, rid: Option<String>, log: Mutex<Log
     if let Some(p) = d.lock().procs.iter_mut().find(|p| p.id == id) {
         p.ending = ending;
     }
-    finish(&d, &id, exit_status(end["code"].as_i64(), end["signal"].as_i64()));
+    finish(&d, &id, exit_status(end.at("code").as_i64(), end.at("signal").as_i64()));
 }
 
 #[cfg(test)]
@@ -408,9 +412,9 @@ mod tests {
     #[test]
     fn a_remote_exit_becomes_an_exit_status() {
         let s = exit_status(Some(3), None).unwrap();
-        assert_eq!((s.code(), s.success()), (Some(3), false));
+        assert_eq!((s.code(), s.success()), (Some(3_i32), false));
         assert!(exit_status(Some(0), None).unwrap().success());
-        assert_eq!(exit_status(None, Some(9)).unwrap().signal(), Some(9));
+        assert_eq!(exit_status(None, Some(9)).unwrap().signal(), Some(9_i32));
         assert!(exit_status(None, None).is_none(), "it never ran");
     }
 
@@ -425,16 +429,18 @@ mod tests {
         assert_eq!(end("built", "crashed", 1), (false, None), "it failed after its build");
         assert_eq!(end("unbuilt", "crashed", 1), (true, None), "its build failed");
         assert_eq!(end("unbuilt", "exited", 0), (false, None));
-        assert_eq!(remote_end(&json!({"stage": "unbuilt", "signal": 9})), (true, None));
+        assert_eq!(remote_end(&json!({"stage": "unbuilt", "signal": 9_i32})), (true, None));
         assert_eq!(
             remote_end(
-                &json!({"stage": "unbuilt", "state": "stopped", "code": null, "signal": 15})
+                &json!({"stage": "unbuilt", "state": "stopped", "code": null, "signal": 15_i32})
             ),
             (false, Some(St::Stopped)),
             "stopped there while it built: not a failed build"
         );
         assert_eq!(
-            remote_end(&json!({"stage": "unbuilt", "state": "crashed", "code": null, "signal": 9})),
+            remote_end(
+                &json!({"stage": "unbuilt", "state": "crashed", "code": null, "signal": 9_i32})
+            ),
             (true, None),
             "its build killed by a signal there, as one killed here"
         );
@@ -481,11 +487,11 @@ mod tests {
             d.lock().procs[0].output_at
         };
         let t0 = now_ms();
-        let first = copy(json!(1));
+        let first = copy(json!(1_i32));
         assert!(first.is_some_and(|t| t >= t0), "a remote 50 years behind: {first:?}");
         d.lock().procs[0].output_at = Some(0);
-        assert_eq!(copy(json!(1)), Some(0), "unchanged there: not stamped again");
+        assert_eq!(copy(json!(1_i32)), Some(0), "unchanged there: not stamped again");
         assert_eq!(copy(Value::Null), Some(0), "none there: kept");
-        assert!(copy(json!(2)).is_some_and(|t| t >= t0), "moved on there: stamped");
+        assert!(copy(json!(2_i32)).is_some_and(|t| t >= t0), "moved on there: stamped");
     }
 }

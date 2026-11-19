@@ -1,7 +1,7 @@
 use super::leases::drop_leases;
 use super::methods::send;
 use super::stop::stop_where;
-use super::{D, home, now_ms};
+use super::{At as _, D, home, now_ms};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -20,8 +20,8 @@ async fn herdr_call(method: &str, params: Value) -> Option<Value> {
         let req = json!({"id": "collie", "method": method, "params": params});
         s.write_all(format!("{req}\n").as_bytes()).await.ok()?;
         let mut line = String::new();
-        BufReader::new(s).read_line(&mut line).await.ok()?;
-        serde_json::from_str::<Value>(&line).ok().map(|v| v["result"].clone())
+        _ = BufReader::new(s).read_line(&mut line).await.ok()?;
+        serde_json::from_str::<Value>(&line).ok().map(|v| v.at("result").clone())
     };
     tokio::time::timeout(Duration::from_secs(1), call).await.ok().flatten()
 }
@@ -32,13 +32,13 @@ pub(super) async fn agent_name(holder: &str) -> Option<String> {
         return None;
     }
     let r = herdr_call("agent.list", json!({})).await?;
-    let a = r["agents"].as_array()?.iter().find(|a| a["pane_id"] == holder)?;
+    let a = r.at("agents").as_array()?.iter().find(|a| a["pane_id"] == holder)?;
     a["name"].as_str().or_else(|| a["agent"].as_str()).map(Into::into)
 }
 
 pub(super) fn closed_pane(frame: &Value) -> Option<&str> {
-    match frame["event"].as_str() {
-        Some("pane_closed" | "pane_exited") => frame["data"]["pane_id"].as_str(),
+    match frame.at("event").as_str() {
+        Some("pane_closed" | "pane_exited") => frame.at("data").at("pane_id").as_str(),
         _ => None,
     }
 }
@@ -58,8 +58,8 @@ pub(super) async fn watch_herdr(d: D) -> ! {
                 while let Ok(Some(l)) = lines.next_line().await {
                     let frame: Value = serde_json::from_str(&l).unwrap_or_default();
                     if let Some(pane) = closed_pane(&frame) {
-                        drop_leases(&d, |ls| ls.release_holder(pane, now_ms())).await;
-                        stop_where(&d, |p| p.holder == pane).await;
+                        drop(drop_leases(&d, |ls| ls.release_holder(pane, now_ms())).await);
+                        drop(stop_where(&d, |p| p.holder == pane).await);
                         d.changed();
                     }
                 }

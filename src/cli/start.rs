@@ -1,5 +1,5 @@
 use super::print;
-use crate::daemon::{self, Coded};
+use crate::daemon::{self, At as _, Coded};
 use crate::{Cmd, request, tui};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
@@ -59,15 +59,27 @@ pub(crate) fn cmd_start(json: bool, cmd: &Cmd, started: Instant) -> Result<i32> 
                 "offload": offload_param(*local, *remote)});
             ("exec", p, wait)
         }
-        _ => bail!("not a command that starts a process"),
+        Cmd::Daemon { .. }
+        | Cmd::Targets
+        | Cmd::Sims { .. }
+        | Cmd::Stop { .. }
+        | Cmd::Status { .. }
+        | Cmd::Logs { .. }
+        | Cmd::History { .. }
+        | Cmd::Problems { .. }
+        | Cmd::Tests { .. }
+        | Cmd::Wait { .. }
+        | Cmd::Lease { .. }
+        | Cmd::Tui
+        | Cmd::Skill => bail!("not a command that starts a process"),
     };
     let v = request(method, p)?;
     wait.map_or_else(
         || {
             print(json, &v);
-            Ok(0)
+            Ok(0_i32)
         },
-        |ms| cmd_verdict(json, &v, started + Duration::from_millis(ms)),
+        |ms| cmd_verdict(json, &v, started.checked_add(Duration::from_millis(ms))),
     )
 }
 
@@ -89,38 +101,40 @@ pub(crate) fn cmd_wait(json: bool, p: Value) -> Result<()> {
     Ok(())
 }
 
-/// `run`/`exec --wait`: waits until `deadline` for process `started` (as `run` or `exec` returned
-/// it) to open its port, launch its app, or else end, and prints a verdict (the final process with
-/// `json`). The exit code: 0 when ok, ready or launched, else 1, also for a server or app that
-/// ends before it is ready or launched; a deadline passed is `wait`'s `timeout` error.
-fn cmd_verdict(json: bool, started: &Value, deadline: Instant) -> Result<i32> {
-    let s = |k: &str| started[k].as_str().unwrap_or_default().to_owned();
+/// `run`/`exec --wait`: waits until `deadline` (None: past what an `Instant` holds, no limit) for
+/// process `started` (as `run` or `exec` returned it) to open its port, launch its app, or else
+/// end, and prints a verdict (the final process with `json`). The exit code: 0 when ok, ready or
+/// launched, else 1, also for a server or app that ends before it is ready or launched; a deadline
+/// passed is `wait`'s `timeout` error.
+fn cmd_verdict(json: bool, started: &Value, deadline: Option<Instant>) -> Result<i32> {
+    let s = |k: &str| started.at(k).as_str().unwrap_or_default().to_owned();
     let (id, name) = (s("id"), s("target"));
     let quoted = if name.contains(' ') {
         format!("\"{name}\"")
     } else {
         name.clone()
     };
-    let ends = daemon::ends_by_itself(&s("kind")) || started["scope"] == "build-only";
+    let ends = daemon::ends_by_itself(&s("kind")) || started.at("scope") == "build-only";
     let until = if ends {
         "exited"
-    } else if started["port"].is_u64() {
+    } else if started.at("port").is_u64() {
         "port-open"
-    } else if started["simulator"].is_object() || started["device"].is_object() {
+    } else if started.at("simulator").is_object() || started.at("device").is_object() {
         "launched"
     } else {
         "exited"
     };
-    let left = u64::try_from(deadline.saturating_duration_since(Instant::now()).as_millis());
+    let left = deadline.map(|dl| dl.saturating_duration_since(Instant::now()).as_millis());
+    let left = left.map_or(u64::MAX, |ms| u64::try_from(ms).unwrap_or(u64::MAX));
     let wait = |cond: &str, ms: Option<u64>| {
         request("wait", json!({"target": id, "until": cond, "timeout_ms": ms}))
     };
-    let (p, early) = match wait(until, Some(left.unwrap_or(u64::MAX))) {
+    let (p, early) = match wait(until, Some(left)) {
         Ok(p) => (p, false),
         Err(e) => match e.downcast_ref::<Coded>() {
             Some(c) if c.0 == "ended" => (wait("exited", None)?, true),
             Some(c) if matches!(c.0.as_str(), "stopped" | "not_found") && !json => {
-                let since = started["since"].as_u64().unwrap_or_default();
+                let since = started.at("since").as_u64().unwrap_or_default();
                 println!("{name}: stopped · {}", tui::ago(daemon::now_ms().saturating_sub(since)));
                 return Ok(1);
             }
@@ -140,24 +154,25 @@ fn cmd_verdict(json: bool, started: &Value, deadline: Instant) -> Result<i32> {
             _ => return Err(e),
         },
     };
-    let state = p["state"].as_str().unwrap_or_default();
+    let state = p.at("state").as_str().unwrap_or_default();
     let (head, ok) = match state {
         _ if early => {
-            let why = p["code"].as_i64().map(|c| format!(" ({c})"));
-            let why = why.or_else(|| p["signal"].as_i64().map(|sig| format!(" (signal {sig})")));
+            let why = p.at("code").as_i64().map(|c| format!(" ({c})"));
+            let why = why.or_else(|| p.at("signal").as_i64().map(|sig| format!(" (signal {sig})")));
             let goal = if until == "port-open" { "was ready" } else { "launched" };
             (format!("{state}{} before it {goal}", why.unwrap_or_default()), false)
         }
         "exited" => ("ok".to_owned(), true),
         "crashed" => {
-            let why = p["code"].as_i64().map(|c| format!(" (code {c})"));
-            let why = why.or_else(|| p["signal"].as_i64().map(|sig| format!(" (signal {sig})")));
+            let why = p.at("code").as_i64().map(|c| format!(" (code {c})"));
+            let why = why.or_else(|| p.at("signal").as_i64().map(|sig| format!(" (signal {sig})")));
             (format!("failed{}", why.unwrap_or_default()), false)
         }
         "timed-out" | "stopped" => (state.to_owned(), false),
-        _ if until == "port-open" => (format!("ready on :{}", p["port"]), true),
+        _ if until == "port-open" => (format!("ready on :{}", p.at("port")), true),
         _ => {
-            let on = p["simulator"]["device"].as_str().or_else(|| p["device"]["name"].as_str());
+            let on = p.at("simulator").at("device").as_str();
+            let on = on.or_else(|| p.at("device").at("name").as_str());
             (format!("launched on {}", on.unwrap_or_default()), true)
         }
     };
@@ -165,13 +180,13 @@ fn cmd_verdict(json: bool, started: &Value, deadline: Instant) -> Result<i32> {
         print(json, &p);
         return Ok(i32::from(!ok));
     }
-    let tests = match (p["tests"]["passed"].as_u64(), p["tests"]["failed"].as_u64()) {
+    let tests = match (p.at("tests").at("passed").as_u64(), p.at("tests").at("failed").as_u64()) {
         (Some(passed), Some(failed)) => format!(" · {passed} passed, {failed} failed"),
         _ => String::new(),
     };
     let errors = if matches!(state, "crashed" | "timed-out") {
         let logs = request("logs", json!({"process": id, "level": "error", "all": true}))?;
-        logs["records"].as_array().cloned().unwrap_or_default()
+        logs.at("records").as_array().cloned().unwrap_or_default()
     } else {
         vec![]
     };
@@ -180,15 +195,16 @@ fn cmd_verdict(json: bool, started: &Value, deadline: Instant) -> Result<i32> {
         1 => " · 1 error".to_owned(),
         n => format!(" · {n} errors"),
     };
-    let since = p["since"].as_u64().unwrap_or_default();
-    let end = p["ended_at"].as_u64().unwrap_or_else(daemon::now_ms);
+    let since = p.at("since").as_u64().unwrap_or_default();
+    let end = p.at("ended_at").as_u64().unwrap_or_else(daemon::now_ms);
     println!("{name}: {head}{tests}{count} · {}", tui::ago(end.saturating_sub(since)));
     for r in errors.iter().take(5) {
-        let line = r["line"].as_str().unwrap_or_default().lines().next().unwrap_or_default();
+        let line = r.at("line").as_str().unwrap_or_default().lines().next().unwrap_or_default();
         println!("  {}", line.chars().take(200).collect::<String>());
     }
     if errors.len() > 5 {
-        println!("  … {} more: collie logs --level error {quoted}", errors.len() - 5);
+        let more = errors.len().saturating_sub(5);
+        println!("  … {more} more: collie logs --level error {quoted}");
     }
     Ok(i32::from(!ok))
 }

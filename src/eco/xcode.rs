@@ -4,6 +4,7 @@ use super::xcode_output::{xcode_level, xcode_progress, xcresult_tests};
 use super::{
     Ctx, Ecosystem, Ios, Level, Platform, Progress, Resource, Source, Target, Task, only_refused,
 };
+use crate::daemon::At as _;
 use crate::logs::Record;
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
@@ -74,19 +75,21 @@ pub(super) fn boot_first(ctx: &Ctx, cmd: Command) -> Command {
         return cmd;
     };
     let mut boot = Command::new("sh");
-    boot.args([
-        "-c",
-        r#"xcrun simctl bootstatus "$1" -b || exit 1; shift; exec "$@""#,
-        "sh",
-        udid,
-    ]);
-    boot.arg(cmd.get_program()).args(cmd.get_args());
+    _ = boot
+        .args([
+            "-c",
+            r#"xcrun simctl bootstatus "$1" -b || exit 1; shift; exec "$@""#,
+            "sh",
+            udid,
+        ])
+        .arg(cmd.get_program())
+        .args(cmd.get_args());
     if let Some(dir) = cmd.get_current_dir() {
-        boot.current_dir(dir);
+        _ = boot.current_dir(dir);
     }
     for (k, v) in cmd.get_envs() {
         if let Some(v) = v {
-            boot.env(k, v);
+            _ = boot.env(k, v);
         }
     }
     boot
@@ -96,7 +99,7 @@ pub(super) fn boot_first(ctx: &Ctx, cmd: Command) -> Command {
 /// their logs.
 pub(super) fn failing(e: &anyhow::Error) -> Command {
     let mut cmd = Command::new("sh");
-    cmd.args([
+    _ = cmd.args([
         "-c",
         r#"printf 'collie: error: %s\n' "$1" >&2; exit 1"#,
         "sh",
@@ -119,7 +122,7 @@ fn workspace_projects(ws: &Path) -> Vec<PathBuf> {
     let (mut groups, mut projects) = (vec![root.clone()], vec![]);
     for tag in xml.split('<').skip(1) {
         if tag.starts_with("/Group") {
-            groups.pop();
+            drop(groups.pop());
             continue;
         }
         let group = tag.starts_with("Group");
@@ -237,7 +240,7 @@ impl Ecosystem for Xcode {
         // Schemes are unique by name, so a clash is a scheme named like an app scheme's tests;
         // `run` would pick one.
         for (i, t) in targets.iter().enumerate() {
-            if targets[..i].iter().any(|o| o.name == t.name) {
+            if targets.iter().take(i).any(|o| o.name == t.name) {
                 let app = t.name.trim_end_matches(" (test)");
                 let msg = format!(
                     "{}: scheme \"{}\" clashes with the tests of app scheme \"{app}\"; rename it",
@@ -268,9 +271,9 @@ impl Ecosystem for Xcode {
         let cmd = Self::xcodebuild(t, ctx, Path::new("/Applications")).map(|mut c| {
             // Not `-quiet`, which hides the step headers `progress` counts; `progress` keeps them
             // out of the log.
-            c.arg(if t.kind == "test" { "build-for-testing" } else { "build" });
+            _ = c.arg(if t.kind == "test" { "build-for-testing" } else { "build" });
             if ctx.device.is_some() {
-                c.arg("-allowProvisioningUpdates");
+                _ = c.arg("-allowProvisioningUpdates");
             }
             c
         });
@@ -296,7 +299,8 @@ impl Ecosystem for Xcode {
                 Err(e) => return failing(&e),
             };
             // Read by `results`; unique per process, since xcodebuild refuses a path that exists.
-            xb.args(test)
+            _ = xb
+                .args(test)
                 .args(diagnostics)
                 .arg("-resultBundlePath")
                 .arg(ctx.log.with_extension("xcresult"));
@@ -326,11 +330,11 @@ impl Ecosystem for Xcode {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             return (heuristic(src, line), line.into());
         };
-        let Some(msg) = v["eventMessage"].as_str() else {
+        let Some(msg) = v.at("eventMessage").as_str() else {
             return (heuristic(src, line), line.into());
         };
-        let level = match v["messageType"].as_str().unwrap_or_default() {
-            _ if v["subsystem"].as_str().is_some_and(|s| s.starts_with("com.apple.")) => {
+        let level = match v.at("messageType").as_str().unwrap_or_default() {
+            _ if v.at("subsystem").as_str().is_some_and(|s| s.starts_with("com.apple.")) => {
                 Level::Debug
             }
             "Fault" | "Error" => Level::Error,
@@ -417,7 +421,8 @@ impl Ecosystem for Xcode {
         }
         // The env xcodebuild ran with: `get test-results` needs Xcode 16+, so the pinned one.
         let mut cmd = Command::new("xcrun");
-        cmd.envs(&ctx.env)
+        _ = cmd
+            .envs(&ctx.env)
             .args([
                 "xcresulttool",
                 "get",
@@ -428,7 +433,7 @@ impl Ecosystem for Xcode {
             ])
             .arg(&bundle);
         if let Ok(Some(dev)) = developer_dir(&t.dir, Path::new("/Applications")) {
-            cmd.env("DEVELOPER_DIR", dev);
+            _ = cmd.env("DEVELOPER_DIR", dev);
         }
         let out = cmd.output();
         drop(std::fs::remove_dir_all(&bundle));
@@ -514,10 +519,13 @@ mod tests {
             std::env::var("USER").unwrap()
         ));
         std::fs::create_dir_all(&schemes).unwrap();
-        std::fs::copy(fixture("xcode-user-scheme.xcscheme"), schemes.join("CoreTests.xcscheme"))
-            .unwrap();
+        _ = std::fs::copy(
+            fixture("xcode-user-scheme.xcscheme"),
+            schemes.join("CoreTests.xcscheme"),
+        )
+        .unwrap();
         // A user copy of a shared scheme doesn't list it twice.
-        std::fs::copy(
+        _ = std::fs::copy(
             fixture(
                 "xcode-ws/Projects/My App/My App.xcodeproj/xcshareddata/xcschemes/My App.xcscheme",
             ),
@@ -570,7 +578,7 @@ mod tests {
             args(Xcode.build(&ts[0], &ctx).unwrap()).ends_with(" build"),
             "the app still builds"
         );
-        std::fs::copy(
+        _ = std::fs::copy(
             fixture("xcode-user-scheme.xcscheme"),
             schemes.join("My App (test).xcscheme"),
         )

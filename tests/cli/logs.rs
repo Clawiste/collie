@@ -49,7 +49,7 @@ fn logs_all_reads_a_whole_run_and_a_cursor_from_an_old_run_warns() {
     // `cmd` passes --json; the plain form needs its own command.
     let json_out = d.cmd("t:p1", &["logs", "--since", &mark]).output().unwrap();
     let mut plain = Command::new(env!("CARGO_BIN_EXE_collie"));
-    plain
+    _ = plain
         .args(["logs", "--since", &mark])
         .env("COLLIE_STATE_DIR", &d.0)
         .env("HERDR_SOCKET_PATH", d.0.join("no-herdr.sock"))
@@ -99,7 +99,7 @@ fn a_cargo_execs_progress_bar_stays_out_of_its_log_and_history() {
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let (ok, v) = d.collie("t:p1", &["wait", "--until", "exited", "--timeout", "10000", "bar"]);
-    assert!(ok && v["code"] == 0, "{v}");
+    assert!(ok && v["code"] == 0_i32, "{v}");
     assert_eq!(
         lines(&d, "bar"),
         ["   Compiling x v1.0"],
@@ -216,13 +216,13 @@ fn follow_moves_on_to_the_restarted_process() {
         .unwrap();
     let (tx, rx) = mpsc::channel();
     let out = follow.stdout.take().unwrap();
-    std::thread::spawn(move || {
+    drop(std::thread::spawn(move || {
         for l in BufReader::new(out).lines().map_while(Result::ok) {
             if tx.send(l).is_err() {
                 break;
             }
         }
-    });
+    }));
     let seen = |want: &str| loop {
         match rx.recv_timeout(Duration::from_secs(15)) {
             Ok(l) if l.contains(want) => return true,

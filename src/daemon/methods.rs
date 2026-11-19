@@ -8,7 +8,7 @@ use super::sim_templates::template;
 use super::sims::{set_sim, sims, targets};
 use super::stop::stop_where;
 use super::wait::wait;
-use super::{Coded, D, VERSION, coded, home, newest, now_ms, select, toplevel};
+use super::{At as _, Coded, D, VERSION, coded, home, newest, now_ms, select, toplevel};
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -70,7 +70,7 @@ async fn call(d: &D, method: &str, p: &Value) -> Result<Value> {
                 None => vec![],
             };
             if target.is_some() && ids.is_empty() {
-                newest(d, &cwd, here.as_deref(), target, holder)?;
+                drop(newest(d, &cwd, here.as_deref(), target, holder)?);
             }
             let stopped = if target.is_some() {
                 stop_where(d, |pr| ids.contains(&pr.id)).await
@@ -107,7 +107,7 @@ async fn call(d: &D, method: &str, p: &Value) -> Result<Value> {
         }
         "lease.list" => {
             let s = d.snapshot();
-            Ok(json!({"leases": s["leases"], "queue": s["queue"]}))
+            Ok(json!({"leases": s.at("leases"), "queue": s.at("queue")}))
         }
         // From another daemon's `watch_remote`; no CLI.
         "prune.dir" => {
@@ -132,7 +132,8 @@ pub(super) async fn conn(d: D, stream: UnixStream, stop: mpsc::Sender<()>) {
     let mut lines = BufReader::new(reader).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let req: Value = serde_json::from_str(&line).unwrap_or_default();
-        let (id, m, p) = (&req["id"], req["method"].as_str().unwrap_or_default(), &req["params"]);
+        let (id, m, p) =
+            (req.at("id"), req.at("method").as_str().unwrap_or_default(), req.at("params"));
         let holder = p["holder"].as_str().unwrap_or_default();
         let cwd = PathBuf::from(p["cwd"].as_str().unwrap_or_default());
         let res = match m {

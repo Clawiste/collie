@@ -1,5 +1,5 @@
 use super::history::{HISTORY, of_worktree, read_history, records};
-use super::{D, coded};
+use super::{At as _, D, coded};
 use crate::eco::{Ctx, Ecosystem, Target};
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
@@ -13,18 +13,20 @@ pub(super) fn merge_results(runs: impl Iterator<Item = Value>) -> (Value, Vec<Va
     let (mut sep, mut tests, mut at) = (Value::Null, Vec::<Value>::new(), HashMap::new());
     let mut kept: Option<HashSet<String>> = None;
     for v in runs {
-        sep = v["sep"].clone();
-        let ids = v["tests"].as_array().into_iter().flatten().map(|t| t["id"].to_string());
+        sep = v.at("sep").clone();
+        let ids = v.at("tests").as_array().into_iter().flatten().map(|t| t["id"].to_string());
         match &mut kept {
-            Some(k) if v["only"] == true => k.extend(ids),
-            _ if v["only"] == true => {}
+            Some(k) if v.at("only") == true => k.extend(ids),
+            _ if v.at("only") == true => {}
             _ => kept = Some(ids.collect()),
         }
-        for t in v["tests"].as_array().into_iter().flatten() {
+        for t in v.at("tests").as_array().into_iter().flatten() {
             if let Some(&i) = at.get(&t["id"].to_string()) {
-                tests[i] = t.clone();
+                if let Some(newest) = tests.get_mut(i) {
+                    *newest = t.clone();
+                }
             } else {
-                at.insert(t["id"].to_string(), tests.len());
+                _ = at.insert(t["id"].to_string(), tests.len());
                 tests.push(t.clone());
             }
         }
@@ -38,9 +40,10 @@ pub(super) fn merge_results(runs: impl Iterator<Item = Value>) -> (Value, Vec<Va
 /// Adds `outcome` to a test run's totals.
 pub(super) fn count(tests: &mut Option<Value>, outcome: &str) {
     let t = tests.get_or_insert_with(
-        || json!({"passed": 0, "failed": 0, "skipped": 0, "duration_ms": null}),
+        || json!({"passed": 0_i32, "failed": 0_i32, "skipped": 0_i32, "duration_ms": null}),
     );
-    t[outcome] = (t[outcome].as_u64().unwrap_or_default() + 1).into();
+    let n = t.at(outcome).as_u64().unwrap_or_default().saturating_add(1);
+    *t.at_mut(outcome) = n.into();
 }
 
 /// The adapter's results for ended test run `id`, written to `<id>.tests.json` beside its log
@@ -62,25 +65,27 @@ pub(super) async fn save_results(
         e.results(&t, &ctx, &recs)
     });
     let Ok(Some(mut v)) = read.await else { return };
-    let sep = v["sep"].as_str().unwrap_or("/").to_owned();
+    let sep = v.at("sep").as_str().unwrap_or("/").to_owned();
     let (mut totals, mut ms) = (None, None);
-    for test in v["tests"].as_array_mut().into_iter().flatten() {
-        test["path"] = test["id"]
+    for test in v.at_mut("tests").as_array_mut().into_iter().flatten() {
+        *test.at_mut("path") = test
+            .at("id")
             .as_str()
             .unwrap_or_default()
             .split(sep.as_str())
             .collect::<Vec<_>>()
             .into();
-        test["process"] = id.into();
-        count(&mut totals, test["status"].as_str().unwrap_or("failed"));
-        if let Some(took) = test["duration_ms"].as_u64() {
-            ms = Some(ms.unwrap_or(0) + took);
+        *test.at_mut("process") = id.into();
+        count(&mut totals, test.at("status").as_str().unwrap_or("failed"));
+        if let Some(took) = test.at("duration_ms").as_u64() {
+            ms = Some(ms.unwrap_or(0_u64).saturating_add(took));
         }
     }
     let Some(mut totals) = totals else { return };
-    totals["duration_ms"] = ms.into();
-    (v["process"], v["totals"]) = (id.into(), totals.clone());
-    v["only"] = partial.into();
+    *totals.at_mut("duration_ms") = ms.into();
+    *v.at_mut("process") = id.into();
+    *v.at_mut("totals") = totals.clone();
+    *v.at_mut("only") = partial.into();
     if let Err(x) = std::fs::write(d.logs.join(format!("{id}.tests.json")), v.to_string()) {
         elog!("collie: couldn't write {id}'s test results: {x}");
     }
@@ -232,7 +237,7 @@ mod tests {
             wake: tokio::sync::Notify::default(),
         });
         let mut log = LogFile::open(&logs.join("stopped.log")).unwrap();
-        log.append(&Record {
+        _ = log.append(&Record {
             ts: 0,
             source: Source::Stdout,
             level: Level::Info,
@@ -336,7 +341,7 @@ mod tests {
         }
         fn run(&self, _: &Target, _: &Ctx) -> std::process::Command {
             let mut c = std::process::Command::new("sh");
-            c.args(["-c", "echo 'pass a'; echo 'fail b'; echo 'pass c'"]);
+            _ = c.args(["-c", "echo 'pass a'; echo 'fail b'; echo 'pass c'"]);
             c
         }
         fn classify(&self, _: Source, line: &str) -> (Level, String) {
@@ -434,7 +439,7 @@ mod tests {
                 wake: tokio::sync::Notify::default(),
             });
             let log = Mutex::new(LogFile::open(&scratch().join("toy.log")).unwrap());
-            exec(
+            _ = exec(
                 Sink { d: &d, id: "TOY-1", log: &log, e: &Toy },
                 Toy.run(&t, &Ctx::default()),
                 &HashMap::new(),

@@ -38,7 +38,7 @@ pub(super) fn background(pid: u32, on: bool) {
     // user can undo it.
     // SAFETY: a plain syscall on a pid; a gone or foreign pid only fails it.
     unsafe {
-        setpriority(4, pid, if on { 0x1000 } else { 0 });
+        _ = setpriority(4, pid, if on { 0x1000 } else { 0 });
     }
 }
 
@@ -54,7 +54,7 @@ pub(crate) fn wait_gone() {
     let Ok(lock) = File::open(state_dir().join("daemon.lock")) else {
         return;
     };
-    for _ in 0..200 {
+    for _ in 0_i32..200_i32 {
         if lock.try_lock().is_ok() {
             return;
         }
@@ -75,7 +75,8 @@ pub(crate) fn start(foreground: bool) -> Result<()> {
     if !foreground {
         let log = File::options().create(true).append(true).open(dir.join("daemon.log"))?;
         let mut cmd = std::process::Command::new(std::env::current_exe()?);
-        cmd.args(["daemon", "--foreground"])
+        _ = cmd
+            .args(["daemon", "--foreground"])
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log);
@@ -84,7 +85,7 @@ pub(crate) fn start(foreground: bool) -> Result<()> {
         // that pane happened to start.
         let new_session = || {
             // SAFETY: setsid takes no arguments; it reports failure as -1 with errno.
-            if unsafe { setsid() } == -1 {
+            if unsafe { setsid() } == -1_i32 {
                 Err(std::io::Error::last_os_error())
             } else {
                 Ok(())
@@ -92,10 +93,10 @@ pub(crate) fn start(foreground: bool) -> Result<()> {
         };
         // SAFETY: the hook only calls setsid, which is async-signal-safe, as pre_exec requires.
         unsafe {
-            cmd.pre_exec(new_session);
+            _ = cmd.pre_exec(new_session);
         }
-        cmd.spawn()?;
-        for _ in 0..50 {
+        drop(cmd.spawn()?);
+        for _ in 0_i32..50_i32 {
             if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
                 return Ok(());
             }
@@ -124,7 +125,7 @@ pub(crate) fn start(foreground: bool) -> Result<()> {
     // exits; the lock, released only by that exit, keeps a new daemon from starting while such a
     // closure could still write the state dir.
     rt.shutdown_background();
-    Box::leak(Box::new(lock));
+    _ = Box::leak(Box::new(lock));
     res
 }
 
@@ -134,7 +135,7 @@ pub(crate) fn start(foreground: bool) -> Result<()> {
 fn sweep_containers(d: &D) {
     let label = format!("label=collie={}", d.dir.display());
     let dd = Arc::clone(d);
-    tokio::task::spawn_blocking(move || {
+    drop(tokio::task::spawn_blocking(move || {
         let Ok(names) = docker(&["ps", "-a", "--filter", &label, "--format", "{{.Names}}"]) else {
             return;
         };
@@ -142,10 +143,11 @@ fn sweep_containers(d: &D) {
         for c in orphans(&names, &st.leases.held) {
             elog!("collie: removing container {c}, which no dibs hold");
             if let Some(tx) = &st.leases.remove_containers {
-                st.leases.removing += usize::from(tx.send(c).is_ok());
+                st.leases.removing =
+                    st.leases.removing.saturating_add(usize::from(tx.send(c).is_ok()));
             }
         }
-    });
+    }));
 }
 
 /// Retires the devices an earlier daemon was creating when it died: found by their recorded
@@ -154,7 +156,7 @@ fn retire_pending(d: &D) {
     let pending = d.lock().leases.pending.clone();
     if !pending.is_empty() {
         let d = Arc::clone(d);
-        tokio::task::spawn_blocking(move || {
+        drop(tokio::task::spawn_blocking(move || {
             let mut found = vec![];
             for pf in eco::PLATFORMS {
                 let Ok(ids) = pf.named(&pending) else {
@@ -179,7 +181,7 @@ fn retire_pending(d: &D) {
                     drop(tx.send(u));
                 }
             }
-        });
+        }));
     }
 }
 
@@ -238,20 +240,20 @@ async fn serve(dir: PathBuf, sock: PathBuf) -> Result<()> {
         wake: tokio::sync::Notify::default(),
     });
     prune_soon(&d);
-    tokio::spawn(watch_builds(Arc::clone(&d)));
-    tokio::spawn(retire_sims(Arc::clone(&d), rx));
-    tokio::spawn(remove_containers(Arc::clone(&d), containers));
+    drop(tokio::spawn(watch_builds(Arc::clone(&d))));
+    drop(tokio::spawn(retire_sims(Arc::clone(&d), rx)));
+    drop(tokio::spawn(remove_containers(Arc::clone(&d), containers)));
     sweep_containers(&d);
     retire_pending(&d);
-    tokio::spawn(watch_herdr(Arc::clone(&d)));
-    tokio::spawn(expire_leases(Arc::clone(&d)));
-    tokio::spawn(watch_remote(Arc::clone(&d)));
+    drop(tokio::spawn(watch_herdr(Arc::clone(&d))));
+    drop(tokio::spawn(expire_leases(Arc::clone(&d))));
+    drop(tokio::spawn(watch_remote(Arc::clone(&d))));
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let (stop, mut stopped) = mpsc::channel(1);
     loop {
         tokio::select! {
             Ok((s, _)) = listener.accept() => {
-                tokio::spawn(conn(Arc::clone(&d), s, stop.clone()));
+                drop(tokio::spawn(conn(Arc::clone(&d), s, stop.clone())));
             }
             _ = stopped.recv() => break,
             _ = term.recv() => break,
@@ -263,7 +265,7 @@ async fn serve(dir: PathBuf, sock: PathBuf) -> Result<()> {
     drop(std::fs::remove_file(&sock));
     drop(listener);
     d.lock().stopping = true;
-    stop_where(&d, |_| true).await;
+    drop(stop_where(&d, |_| true).await);
     end_forward();
     drain_retirements(&d).await;
     Ok(())

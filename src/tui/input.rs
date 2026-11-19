@@ -1,5 +1,6 @@
 use super::fmt::text;
 use super::{Act, App, Col, Expanded, Focus, Input, Prompt, TABS};
+use crate::daemon::At as _;
 use ratatui_core::layout::Position;
 use ratatui_core::style::Modifier;
 use ratatui_crossterm::crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
@@ -75,12 +76,7 @@ impl App {
             return true;
         }
         if self.input == Some(Input::Help) {
-            match k {
-                KeyCode::Char('?') | KeyCode::Esc => self.input = None,
-                KeyCode::Char('j') | KeyCode::Down => self.pick += 1,
-                KeyCode::Char('k') | KeyCode::Up => self.pick = self.pick.saturating_sub(1),
-                _ => {}
-            }
+            self.key_help(k);
             return true;
         }
         if let Some(input) = self.input {
@@ -105,7 +101,9 @@ impl App {
             KeyCode::Char('?') => self.act(Act::Edit(Input::Help)),
             KeyCode::Char('z') => self.act(Act::Sidebar),
             KeyCode::Char(c @ '1'..='5') => {
-                self.act(Act::Tab(TABS["12345".find(c).unwrap_or_default()].0));
+                if let Some(&(t, ..)) = TABS.get("12345".find(c).unwrap_or_default()) {
+                    self.act(Act::Tab(t));
+                }
             }
             KeyCode::Tab if self.sidebar => self.cycle_focus(false),
             KeyCode::BackTab if self.sidebar => self.cycle_focus(true),
@@ -124,9 +122,46 @@ impl App {
             {
                 self.act(Act::View(!self.report_on()));
             }
+            KeyCode::Backspace
+            | KeyCode::Enter
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Tab
+            | KeyCode::BackTab
+            | KeyCode::Delete
+            | KeyCode::Insert
+            | KeyCode::F(_)
+            | KeyCode::Char(_)
+            | KeyCode::Null
+            | KeyCode::Esc
+            | KeyCode::CapsLock
+            | KeyCode::ScrollLock
+            | KeyCode::NumLock
+            | KeyCode::PrintScreen
+            | KeyCode::Pause
+            | KeyCode::Menu
+            | KeyCode::KeypadBegin
+            | KeyCode::Media(_)
+            | KeyCode::Modifier(_) => self.key_focused(k),
+        }
+        true
+    }
+
+    /// `key` in the focused logs, a test run's report or the dibs tab; any other key goes on to
+    /// `key_tabs`.
+    fn key_focused(&mut self, k: KeyCode) {
+        match k {
             KeyCode::Char('j') | KeyCode::Down if self.focus == Focus::Logs && self.report_on() => {
-                self.report_sel =
-                    (self.report_sel + 1).min(self.report_failures().len().saturating_sub(1));
+                self.report_sel = self
+                    .report_sel
+                    .saturating_add(1)
+                    .min(self.report_failures().len().saturating_sub(1));
             }
             KeyCode::Char('k') | KeyCode::Up if self.focus == Focus::Logs && self.report_on() => {
                 self.report_sel = self.report_sel.saturating_sub(1);
@@ -134,8 +169,8 @@ impl App {
             KeyCode::Enter if self.focus == Focus::Logs && self.report_on() => {
                 let f = self.report_failures().get(self.report_sel).map(|t| {
                     (
-                        text(&t["process"]).to_owned(),
-                        t["failure"]["cursor"].as_str().map(String::from),
+                        text(t.at("process")).to_owned(),
+                        t.at("failure").at("cursor").as_str().map(String::from),
                     )
                 });
                 let build = self
@@ -154,13 +189,38 @@ impl App {
             }
             KeyCode::Enter if self.focus == Focus::Logs => self.toggle_at_cursor(),
             KeyCode::Enter if self.focus == Focus::Dibs => {
-                if let Some(id) = self.status["leases"][self.dibs_sel]["id"].as_u64() {
+                if let Some(id) = self.status.at("leases").at(self.dibs_sel).at("id").as_u64() {
                     self.act(Act::Lease(id));
                 }
             }
-            _ => self.key_tabs(k),
+            KeyCode::Backspace
+            | KeyCode::Enter
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Tab
+            | KeyCode::BackTab
+            | KeyCode::Delete
+            | KeyCode::Insert
+            | KeyCode::F(_)
+            | KeyCode::Char(_)
+            | KeyCode::Null
+            | KeyCode::Esc
+            | KeyCode::CapsLock
+            | KeyCode::ScrollLock
+            | KeyCode::NumLock
+            | KeyCode::PrintScreen
+            | KeyCode::Pause
+            | KeyCode::Menu
+            | KeyCode::KeypadBegin
+            | KeyCode::Media(_)
+            | KeyCode::Modifier(_) => self.key_tabs(k),
         }
-        true
     }
 
     /// `key` while the runtime or device list is open.
@@ -169,28 +229,54 @@ impl App {
         let last = self.list().0.len().saturating_sub(1);
         match k {
             KeyCode::Down | KeyCode::Tab => {
-                self.pick = if self.pick >= last { 0 } else { self.pick + 1 }
+                self.pick = if self.pick >= last {
+                    0
+                } else {
+                    self.pick.saturating_add(1)
+                }
             }
             KeyCode::Up | KeyCode::BackTab => {
-                self.pick = if self.pick == 0 { last } else { self.pick - 1 }
+                self.pick = if self.pick == 0 {
+                    last
+                } else {
+                    self.pick.saturating_sub(1)
+                }
             }
-            KeyCode::Char('j') if !device => self.pick = (self.pick + 1).min(last),
+            KeyCode::Char('j') if !device => self.pick = self.pick.saturating_add(1).min(last),
             KeyCode::Char('k') if !device => self.pick = self.pick.saturating_sub(1),
             // ponytail: pages by the log pane's height, which the list's height tracks; store the
             // list height if they drift
-            KeyCode::PageDown => self.pick = (self.pick + self.page.max(1)).min(last),
+            KeyCode::PageDown => self.pick = self.pick.saturating_add(self.page.max(1)).min(last),
             KeyCode::PageUp => self.pick = self.pick.saturating_sub(self.page.max(1)),
             KeyCode::Char(c) if device => {
                 self.device.push(c);
                 self.pick = 0;
             }
             KeyCode::Backspace if device => {
-                self.device.pop();
+                _ = self.device.pop();
                 self.pick = 0;
             }
             KeyCode::Enter => self.act(Act::Pick(self.pick)),
             KeyCode::Esc => self.input = None,
-            _ => {}
+            KeyCode::Backspace
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::Delete
+            | KeyCode::Insert
+            | KeyCode::F(_)
+            | KeyCode::Char(_)
+            | KeyCode::Null
+            | KeyCode::CapsLock
+            | KeyCode::ScrollLock
+            | KeyCode::NumLock
+            | KeyCode::PrintScreen
+            | KeyCode::Pause
+            | KeyCode::Menu
+            | KeyCode::KeypadBegin
+            | KeyCode::Media(_)
+            | KeyCode::Modifier(_) => {}
         }
     }
 
@@ -198,14 +284,69 @@ impl App {
     fn key_meta(&mut self, k: KeyCode) {
         match k {
             KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
-                self.pick = (self.pick + 1) % Col::ALL.len();
+                self.pick =
+                    self.pick.saturating_add(1).checked_rem(Col::ALL.len()).unwrap_or_default();
             }
             KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
-                self.pick = (self.pick + Col::ALL.len() - 1) % Col::ALL.len();
+                let back = self.pick.saturating_add(Col::ALL.len()).saturating_sub(1);
+                self.pick = back.checked_rem(Col::ALL.len()).unwrap_or_default();
             }
             KeyCode::Enter | KeyCode::Char(' ') => self.act(Act::Meta(self.pick)),
             KeyCode::Esc | KeyCode::Char('v') => self.input = None,
-            _ => {}
+            KeyCode::Backspace
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Delete
+            | KeyCode::Insert
+            | KeyCode::F(_)
+            | KeyCode::Char(_)
+            | KeyCode::Null
+            | KeyCode::CapsLock
+            | KeyCode::ScrollLock
+            | KeyCode::NumLock
+            | KeyCode::PrintScreen
+            | KeyCode::Pause
+            | KeyCode::Menu
+            | KeyCode::KeypadBegin
+            | KeyCode::Media(_)
+            | KeyCode::Modifier(_) => {}
+        }
+    }
+
+    /// `key` while the help screen is open.
+    const fn key_help(&mut self, k: KeyCode) {
+        match k {
+            KeyCode::Char('?') | KeyCode::Esc => self.input = None,
+            KeyCode::Char('j') | KeyCode::Down => self.pick = self.pick.saturating_add(1),
+            KeyCode::Char('k') | KeyCode::Up => self.pick = self.pick.saturating_sub(1),
+            KeyCode::Backspace
+            | KeyCode::Enter
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Tab
+            | KeyCode::BackTab
+            | KeyCode::Delete
+            | KeyCode::Insert
+            | KeyCode::F(_)
+            | KeyCode::Char(_)
+            | KeyCode::Null
+            | KeyCode::CapsLock
+            | KeyCode::ScrollLock
+            | KeyCode::NumLock
+            | KeyCode::PrintScreen
+            | KeyCode::Pause
+            | KeyCode::Menu
+            | KeyCode::KeypadBegin
+            | KeyCode::Media(_)
+            | KeyCode::Modifier(_) => {}
         }
     }
 
@@ -220,11 +361,33 @@ impl App {
             KeyCode::Char(c) => s.push(c),
             KeyCode::Backspace => _ = s.pop(),
             KeyCode::Enter | KeyCode::Esc => self.input = None,
-            _ => {}
+            KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Tab
+            | KeyCode::BackTab
+            | KeyCode::Delete
+            | KeyCode::Insert
+            | KeyCode::F(_)
+            | KeyCode::Null
+            | KeyCode::CapsLock
+            | KeyCode::ScrollLock
+            | KeyCode::NumLock
+            | KeyCode::PrintScreen
+            | KeyCode::Pause
+            | KeyCode::Menu
+            | KeyCode::KeypadBegin
+            | KeyCode::Media(_)
+            | KeyCode::Modifier(_) => {}
         }
     }
 
-    /// `key` in the problems and tests tabs; any other key goes on to `key_actions`.
+    /// `key` in the problems tab; any other key goes on to `key_tests`.
     fn key_tabs(&mut self, k: KeyCode) {
         match k {
             KeyCode::Enter | KeyCode::Left | KeyCode::Right if self.focus == Focus::Problems => {
@@ -232,7 +395,8 @@ impl App {
                 let Some(row) = rows.get(self.problems_sel) else {
                     return;
                 };
-                let unfolded = rows.get(self.problems_sel + 1).is_some_and(|r| r.depth == 1);
+                let unfolded =
+                    rows.get(self.problems_sel.saturating_add(1)).is_some_and(|r| r.depth == 1);
                 match (&row.item, k) {
                     (Some(p), KeyCode::Enter) if p["path"] == "" => {
                         self.msg = "no file to open: the build failed without one".into();
@@ -244,7 +408,9 @@ impl App {
                         self.edit(text(&p["path"]), p["line"].as_u64().unwrap_or(1));
                     }
                     (Some(_), KeyCode::Left) => {
-                        self.problems_sel = rows[..self.problems_sel]
+                        self.problems_sel = rows
+                            .get(..self.problems_sel)
+                            .unwrap_or_default()
                             .iter()
                             .rposition(|r| r.depth == 0)
                             .unwrap_or(0);
@@ -266,24 +432,57 @@ impl App {
                 let next = self
                     .problems_kind
                     .and_then(|kind| kinds.iter().position(|x| *x == kind))
-                    .map_or_else(|| Some(kinds[0]), |i| kinds.get(i + 1).copied());
+                    .map_or_else(|| Some(kinds[0]), |i| kinds.get(i.saturating_add(1)).copied());
                 (self.problems_kind, self.problems_sel) = (next, 0);
             }
             KeyCode::Char('b')
-                if self.focus == Focus::Problems && !self.problems["new_totals"].is_null() =>
+                if self.focus == Focus::Problems && !self.problems.at("new_totals").is_null() =>
             {
                 self.act(Act::ProblemsNew(!self.problems_new));
             }
             KeyCode::Char('u') if self.focus == Focus::Problems => self.fetch_problems(true),
+            KeyCode::Backspace
+            | KeyCode::Enter
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Tab
+            | KeyCode::BackTab
+            | KeyCode::Delete
+            | KeyCode::Insert
+            | KeyCode::F(_)
+            | KeyCode::Char(_)
+            | KeyCode::Null
+            | KeyCode::Esc
+            | KeyCode::CapsLock
+            | KeyCode::ScrollLock
+            | KeyCode::NumLock
+            | KeyCode::PrintScreen
+            | KeyCode::Pause
+            | KeyCode::Menu
+            | KeyCode::KeypadBegin
+            | KeyCode::Media(_)
+            | KeyCode::Modifier(_) => self.key_tests(k),
+        }
+    }
+
+    /// `key` in the tests tab; any other key goes on to `key_actions`.
+    fn key_tests(&mut self, k: KeyCode) {
+        match k {
             KeyCode::Enter if self.focus == Focus::Tests => {
                 let rows = self.tree_rows();
                 let Some(row) = rows.get(self.test_sel) else {
                     return;
                 };
                 match &row.item {
-                    Some(t) if t["status"] == "failed" => self.act(Act::Failure(
-                        text(&t["process"]).into(),
-                        t["failure"]["cursor"].as_str().map(String::from),
+                    Some(t) if t.at("status") == "failed" => self.act(Act::Failure(
+                        text(t.at("process")).into(),
+                        t.at("failure").at("cursor").as_str().map(String::from),
                     )),
                     None if !self.open.remove(&row.key) => _ = self.open.insert(row.key.clone()),
                     _ => {}
@@ -295,22 +494,49 @@ impl App {
                     return;
                 };
                 if row.item.is_some() || !self.open.remove(&row.key) {
-                    let parent = rows[..self.test_sel].iter().rposition(|r| r.depth < row.depth);
+                    let above = rows.get(..self.test_sel).unwrap_or_default();
+                    let parent = above.iter().rposition(|r| r.depth < row.depth);
                     self.test_sel = parent.unwrap_or(self.test_sel);
                 }
             }
             KeyCode::Right if self.focus == Focus::Tests => {
                 if let Some(row) = self.tree_rows().get(self.test_sel).filter(|r| r.item.is_none())
                 {
-                    self.open.insert(row.key.clone());
+                    _ = self.open.insert(row.key.clone());
                 }
             }
-            _ => self.key_actions(k),
+            KeyCode::Backspace
+            | KeyCode::Enter
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Tab
+            | KeyCode::BackTab
+            | KeyCode::Delete
+            | KeyCode::Insert
+            | KeyCode::F(_)
+            | KeyCode::Char(_)
+            | KeyCode::Null
+            | KeyCode::Esc
+            | KeyCode::CapsLock
+            | KeyCode::ScrollLock
+            | KeyCode::NumLock
+            | KeyCode::PrintScreen
+            | KeyCode::Pause
+            | KeyCode::Menu
+            | KeyCode::KeypadBegin
+            | KeyCode::Media(_)
+            | KeyCode::Modifier(_) => self.key_actions(k),
         }
     }
 
-    /// `key`'s keys that `key_tabs` leaves: moving, running, the simulator, and scrolling and
-    /// searching the logs.
+    /// `key`'s keys that `key_tests` leaves: moving, running and the simulator; any other key goes
+    /// on to `key_logs`.
     fn key_actions(&mut self, k: KeyCode) {
         match k {
             KeyCode::Left => self.section_jump(false),
@@ -345,20 +571,50 @@ impl App {
             KeyCode::Char('f') => self.act(Act::Edit(Input::Filter)),
             KeyCode::Char('/') => self.act(Act::Edit(Input::Search)),
             KeyCode::Char('d')
-                if self.sim_choice().is_some_and(|(_, c)| !c["physical"].is_object()) =>
+                if self.sim_choice().is_some_and(|(_, c)| !c.at("physical").is_object()) =>
             {
                 self.act(Act::Edit(Input::Device));
             }
             KeyCode::Char('h') => {
                 if let Some((_, cur)) =
-                    self.sim_choice().filter(|(_, c)| !c["physical"].is_object())
+                    self.sim_choice().filter(|(_, c)| !c.at("physical").is_object())
                 {
-                    self.act(Act::Head(cur["head"] != true));
+                    self.act(Act::Head(cur.at("head") != true));
                 }
             }
             KeyCode::Char('i') if self.sim_choice().is_some() => {
                 self.act(Act::Edit(Input::Runtime));
             }
+            KeyCode::Backspace
+            | KeyCode::Enter
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Tab
+            | KeyCode::BackTab
+            | KeyCode::Delete
+            | KeyCode::Insert
+            | KeyCode::F(_)
+            | KeyCode::Char(_)
+            | KeyCode::Null
+            | KeyCode::Esc
+            | KeyCode::CapsLock
+            | KeyCode::ScrollLock
+            | KeyCode::NumLock
+            | KeyCode::PrintScreen
+            | KeyCode::Pause
+            | KeyCode::Menu
+            | KeyCode::KeypadBegin
+            | KeyCode::Media(_)
+            | KeyCode::Modifier(_) => self.key_logs(k),
+        }
+    }
+
+    /// `key_actions`' keys for the logs from anywhere: matches, marks, scrolling, folding and
+    /// clearing.
+    fn key_logs(&mut self, k: KeyCode) {
+        match k {
             // `rows()` reverses matching lines; matching the row text instead would also hit the
             // metadata columns.
             KeyCode::Char('n') => {
@@ -367,11 +623,15 @@ impl App {
             KeyCode::Char('N') => {
                 self.jump(false, |_, (l, _)| l.style.add_modifier.contains(Modifier::REVERSED));
             }
-            KeyCode::Char('[') => self.jump(true, |app, (_, i)| app.view[*i].is_none()),
-            KeyCode::Char(']') => self.jump(false, |app, (_, i)| app.view[*i].is_none()),
+            KeyCode::Char('[') => {
+                self.jump(true, |app, (_, i)| app.view.get(*i).is_some_and(Option::is_none));
+            }
+            KeyCode::Char(']') => {
+                self.jump(false, |app, (_, i)| app.view.get(*i).is_some_and(Option::is_none));
+            }
             KeyCode::Char('g') | KeyCode::Home => self.scroll = usize::MAX,
             KeyCode::Char('G') | KeyCode::End => self.scroll = 0,
-            KeyCode::PageUp => self.scroll += self.page,
+            KeyCode::PageUp => self.scroll = self.scroll.saturating_add(self.page),
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(self.page),
             KeyCode::Char('e') => {
                 self.expanded = match self.expanded {
@@ -384,7 +644,29 @@ impl App {
                 self.expanded.fold_rows();
                 self.scroll = 0;
             }
-            _ => {}
+            KeyCode::Backspace
+            | KeyCode::Enter
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Tab
+            | KeyCode::BackTab
+            | KeyCode::Delete
+            | KeyCode::Insert
+            | KeyCode::F(_)
+            | KeyCode::Char(_)
+            | KeyCode::Null
+            | KeyCode::Esc
+            | KeyCode::CapsLock
+            | KeyCode::ScrollLock
+            | KeyCode::NumLock
+            | KeyCode::PrintScreen
+            | KeyCode::Pause
+            | KeyCode::Menu
+            | KeyCode::KeypadBegin
+            | KeyCode::Media(_)
+            | KeyCode::Modifier(_) => {}
         }
     }
 
@@ -393,11 +675,15 @@ impl App {
         let last = self.list().0.len().saturating_sub(1);
         match m.kind {
             MouseEventKind::ScrollUp if self.list_open() => self.pick = self.pick.saturating_sub(3),
-            MouseEventKind::ScrollDown if self.list_open() => self.pick = (self.pick + 3).min(last),
+            MouseEventKind::ScrollDown if self.list_open() => {
+                self.pick = self.pick.saturating_add(3).min(last);
+            }
             MouseEventKind::ScrollUp if self.input == Some(Input::Help) => {
                 self.pick = self.pick.saturating_sub(3);
             }
-            MouseEventKind::ScrollDown if self.input == Some(Input::Help) => self.pick += 3,
+            MouseEventKind::ScrollDown if self.input == Some(Input::Help) => {
+                self.pick = self.pick.saturating_add(3);
+            }
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some((_, a)) = self.hits.iter().rev().find(|(r, _)| r.contains(at)).cloned()
                 {
@@ -414,11 +700,20 @@ impl App {
                 };
                 self.step(m.kind == MouseEventKind::ScrollDown);
             }
-            MouseEventKind::ScrollUp if self.logs_area.contains(at) => self.scroll += 3,
+            MouseEventKind::ScrollUp if self.logs_area.contains(at) => {
+                self.scroll = self.scroll.saturating_add(3);
+            }
             MouseEventKind::ScrollDown if self.logs_area.contains(at) => {
                 self.scroll = self.scroll.saturating_sub(3);
             }
-            _ => {}
+            MouseEventKind::Down(_)
+            | MouseEventKind::Up(_)
+            | MouseEventKind::Drag(_)
+            | MouseEventKind::Moved
+            | MouseEventKind::ScrollUp
+            | MouseEventKind::ScrollDown
+            | MouseEventKind::ScrollLeft
+            | MouseEventKind::ScrollRight => {}
         }
     }
 
@@ -436,7 +731,7 @@ impl App {
 
     /// The dibs tab's selectable rows: leases, not queue waiters.
     pub(super) fn leases(&self) -> usize {
-        self.status["leases"].as_array().map_or(0, Vec::len)
+        self.status.at("leases").as_array().map_or(0, Vec::len)
     }
 
     /// The logs keep what shows; the targets tab shows its selection's latest run; the running
@@ -460,11 +755,14 @@ impl App {
         let order = [self.tab, Focus::Running, Focus::Logs];
         let at = order.iter().position(|f| *f == self.focus).unwrap_or(0);
         for k in 1..order.len() {
-            let f = order[if back {
-                (at + order.len() - k) % order.len()
+            let i = if back {
+                at.saturating_add(order.len()).saturating_sub(k)
             } else {
-                (at + k) % order.len()
-            }];
+                at.saturating_add(k)
+            };
+            let Some(&f) = order.get(i.checked_rem(order.len()).unwrap_or_default()) else {
+                continue;
+            };
             let empty = match f {
                 Focus::Running => self.running.is_empty(),
                 Focus::Targets => self.items.is_empty(),
@@ -483,7 +781,7 @@ impl App {
     fn step(&mut self, down: bool) {
         let to = |at: Option<usize>, len: usize| match at {
             None => 0,
-            Some(at) if down => (at + 1).min(len.saturating_sub(1)),
+            Some(at) if down => at.saturating_add(1).min(len.saturating_sub(1)),
             Some(at) => at.saturating_sub(1),
         };
         match self.focus {
@@ -510,14 +808,14 @@ impl App {
                 self.runs.iter().map(|r| self.run_place(r)).collect(),
                 self.run_row().unwrap_or(0),
             ),
-            _ => return,
+            Focus::Targets | Focus::Tests | Focus::Dibs | Focus::Problems | Focus::Logs => return,
         };
         let Some(&cur) = secs.get(at) else { return };
-        let sec = |i: usize| secs[i];
+        let sec = |i: usize| secs.get(i).copied();
         let to = if next {
-            (at + 1..secs.len()).find(|&i| sec(i) != cur)
+            (at.saturating_add(1)..secs.len()).find(|&i| sec(i) != Some(cur))
         } else {
-            let start = (0..at).rev().take_while(|&i| sec(i) == cur).last().unwrap_or(at);
+            let start = (0..at).rev().take_while(|&i| sec(i) == Some(cur)).last().unwrap_or(at);
             let prev = if start == at { start.checked_sub(1) } else { Some(start) };
             prev.map(|p| (0..=p).rev().take_while(|&i| sec(i) == sec(p)).last().unwrap_or(p))
         };

@@ -177,7 +177,7 @@ fn a_build_only_run_builds_without_dibs_and_ends_exited() {
     );
     assert_eq!(
         (lint.status.code(), &task["state"]),
-        (Some(1), &"crashed".into()),
+        (Some(1_i32), &"crashed".into()),
         "a task has no build, and --wait --json prints the process: {task}"
     );
 }
@@ -215,7 +215,7 @@ fn exec_runs_in_the_callers_dir_and_env_and_ends_with_its_code() {
     let (ended_ok, ended) =
         d.collie("t:p1", &["wait", "--until", "exited", "--timeout", "15000", "env"]);
     assert!(ended_ok, "{ended}");
-    assert_eq!((&ended["state"], &ended["code"]), (&"crashed".into(), &3.into()), "{ended}");
+    assert_eq!((&ended["state"], &ended["code"]), (&"crashed".into(), &3_i32.into()), "{ended}");
     assert!(
         ended["ended_at"].as_u64().unwrap() >= ended["since"].as_u64().unwrap(),
         "{ended}"
@@ -235,7 +235,7 @@ fn exec_runs_in_the_callers_dir_and_env_and_ends_with_its_code() {
     );
     assert_eq!(
         (done_ok, &done["state"], &done["code"]),
-        (true, &"exited".into(), &0.into()),
+        (true, &"exited".into(), &0_i32.into()),
         "{done}"
     );
     let (err_ok, err) = d.collie("t:p1", &["exec", "--name", "sleep 0.2", "--", "true"]);
@@ -272,7 +272,7 @@ fn an_exec_past_its_kill_limit_ends_timed_out() {
     // ignored TERM.
     assert_eq!(
         (&ended["state"], &ended["signal"], &ended["pid"]),
-        (&"timed-out".into(), &9.into(), &Value::Null),
+        (&"timed-out".into(), &9_i32.into(), &Value::Null),
         "{ended}"
     );
     assert!(
@@ -300,7 +300,7 @@ fn run_args_reach_the_script_and_an_app_refuses_them() {
     let d = Daemon::new("run-args");
     let (ok, run) = d.collie("t:p1", &["run", "lint", "--", "--fix", "a b"]);
     assert!(ok, "{run}");
-    d.collie("t:p1", &["wait", "--until", "exited", "--timeout", "30000", "lint"]);
+    drop(d.collie("t:p1", &["wait", "--until", "exited", "--timeout", "30000", "lint"]));
     assert!(
         lines(&d, "lint").contains(&"lint ok --fix a b".into()),
         "{:?}",

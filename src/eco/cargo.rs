@@ -3,6 +3,7 @@ use super::{
     Ctx, Ecosystem, Level, Platform, Progress, Resource, Source, Target, Task, only_refused,
     port_need,
 };
+use crate::daemon::At as _;
 use crate::logs::Record;
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
@@ -80,15 +81,15 @@ impl Ecosystem for Cargo {
             String::from_utf8_lossy(&out.stderr).trim()
         );
         let m: Value = serde_json::from_slice(&out.stdout)?;
-        let root = PathBuf::from(m["workspace_root"].as_str().unwrap_or_default());
-        let target_dir = m["target_directory"].as_str().map(PathBuf::from);
+        let root = PathBuf::from(m.at("workspace_root").as_str().unwrap_or_default());
+        let target_dir = m.at("target_directory").as_str().map(PathBuf::from);
         let mut targets = vec![];
-        for pkg in m["packages"].as_array().into_iter().flatten() {
+        for pkg in m.at("packages").as_array().into_iter().flatten() {
             for t in pkg["targets"].as_array().into_iter().flatten() {
-                let kind = t["kind"][0].as_str().unwrap_or_default();
+                let kind = t.at("kind").at(0).as_str().unwrap_or_default();
                 if kind == "bin" || kind == "example" {
                     targets.push(Target {
-                        name: t["name"].as_str().unwrap_or_default().into(),
+                        name: t.at("name").as_str().unwrap_or_default().into(),
                         ecosystem: self.id().into(),
                         dir: root.clone(),
                         kind: kind.into(),
@@ -122,21 +123,22 @@ impl Ecosystem for Cargo {
 
     fn build(&self, t: &Target, ctx: &Ctx) -> Option<Command> {
         let mut cmd = Command::new("cargo");
-        cmd.envs(cargo_progress_env(&ctx.env));
+        _ = cmd.envs(cargo_progress_env(&ctx.env));
         if t.kind == "test" {
             // The run's args (`-p alpha`, a filter, `-- --nocapture`), so the build compiles only
             // what the run needs; but not `--doc`, which cargo refuses with `--no-run` (doc tests
             // are compiled by the run itself).
-            cmd.args(["test", "--no-run", "--message-format=json"])
+            _ = cmd
+                .args(["test", "--no-run", "--message-format=json"])
                 .args(ctx.args.iter().filter(|a| *a != "--doc"))
                 .current_dir(&t.dir);
             return Some(cmd);
         }
-        cmd.args(["build", "--message-format=json"]);
+        _ = cmd.args(["build", "--message-format=json"]);
         if let Some(p) = &t.package {
-            cmd.args(["-p", p]);
+            _ = cmd.args(["-p", p]);
         }
-        cmd.args([format!("--{}", t.kind), t.name.clone()]).current_dir(&t.dir);
+        _ = cmd.args([format!("--{}", t.kind), t.name.clone()]).current_dir(&t.dir);
         Some(cmd)
     }
 
@@ -145,7 +147,8 @@ impl Ecosystem for Cargo {
             // JSON, as the build: the warnings `cargo test` replays then come as JSON lines
             // `classify` can tell apart.
             let mut cmd = Command::new("cargo");
-            cmd.args(["test", "--no-fail-fast", "--message-format=json"])
+            _ = cmd
+                .args(["test", "--no-fail-fast", "--message-format=json"])
                 .current_dir(&t.dir);
             return cmd;
         }
@@ -161,7 +164,7 @@ impl Ecosystem for Cargo {
             dir.join(&t.name)
         };
         let mut cmd = Command::new(bin);
-        cmd.current_dir(&t.dir);
+        _ = cmd.current_dir(&t.dir);
         cmd
     }
 
@@ -185,27 +188,28 @@ impl Ecosystem for Cargo {
         let msg = match serde_json::from_str::<Value>(line) {
             Ok(v)
                 if src == Source::Build
-                    || cargo_json.contains(&v["reason"].as_str().unwrap_or_default()) =>
+                    || cargo_json.contains(&v.at("reason").as_str().unwrap_or_default()) =>
             {
                 v
             }
             _ => return (heuristic(src, line), line.into()),
         };
-        let (level, text) = match msg["reason"].as_str().unwrap_or_default() {
+        let (level, text) = match msg.at("reason").as_str().unwrap_or_default() {
             "compiler-message" => {
-                let level = match msg["message"]["level"].as_str().unwrap_or_default() {
+                let level = match msg.at("message").at("level").as_str().unwrap_or_default() {
                     l if l.starts_with("error") => Level::Error,
                     "warning" => Level::Warn,
                     _ => Level::Info,
                 };
-                (level, msg["message"]["rendered"].as_str().unwrap_or_default().trim_end().into())
+                let rendered = msg.at("message").at("rendered").as_str().unwrap_or_default();
+                (level, rendered.trim_end().into())
             }
             "build-finished" => {
-                (Level::Info, format!("build finished, success={}", msg["success"]))
+                (Level::Info, format!("build finished, success={}", msg.at("success")))
             }
             "compiler-artifact" => (
                 Level::Debug,
-                format!("compiled {}", msg["target"]["name"].as_str().unwrap_or_default()),
+                format!("compiled {}", msg.at("target").at("name").as_str().unwrap_or_default()),
             ),
             other => (Level::Debug, other.into()),
         };
@@ -304,8 +308,8 @@ pub(super) fn cargo_tests(recs: &[(String, Record)]) -> Vec<Value> {
         {
             // ponytail: the same path in two test binaries (or as a doc test) is one entry, a
             // failure winning
-            match tests.iter_mut().find(|t| t["id"] == path) {
-                Some(t) if status == "failed" => t["status"] = status.into(),
+            match tests.iter_mut().find(|t| t.at("id") == path) {
+                Some(t) if status == "failed" => *t.at_mut("status") = status.into(),
                 Some(_) => {}
                 None => tests.push(json!({
                     "id": path, "name": path.rsplit("::").next(), "status": status,
@@ -323,10 +327,10 @@ pub(super) fn cargo_tests(recs: &[(String, Record)]) -> Vec<Value> {
             let mut loc = at.trim_end_matches(':').rsplitn(3, ':').skip(1);
             let (line, file) = (loc.next().and_then(|n| n.parse::<u64>().ok()), loc.next());
             let message = joined_message
-                .or_else(|| lines.get(k + 1).map(|(_, m)| m.as_str()))
+                .or_else(|| lines.get(k.saturating_add(1)).map(|(_, m)| m.as_str()))
                 .map(str::trim);
-            if let Some(t) = tests.iter_mut().find(|t| t["id"] == path) {
-                t["failure"] =
+            if let Some(t) = tests.iter_mut().find(|t| t.at("id") == path) {
+                *t.at_mut("failure") =
                     json!({"message": message, "file": file, "line": line, "cursor": cursor});
             }
             captured = None;
@@ -430,7 +434,7 @@ mod tests {
             build.get_args().collect::<Vec<_>>(),
             ["test", "--no-run", "--message-format=json"]
         );
-        assert_eq!(classified(&Cargo, build).1, Some(0));
+        assert_eq!(classified(&Cargo, build).1, Some(0_i32));
         let args: Vec<String> =
             ["-p", "cargo-tests", "passes", "--", "--nocapture"].map(String::from).into();
         let narrowed = Cargo.build(&t, &Ctx { args: args.clone(), ..Default::default() }).unwrap();
@@ -441,7 +445,7 @@ mod tests {
         );
         assert_eq!(
             classified(&Cargo, narrowed).1,
-            Some(0),
+            Some(0_i32),
             "cargo takes a filter and `-- …` with --no-run"
         );
         let doc = Cargo
@@ -455,7 +459,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             classified(&Cargo, doc).1,
-            Some(0),
+            Some(0_i32),
             "--doc is the run's alone: cargo refuses it with --no-run"
         );
         let beta = detect_all(&fixture("cargo-ws"))
@@ -472,7 +476,7 @@ mod tests {
             "other kinds: run only"
         );
         let (recs, code) = classified(&Cargo, Cargo.run(&t, &Ctx::default()));
-        assert_eq!(code, Some(101));
+        assert_eq!(code, Some(101_i32));
         let errors: Vec<&str> = recs
             .iter()
             .filter(|(l, _)| *l == Level::Error)
@@ -497,8 +501,8 @@ mod tests {
             "replayed as debug"
         );
         let mut filtered = Cargo.run(&t, &Ctx::default());
-        filtered.arg("passes");
-        assert_eq!(classified(&Cargo, filtered).1, Some(0), "a filter narrows the run");
+        _ = filtered.arg("passes");
+        assert_eq!(classified(&Cargo, filtered).1, Some(0_i32), "a filter narrows the run");
     }
 
     #[test]
@@ -579,7 +583,7 @@ mod tests {
         let f = &fails["failure"];
         assert_eq!(
             (&f["file"], &f["line"], &f["message"]),
-            (&"src/lib.rs".into(), &15.into(), &"assertion `left == right` failed".into())
+            (&"src/lib.rs".into(), &15_i32.into(), &"assertion `left == right` failed".into())
         );
         let panic = recs
             .iter()

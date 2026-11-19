@@ -91,11 +91,10 @@ fn lease_device(
     let State { procs, leases, .. } = st;
     let free_standing =
         |l: &Lease| l.holder == holder && !procs.iter().any(|p| p.leases.contains(&l.id));
-    if let Some(i) = leases.held.iter().position(|l| on(l) && free_standing(l)) {
+    if let Some(l) = leases.held.iter_mut().find(|l| on(l) && free_standing(l)) {
         // Now the process's: released when it ends, and dropped by a daemon restart like any run
         // lease.
-        let l = &mut leases.held[i];
-        (l.run, l.expires_at) = (true, now_ms() + TTL_MS);
+        (l.run, l.expires_at) = (true, now_ms().saturating_add(TTL_MS));
         let l = l.clone();
         leases.save();
         return Ok(l);
@@ -160,13 +159,13 @@ pub(super) fn claim_device(
 pub(super) fn adopt(st: &mut State, id: &str, l: &Lease) -> bool {
     let State { procs, leases, .. } = st;
     let Some(p) = procs.iter_mut().find(|p| p.id == id) else {
-        leases.release(l.id, now_ms());
+        drop(leases.release(l.id, now_ms()));
         return false;
     };
     let Some(x) = leases.held.iter_mut().find(|x| x.id == l.id) else {
         return false;
     };
-    (x.run, x.expires_at, x.process) = (true, now_ms() + TTL_MS, None);
+    (x.run, x.expires_at, x.process) = (true, now_ms().saturating_add(TTL_MS), None);
     p.leases.push(l.id);
     p.device.clone_from(&l.device);
     leases.save();
@@ -253,8 +252,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             [port.id]
         );
-        rx.try_recv().unwrap_err();
-        st.leases.release(s.id, 0);
+        _ = rx.try_recv().unwrap_err();
+        drop(st.leases.release(s.id, 0));
         assert_eq!(rx.try_recv().unwrap(), "U1");
     }
 
@@ -442,7 +441,7 @@ mod tests {
             "without `queue` (the pane's runs)"
         );
         // FIFO across run and dibs waiters; the run's lease becomes its run lease.
-        st.leases.release(held.id, 0);
+        drop(st.leases.release(held.id, 0));
         let got = rx_a.unwrap().try_recv().unwrap();
         assert!(!got.run);
         st.procs.push(my_app("a-1", vec![], &held, false));
@@ -451,9 +450,9 @@ mod tests {
             st.leases.held.iter().any(|l| l.id == got.id && l.run)
                 && st.procs[0].leases == [got.id]
         );
-        st.leases.release(got.id, 0);
+        drop(st.leases.release(got.id, 0));
         let dibs = rx_dibs.try_recv().unwrap();
-        st.leases.release(dibs.id, 0);
+        drop(st.leases.release(dibs.id, 0));
         // A process gone by the time its turn comes releases the lease.
         let late = rx_b.unwrap().try_recv().unwrap();
         assert!(!adopt(&mut st, "b-1", &late));
@@ -499,7 +498,7 @@ mod tests {
         }
         // Released during a-1's build: handed to it, though it doesn't take it (`adopt`) until its
         // run phase.
-        st.leases.release(held.id, 0);
+        drop(st.leases.release(held.id, 0));
         assert_eq!(
             st.leases.device_lease(&phone().udid).and_then(|l| l.process.clone()).as_deref(),
             Some("a-1")
@@ -522,7 +521,7 @@ mod tests {
             Some("b-1"),
             "back, to the next in line"
         );
-        stop_where(&d, |p| p.id == "b-1").await; // stopped mid-build
+        drop(stop_where(&d, |p| p.id == "b-1").await); // stopped mid-build
         assert!(d.lock().leases.device_lease(&phone().udid).is_none());
         // A lease gone by the run phase (its TTL ran out) fails the run instead of using the device
         // anyway.
@@ -579,9 +578,9 @@ mod tests {
             wake: tokio::sync::Notify::default(),
         });
         finish(&d, "a-1", None); // its build failed
-        stop_where(&d, |p| p.id == "b-1").await;
+        drop(stop_where(&d, |p| p.id == "b-1").await);
         assert!(d.lock().leases.queue.is_empty());
-        d.lock().leases.release(held.id, 0);
+        drop(d.lock().leases.release(held.id, 0));
         assert!(d.lock().leases.device_lease(&phone().udid).is_none(), "no ghost process got it");
         drop(rxs);
     }
@@ -714,7 +713,7 @@ mod tests {
         assert_eq!(adopted.id, held.id);
         assert!(adopted.run && adopted.expires_at > TTL_MS, "now the process's, renewed");
         assert_eq!(st.leases.held.len(), 1);
-        st.leases.release(held.id, 0);
+        drop(st.leases.release(held.id, 0));
         let fresh = lease_device(
             &mut st,
             same,

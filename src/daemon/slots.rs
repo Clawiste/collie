@@ -25,7 +25,12 @@ pub(super) fn seat_build_dibs(
         .filter_map(|l| Some((l.pid?, l.pid_started.clone()?)))
         .collect();
     let live = survivors(&held, started);
-    leases.remove(|l| l.resource == "build" && !l.pid.is_some_and(|p| live.contains(&p)), now_ms());
+    drop(
+        leases.remove(
+            |l| l.resource == "build" && !l.pid.is_some_and(|p| live.contains(&p)),
+            now_ms(),
+        ),
+    );
     let mut seated: Vec<&Lease> = leases.held.iter().filter(|l| l.resource == "build").collect();
     seated.sort_by_key(|l| l.acquired_at);
     slots.running = seated.iter().map(|l| format!("dibs:{}", l.id)).collect();
@@ -43,7 +48,7 @@ impl Slot {
             // Armed before looking, so a `changed` between the look and the await still wakes it.
             let woken = d.wake.notified();
             tokio::pin!(woken);
-            woken.as_mut().enable();
+            _ = woken.as_mut().enable();
             let (got, flipped) = {
                 let mut st = d.lock();
                 let State { procs, slots, .. } = &mut *st;
@@ -146,7 +151,7 @@ fn try_grant(d: &D, id: u64, pid: u32, key: &str, at: &str, wait: bool) -> Optio
                 name: w.name,
                 priority: w.priority,
                 acquired_at: now,
-                expires_at: now + TTL_MS,
+                expires_at: now.saturating_add(TTL_MS),
                 ..Default::default()
             };
             leases.held.push(l.clone());
@@ -234,7 +239,7 @@ pub(super) async fn build_dib(d: &D, p: &Value, holder: &str) -> Result<Lease> {
             // Armed before looking, so a `changed` between the look and the await still wakes it.
             let woken = d.wake.notified();
             tokio::pin!(woken);
-            woken.as_mut().enable();
+            _ = woken.as_mut().enable();
             let got = try_grant(d, id, pid, &key, &at, wait);
             if let Some(got) = got {
                 d.changed();
@@ -285,12 +290,12 @@ pub(super) async fn watch_builds(d: D) -> ! {
                 pr.usage = pr.pid.map(|pid| {
                     let tree = builds::tree(&rows, pid);
                     let u = builds::usage(&rows, &tree);
-                    trees.insert(pr.id.clone(), tree);
+                    drop(trees.insert(pr.id.clone(), tree));
                     u
                 });
                 (total.cpu, total.mem) = (
-                    total.cpu + pr.usage.map_or(0.0, |u| u.cpu),
-                    total.mem + pr.usage.map_or(0, |u| u.mem),
+                    total.cpu + pr.usage.map_or(0.0_f64, |u| u.cpu),
+                    total.mem.saturating_add(pr.usage.map_or(0, |u| u.mem)),
                 );
             }
             // A build dib's pid is gone once it is missing from a sample taken after the dib was
@@ -308,8 +313,8 @@ pub(super) async fn watch_builds(d: D) -> ! {
                 }
                 let tree = l.pid.map_or(vec![], |pid| builds::tree(&rows, pid));
                 let u = builds::usage(&rows, &tree);
-                (total.cpu, total.mem) = (total.cpu + u.cpu, total.mem + u.mem);
-                trees.insert(format!("dibs:{}", l.id), tree);
+                (total.cpu, total.mem) = (total.cpu + u.cpu, total.mem.saturating_add(u.mem));
+                drop(trees.insert(format!("dibs:{}", l.id), tree));
             }
             // Its client may be gone too (a cancelled job), and it would block the queue's head for
             // good.
@@ -351,7 +356,7 @@ pub(super) async fn watch_builds(d: D) -> ! {
             (priorities, live, ended)
         };
         if !ended.is_empty() {
-            drop_leases(&d, |ls| ls.remove(|l| ended.contains(&l.id), now_ms())).await;
+            drop(drop_leases(&d, |ls| ls.remove(|l| ended.contains(&l.id), now_ms())).await);
         }
         for (pids, bg) in priorities {
             for pid in pids {
@@ -381,7 +386,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        ls.acquire(Ask { holder: "w1:p1", ..Default::default() }, false, 0).unwrap();
+        drop(ls.acquire(Ask { holder: "w1:p1", ..Default::default() }, false, 0).unwrap());
         let mut slots = Slots::default();
         // 10 and 40 still run; 20's pid now belongs to a later process, 30 is gone.
         let now = |p: u32| {

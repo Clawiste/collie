@@ -1,5 +1,5 @@
 use super::stop::stop_where;
-use super::{D, coded, git, home, now_ms};
+use super::{At as _, D, coded, git, home, now_ms};
 use crate::builds;
 use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -146,20 +146,21 @@ pub(super) async fn sync(dir: &Path, r: &builds::Remote, root: &Path, dest: &Pat
     };
     ensure!(r.host.is_some() || copy_dest_ok(dest), refused());
     ledger(dir, |l| {
-        l[root.to_string_lossy().as_ref()] = json!({"path": dest, "synced_at": now_ms()});
+        *l.at_mut(&root.to_string_lossy()) = json!({"path": dest, "synced_at": now_ms()});
     });
     let r2 = root.to_path_buf();
     let protect = tokio::task::spawn_blocking(move || protect_rules(&r2)).await?;
     let mut cmd = tokio::process::Command::new("rsync");
-    cmd.args([
-        "-a",
-        "--delete",
-        "--timeout=60",
-        "--exclude=.git",
-        "--filter=:- .gitignore",
-    ])
-    .arg(format!("--filter=P /{MARKER}"));
-    cmd.args(protect.iter().map(|p| format!("--filter=P {p}")))
+    _ = cmd
+        .args([
+            "-a",
+            "--delete",
+            "--timeout=60",
+            "--exclude=.git",
+            "--filter=:- .gitignore",
+        ])
+        .arg(format!("--filter=P /{MARKER}"))
+        .args(protect.iter().map(|p| format!("--filter=P {p}")))
         .arg(format!("{}/", root.display()));
     if let Some(h) = &r.host {
         // `copy_dest_ok`, then the marker, in the shell `--rsync-path` runs in there; it also makes
@@ -170,13 +171,14 @@ pub(super) async fn sync(dir: &Path, r: &builds::Remote, root: &Path, dest: &Pat
             [ -n \"$(ls -A {q})\" ]; }}; then echo 'collie: no copy of collie there (a git \
             checkout, or a dir that is not empty)' >&2; exit 1; fi"
         );
-        cmd.args(["-e", SSH])
+        _ = cmd
+            .args(["-e", SSH])
             .arg(format!("--rsync-path={check}; mkdir -p {q} && touch {q}/{MARKER} && rsync"))
             .arg(format!("{h}:{}/", dest.display()));
     } else {
         std::fs::create_dir_all(dest)?;
         std::fs::write(dest.join(MARKER), "")?;
-        cmd.arg(format!("{}/", dest.display()));
+        _ = cmd.arg(format!("{}/", dest.display()));
     }
     let out = cmd.stdin(Stdio::null()).kill_on_drop(true).output().await.context("rsync")?;
     ensure!(
@@ -203,7 +205,7 @@ pub(super) async fn prune_dir(d: &D, path: &Path, derived: &Path) -> Result<Valu
     if let Some(p) = d.lock().procs.iter().find(|p| !p.ended() && p.t.dir.starts_with(path)) {
         bail!(coded("held", format!("{} runs in {}", p.target, path.display())));
     }
-    stop_where(d, |p| p.ended() && p.t.dir.starts_with(path)).await;
+    drop(stop_where(d, |p| p.ended() && p.t.dir.starts_with(path)).await);
     let (dir, root) = (path.to_path_buf(), derived.to_path_buf());
     let pruned = tokio::task::spawn_blocking(move || {
         if let Err(e) = std::fs::remove_dir_all(&dir)
@@ -267,10 +269,10 @@ mod tests {
     #[test]
     fn only_copies_of_worktrees_gone_here_are_cleaned_up() {
         let ledger = json!({
-            "/l/gone": {"path": "/m/a/gone", "synced_at": 1},
-            "/l/here": {"path": "/m/a/here", "synced_at": 1},
-            "/l/remapped": {"path": "/old/x/remapped", "synced_at": 1},
-            "/l/top": {"path": "/m/a", "synced_at": 1},
+            "/l/gone": {"path": "/m/a/gone", "synced_at": 1_i32},
+            "/l/here": {"path": "/m/a/here", "synced_at": 1_i32},
+            "/l/remapped": {"path": "/old/x/remapped", "synced_at": 1_i32},
+            "/l/top": {"path": "/m/a", "synced_at": 1_i32},
         });
         let stale =
             stale_copies(&ledger, &[PathBuf::from("/m/a")], |root| root != Path::new("/l/here"));
@@ -346,7 +348,7 @@ mod tests {
         assert_eq!(refused(&copy).await, "held");
         assert!(copy.exists());
         d.lock().procs[0].state = St::Exited;
-        prune_dir(&d, &copy, &derived).await.unwrap();
+        drop(prune_dir(&d, &copy, &derived).await.unwrap());
         assert!(!copy.exists() && d.lock().procs.is_empty(), "the copy and its ended process go");
         assert!(
             !derived.join("App-of-the-copy").exists() && derived.join("App-elsewhere").exists(),

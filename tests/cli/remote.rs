@@ -32,7 +32,7 @@ fn pair(name: &str) -> (Daemon, Daemon) {
     assert!(ok, "B starts: {v}");
     until("A reads B's slots", || {
         let r = &status(&a)["builds"]["remote"];
-        r["error"].is_null() && r["cap"] == 1
+        r["error"].is_null() && r["cap"] == 1_i32
     });
     (a, b)
 }
@@ -60,7 +60,7 @@ fn a_run_without_a_slot_here_runs_on_the_remote_and_reports_back() {
     let (ended_ok, ended) = run(&["wait", "--until", "exited", "--timeout", "20000", "test-x"]);
     assert_eq!(
         (ended_ok, &ended["state"], &ended["code"]),
-        (true, &"exited".into(), &0.into()),
+        (true, &"exited".into(), &0_i32.into()),
         "{ended}"
     );
     let there = &b.collie("t:p0", &["history", "--all", "test-x"]).1["runs"][0];
@@ -86,10 +86,10 @@ fn a_run_without_a_slot_here_runs_on_the_remote_and_reports_back() {
     let (live_ok, live) = run(&["exec", "--name", "test-z", "--", "sleep", "60"]);
     assert!(live_ok && live["remote"]["id"].is_string(), "{live}");
     until("B runs test-z", || proc_of(&status(&b), "test-z")["state"] == "running");
-    until("A sees B's slot taken", || status(&a)["builds"]["remote"]["running"] == 1);
+    until("A sees B's slot taken", || status(&a)["builds"]["remote"]["running"] == 1_i32);
     assert!(run(&["stop", "test-z"]).0);
     until("B stopped test-z", || proc_of(&status(&b), "test-z").is_null());
-    until("A sees B's slot free", || status(&a)["builds"]["remote"]["running"] == 0);
+    until("A sees B's slot free", || status(&a)["builds"]["remote"]["running"] == 0_i32);
 
     // --local waits here although B is free; --remote goes there although a slot here is free.
     let (local_ok, local) = run(&["exec", "--local", "--name", "test-l", "--", "true"]);
@@ -123,7 +123,7 @@ fn an_offloaded_cargo_test_reports_its_tests_here_unless_kept_here() {
     let totals = &ended["tests"];
     assert_eq!(
         (&totals["passed"], &totals["failed"], &totals["skipped"]),
-        (&1.into(), &1.into(), &1.into()),
+        (&1_i32.into(), &1_i32.into(), &1_i32.into()),
         "{ended}"
     );
     let (tests_ok, tests) = run(&["tests", "cargo test"]);
@@ -143,7 +143,7 @@ fn a_queued_process_moves_to_the_remote_once_it_frees_up() {
     let run = |args: &[&str]| a.collie_in(&repo, args);
     let (ok, v) = b.collie_in(&b.0, &["exec", "--name", "busy", "--", "sleep", "60"]);
     assert!(ok, "{v}");
-    until("A sees B busy", || status(&a)["builds"]["remote"]["running"] == 1);
+    until("A sees B busy", || status(&a)["builds"]["remote"]["running"] == 1_i32);
     assert!(run(&["exec", "--name", "hold", "--", "sleep", "60"]).0);
     let (test_y_ok, test_y) = run(&[
         "exec",
@@ -223,7 +223,7 @@ fn a_run_the_remote_refuses_runs_here_with_the_reason() {
     assert!(proc_of(&status(&a), "test-r")["remote"].is_null());
     assert!(run(&["stop", "hold"]).0);
     let (ended_ok, ended) = run(&["wait", "--until", "exited", "--timeout", "15000", "test-r"]);
-    assert!(ended_ok && ended["code"] == 0 && ended["remote"].is_null(), "{ended}");
+    assert!(ended_ok && ended["code"] == 0_i32 && ended["remote"].is_null(), "{ended}");
     assert_eq!(std::fs::read_dir(&theirs).unwrap().count(), 1, "their dir is as it was");
 }
 

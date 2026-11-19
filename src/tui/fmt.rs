@@ -2,6 +2,7 @@ use crate::eco::Level;
 use ratatui_core::style::Style;
 use ratatui_core::text::{Line, Span};
 use serde_json::Value;
+use std::time::Duration;
 
 pub(super) fn text(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
@@ -9,11 +10,11 @@ pub(super) fn text(v: &Value) -> &str {
 
 /// A span of `ms` in its two largest units, rounded down: `42s`, `12m`, `3h5m`, `9d20h`.
 pub(crate) fn ago(ms: u64) -> String {
-    match ms / 1000 {
+    match Duration::from_millis(ms).as_secs() {
         s if s < 60 => format!("{s}s"),
-        s if s < 3600 => format!("{}m", s / 60),
-        s if s < 86_400 => format!("{}h{}m", s / 3600, s / 60 % 60),
-        s => format!("{}d{}h", s / 86_400, s / 3600 % 24),
+        s if s < 3600 => format!("{}m", s.div_euclid(60)),
+        s if s < 86_400 => format!("{}h{}m", s.div_euclid(3600), s.div_euclid(60) % 60),
+        s => format!("{}d{}h", s.div_euclid(86_400), s.div_euclid(3600) % 24),
     }
 }
 
@@ -23,8 +24,12 @@ pub(super) fn elide(path: &str, max: usize) -> String {
     if n <= max || max < 5 {
         return path.into();
     }
-    let head: String = path.chars().take((max - 1) / 3).collect();
-    let tail: String = path.chars().skip(n - (max - 1 - head.chars().count())).collect();
+    let room = max.saturating_sub(1);
+    let head: String = path.chars().take(room.div_euclid(3)).collect();
+    let tail: String = path
+        .chars()
+        .skip(n.saturating_sub(room.saturating_sub(head.chars().count())))
+        .collect();
     format!("{head}…{tail}")
 }
 
@@ -46,25 +51,29 @@ pub(super) fn utc_offset() -> i64 {
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
     let Ok(z) = out else { return 0 };
-    let (sign, digits) =
-        z.strip_prefix('-').map_or_else(|| (1, z.trim_start_matches('+')), |d| (-1, d));
+    let (sign, digits) = z
+        .strip_prefix('-')
+        .map_or_else(|| (1_i64, z.trim_start_matches('+')), |d| (-1, d));
     match (
         digits.get(..2).and_then(|h| h.parse::<i64>().ok()),
         digits.get(2..4).and_then(|m| m.parse::<i64>().ok()),
     ) {
-        (Some(h), Some(m)) => sign * (h * 3600 + m * 60),
+        (Some(h), Some(m)) => {
+            sign.saturating_mul(h.saturating_mul(3600).saturating_add(m.saturating_mul(60)))
+        }
         _ => 0,
     }
 }
 
 /// `ms` (Unix milliseconds) as local `HH:MM:SS.mmm`.
 pub(super) fn clock(ms: u64, offset: i64) -> String {
-    let day_ms = (ms.cast_signed() + offset * 1000).rem_euclid(86_400_000).cast_unsigned();
+    let local = ms.cast_signed().saturating_add(offset.saturating_mul(1000));
+    let day_ms = local.rem_euclid(86_400_000).cast_unsigned();
     format!(
         "{:02}:{:02}:{:02}.{:03}",
-        day_ms / 3_600_000,
-        day_ms / 60_000 % 60,
-        day_ms / 1000 % 60,
+        day_ms.div_euclid(3_600_000),
+        day_ms.div_euclid(60_000) % 60,
+        day_ms.div_euclid(1000) % 60,
         day_ms % 1000
     )
 }
@@ -96,18 +105,18 @@ pub(super) fn wrap(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
         return vec![line];
     }
     let (mut out, mut row) = (vec![], Line::default().style(line.style));
-    let mut used = 0;
+    let mut used = 0_usize;
     for span in line.spans {
         let mut chunk = String::new();
         for c in span.content.chars() {
             let w = Span::raw(&*c.encode_utf8(&mut [0; 4])).width();
-            if used > 0 && used + w > width {
+            if used > 0 && used.saturating_add(w) > width {
                 row.spans.push(Span::styled(std::mem::take(&mut chunk), span.style));
                 out.push(std::mem::replace(&mut row, Line::default().style(line.style)));
                 used = 0;
             }
             chunk.push(c);
-            used += w;
+            used = used.saturating_add(w);
         }
         row.spans.push(Span::styled(chunk, span.style));
     }

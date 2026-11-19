@@ -64,7 +64,8 @@ impl Ecosystem for XcodeDevice {
 /// (`2026-10-29 15:58:06.441197+0100 Demo_Dev[41709:12033783] …`); None for any other line.
 fn mirrored(line: &str) -> Option<usize> {
     let stamp = line.get(..31)?.as_bytes();
-    let digits = |r: std::ops::Range<usize>| stamp[r].iter().all(u8::is_ascii_digit);
+    let digits =
+        |r: std::ops::Range<usize>| stamp.get(r).is_some_and(|d| d.iter().all(u8::is_ascii_digit));
     let seps = [
         (4, b'-'),
         (7, b'-'),
@@ -74,9 +75,9 @@ fn mirrored(line: &str) -> Option<usize> {
         (19, b'.'),
     ]
     .iter()
-    .all(|&(i, c)| stamp[i] == c);
+    .all(|&(i, c)| stamp.get(i) == Some(&c));
     let ok = seps
-        && matches!(stamp[26], b'+' | b'-')
+        && matches!(stamp.get(26), Some(b'+' | b'-'))
         && [0..4, 5..7, 8..10, 11..13, 14..16, 17..19, 20..26, 27..31]
             .into_iter()
             .all(digits);
@@ -86,11 +87,12 @@ fn mirrored(line: &str) -> Option<usize> {
     // `<process>[<pid>:<tid>] `: the process name may hold spaces and brackets, so the first
     // `[digits:digits] `.
     line.get(32..)?.match_indices('[').find_map(|(i, _)| {
-        let r = line.get(32 + i + 1..)?;
+        let r = line.get(i.saturating_add(32 + 1)..)?;
         let (ids, _) = r.split_once("] ")?;
         let (pid, tid) = ids.split_once(':')?;
         let num = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-        (num(pid) && num(tid)).then_some(32 + i + 1 + ids.len() + 2)
+        (num(pid) && num(tid))
+            .then_some(i.saturating_add(32 + 1).saturating_add(ids.len()).saturating_add(2))
     })
 }
 
@@ -104,14 +106,14 @@ fn message_level(message: &str) -> Level {
     let mut m = message.trim_start();
     // Leading `[…]` groups, nested ones too (`[[FirebaseAnalytics]]`).
     while m.starts_with('[') {
-        let mut depth = 0;
+        let mut depth = 0_i32;
         let end = m.char_indices().find_map(|(i, c)| {
-            depth += match c {
-                '[' => 1,
-                ']' => -1,
-                _ => 0,
-            };
-            (depth == 0).then_some(i + 1)
+            depth = depth.saturating_add(match c {
+                '[' => 1_i32,
+                ']' => -1_i32,
+                _ => 0_i32,
+            });
+            (depth == 0_i32).then_some(i.saturating_add(1))
         });
         let Some(end) = end else { break };
         m = m.get(end..).unwrap_or_default().trim_start();
@@ -298,7 +300,7 @@ mod tests {
             "PRODUCT_BUNDLE_IDENTIFIER": "a.b"
         });
         let mut xb = Command::new("xcodebuild");
-        xb.env("DEVICECTL_CHILD_OS_ACTIVITY_MODE", "info");
+        _ = xb.env("DEVICECTL_CHILD_OS_ACTIVITY_MODE", "info");
         let env = |ctx: &Ctx| -> HashMap<String, String> {
             let cmd = Xcode::launch_script(&t, ctx, &settings, &xb);
             cmd.get_envs()

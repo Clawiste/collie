@@ -54,7 +54,7 @@ impl LogFile {
         };
         line.push(b'\n');
         if self.file.write_all(&line).is_ok() {
-            self.len += u64::try_from(line.len()).unwrap_or(u64::MAX);
+            self.len = self.len.saturating_add(u64::try_from(line.len()).unwrap_or(u64::MAX));
         }
         // The file is O_APPEND and other handles append too (a remote run's mirror): the end is
         // where this record ended.
@@ -88,17 +88,18 @@ impl Filter {
 pub(crate) fn read(path: &Path, offset: u64) -> Result<(Vec<Record>, u64)> {
     let mut f = File::open(path)?;
     let end = f.metadata()?.len();
-    f.seek(SeekFrom::Start(offset))?;
+    _ = f.seek(SeekFrom::Start(offset))?;
     let mut buf = vec![];
     // What the file held when opened: a concurrent appender can't keep the read going.
-    f.take(end.saturating_sub(offset)).read_to_end(&mut buf)?;
+    _ = f.take(end.saturating_sub(offset)).read_to_end(&mut buf)?;
     // A record being appended concurrently may be half-written; stop at the last newline.
-    let complete = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-    let recs = buf[..complete]
+    let complete = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i.saturating_add(1));
+    buf.truncate(complete);
+    let recs = buf
         .split(|&b| b == b'\n')
         .filter_map(|l| serde_json::from_slice(l).ok())
         .collect();
-    Ok((recs, offset + u64::try_from(complete).unwrap_or(u64::MAX)))
+    Ok((recs, offset.saturating_add(u64::try_from(complete).unwrap_or(u64::MAX))))
 }
 
 // ponytail: reads the whole file to take the tail; seek backwards if logs grow past a few MB
@@ -125,13 +126,13 @@ mod tests {
             level,
             line: line.into(),
         };
-        for i in 0..5 {
-            log.append(&rec(Level::Info, &format!("old {i}")));
+        for i in 0_i32..5_i32 {
+            _ = log.append(&rec(Level::Info, &format!("old {i}")));
         }
         let mark = cursor("p", log.len);
-        log.append(&rec(Level::Info, "new 0"));
-        log.append(&rec(Level::Warn, "new 1"));
-        log.append(&rec(Level::Error, "new 2"));
+        _ = log.append(&rec(Level::Info, "new 0"));
+        _ = log.append(&rec(Level::Warn, "new 1"));
+        _ = log.append(&rec(Level::Error, "new 2"));
 
         let (_, off) = parse_cursor(&mark).unwrap();
         let (recs, end) = read(&path, off).unwrap();

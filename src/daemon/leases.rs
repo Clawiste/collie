@@ -161,7 +161,7 @@ impl Leases {
         let groups: Vec<(u32, String)> = read("groups.json")
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        let next = all.iter().map(|l| l.id).max().unwrap_or(0) + 1;
+        let next = all.iter().map(|l| l.id).max().unwrap_or(0).saturating_add(1);
         let leases: Vec<Lease> =
             all.into_iter().filter(|l| !l.run && l.process.is_none()).collect();
         for u in devices.iter().filter(|u| {
@@ -243,8 +243,9 @@ impl Leases {
 
     /// Takes the next lease id; a simulator lease is granted under it once its device exists.
     pub(super) const fn reserve(&mut self) -> u64 {
-        self.next += 1;
-        self.next - 1
+        let id = self.next;
+        self.next = self.next.saturating_add(1);
+        id
     }
 
     /// Records `l`, from its `acquired_at`: on its `simulator` or `device` when given, else a port
@@ -258,7 +259,7 @@ impl Leases {
             "port"
         }
         .into();
-        l.expires_at = l.acquired_at + TTL_MS;
+        l.expires_at = l.acquired_at.saturating_add(TTL_MS);
         if let Some(s) = &l.simulator {
             self.devices.push(s.key());
         }
@@ -303,7 +304,7 @@ impl Leases {
         let Ask { holder, agent, preferred, device } = ask;
         let (tx, rx) = oneshot::channel();
         let id = self.next;
-        self.next += 1;
+        self.next = self.next.saturating_add(1);
         let resource = if device.is_some() { "device" } else { "port" }.into();
         self.queue.push(Waiter {
             id,
@@ -324,18 +325,18 @@ impl Leases {
 
     fn hand_to_waiters(&mut self, now: u64) {
         let mut i = 0;
-        while i < self.queue.len() {
+        while let Some(waiting) = self.queue.get(i) {
             // A build slot is `Slots`' to give (`build_dib`), never a port.
-            if self.queue[i].resource == "build" {
-                i += 1;
+            if waiting.resource == "build" {
+                i = i.saturating_add(1);
                 continue;
             }
-            let fits = match &self.queue[i].device {
-                Some(dev) => self.device_lease(&dev.udid).is_none().then_some(None),
-                None => self.pick(PORTS, self.queue[i].preferred, true).map(Some),
-            };
+            let fits = waiting.device.as_ref().map_or_else(
+                || self.pick(PORTS, waiting.preferred, true).map(Some),
+                |dev| self.device_lease(&dev.udid).is_none().then_some(None),
+            );
             let Some(port) = fits else {
-                i += 1;
+                i = i.saturating_add(1);
                 continue;
             };
             let mut w = self.queue.remove(i);
@@ -372,7 +373,8 @@ impl Leases {
         }
         for s in gone.iter().filter_map(|l| l.service.as_ref()) {
             if let Some(tx) = &self.remove_containers {
-                self.removing += usize::from(tx.send(s.container.clone()).is_ok());
+                self.removing =
+                    self.removing.saturating_add(usize::from(tx.send(s.container.clone()).is_ok()));
             }
         }
         gone
@@ -394,7 +396,7 @@ impl Leases {
 
     pub(super) fn renew(&mut self, id: u64, now: u64) -> Option<Lease> {
         let l = self.held.iter_mut().find(|l| l.id == id)?;
-        l.expires_at = now + TTL_MS;
+        l.expires_at = now.saturating_add(TTL_MS);
         let l = l.clone();
         self.save();
         Some(l)
@@ -428,7 +430,7 @@ pub(super) async fn drop_leases(d: &D, f: impl FnOnce(&mut Leases) -> Vec<Lease>
     }
     if !gone.is_empty() {
         let ids: Vec<u64> = gone.iter().map(|l| l.id).collect();
-        stop_where(d, |p| p.leases.iter().any(|id| ids.contains(id))).await;
+        drop(stop_where(d, |p| p.leases.iter().any(|id| ids.contains(id))).await);
         d.changed();
     }
     gone
@@ -557,7 +559,7 @@ pub(super) async fn acquire(d: &D, p: &Value, holder: &str) -> Result<Value> {
 pub(super) async fn expire_leases(d: D) -> ! {
     loop {
         sleep(Duration::from_secs(1)).await;
-        drop_leases(&d, |ls| ls.expire(now_ms())).await;
+        drop(drop_leases(&d, |ls| ls.expire(now_ms())).await);
     }
 }
 
@@ -616,7 +618,7 @@ mod tests {
             0,
         );
         assert_eq!(ls.queue.len(), 1);
-        ls.release(a.id, 0);
+        drop(ls.release(a.id, 0));
         let got = rx.try_recv().unwrap();
         assert_eq!((got.holder.as_str(), got.port), ("w1:p3", a.port));
         assert!(ls.queue.is_empty());
@@ -644,7 +646,7 @@ mod tests {
     #[test]
     fn ttl_expiry_releases() {
         let mut ls = Leases::default();
-        ls.acquire(Ask { holder: "w1:p1", ..Default::default() }, false, 0).unwrap();
+        drop(ls.acquire(Ask { holder: "w1:p1", ..Default::default() }, false, 0).unwrap());
         assert!(ls.expire(TTL_MS - 1).is_empty());
         assert_eq!(ls.expire(TTL_MS).len(), 1);
         assert!(ls.held.is_empty());
@@ -678,7 +680,7 @@ mod tests {
             tx: None,
         };
         ls.queue.push(w);
-        ls.release(a.id, 0);
+        drop(ls.release(a.id, 0));
         assert!(ls.held.is_empty(), "{:?}", ls.held);
         assert_eq!(ls.queue.len(), 1, "it waits for a build slot still");
     }
@@ -686,13 +688,13 @@ mod tests {
     #[test]
     fn pane_closed_releases_that_holders_leases() {
         let mut ls = Leases::default();
-        ls.acquire(Ask { holder: "w1:p1", ..Default::default() }, false, 0).unwrap();
-        ls.acquire(Ask { holder: "w1:p2", ..Default::default() }, false, 0).unwrap();
+        drop(ls.acquire(Ask { holder: "w1:p1", ..Default::default() }, false, 0).unwrap());
+        drop(ls.acquire(Ask { holder: "w1:p2", ..Default::default() }, false, 0).unwrap());
         let frame = json!({
             "data": {"pane_id": "w1:p2", "type": "pane_closed", "workspace_id": "w1"},
             "event": "pane_closed"
         });
-        ls.release_holder(closed_pane(&frame).unwrap(), 0);
+        drop(ls.release_holder(closed_pane(&frame).unwrap(), 0));
         assert_eq!(ls.held.iter().map(|l| l.holder.as_str()).collect::<Vec<_>>(), ["w1:p1"]);
     }
 
@@ -832,14 +834,14 @@ mod tests {
             ),
             (Some("device"), true)
         );
-        ls.release(a.id, 0);
+        drop(ls.release(a.id, 0));
         let got = rx2.try_recv().unwrap();
         assert_eq!(
             (got.holder.as_str(), got.device.as_ref().map(|s| s.name.as_str())),
             ("w1:p2", Some("Test iPhone"))
         );
         assert!(rx3.try_recv().is_err(), "FIFO: the second waiter still waits");
-        ls.release_holder("w1:p2", 0);
+        drop(ls.release_holder("w1:p2", 0));
         assert_eq!(rx3.try_recv().unwrap().holder, "w1:p3");
         assert!(rx.try_recv().is_err(), "a physical device is never retired");
         assert!(ls.devices.is_empty(), "nor recorded as a created simulator");
@@ -879,7 +881,7 @@ mod tests {
             format!("[{kept}]"),
             "a free-standing device lease round-trips"
         );
-        rx.try_recv().unwrap_err();
+        _ = rx.try_recv().unwrap_err();
         assert!(!ls.retiring());
     }
 }

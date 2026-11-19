@@ -1,5 +1,5 @@
 use super::methods::send;
-use super::{D, Proc, coded, newest, now_ms, toplevel};
+use super::{At as _, D, Proc, coded, newest, now_ms, toplevel};
 use crate::logs::{self, Filter, Record};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
@@ -45,7 +45,7 @@ fn prune(dir: &Path, logs: &Path, keep: &HashSet<String>) {
         }
         let since = r["since"].as_u64().unwrap_or_default();
         if newest.get(&key).is_none_or(|(s, _)| since >= *s) {
-            newest.insert(key, (since, r["id"].as_str().unwrap_or_default()));
+            _ = newest.insert(key, (since, r["id"].as_str().unwrap_or_default()));
         }
     }
     let spared: HashSet<&str> = keep
@@ -72,7 +72,7 @@ fn prune(dir: &Path, logs: &Path, keep: &HashSet<String>) {
         }
         let old = SystemTime::now().duration_since(*modified).is_ok_and(|age| age > LOG_AGE);
         if (old || total > LOG_BYTES) && std::fs::remove_file(path).is_ok() {
-            total -= len;
+            total = total.saturating_sub(*len);
         }
     }
     // A run's test results and problems go with its log; a result bundle outlives its run only when
@@ -118,7 +118,7 @@ pub(super) fn prune_soon(d: &D) {
         st.procs.iter().filter(|p| !p.ended()).map(|p| p.id.clone()).collect()
     };
     let (dir, logs) = (d.dir.clone(), d.logs.clone());
-    std::thread::spawn(move || prune(&dir, &logs, &keep));
+    drop(std::thread::spawn(move || prune(&dir, &logs, &keep)));
 }
 
 /// Appends the ended `p` to `history.jsonl`.
@@ -143,7 +143,7 @@ pub(super) fn records(log: &Path, id: &str) -> Vec<(String, Record)> {
         if let Ok(r) = serde_json::from_slice::<Record>(l) {
             recs.push((logs::cursor(id, off), r));
         }
-        off += u64::try_from(l.len()).unwrap_or(u64::MAX) + 1;
+        off = off.saturating_add(u64::try_from(l.len()).unwrap_or(u64::MAX)).saturating_add(1);
     }
     recs
 }
@@ -196,7 +196,7 @@ pub(super) fn read_logs(
         recs.retain(|r| filter.keep(r));
         let mut v = json!({"records": recs, "cursor": logs::cursor(&id, end)});
         if let Some(latest) = newer_run(d, &id) {
-            v["stale"] = json!({"process": id, "latest": latest});
+            *v.at_mut("stale") = json!({"process": id, "latest": latest});
         }
         return Ok(v);
     }
@@ -217,8 +217,9 @@ pub(super) fn read_logs(
                 let Some(r) = run else {
                     return Err(e);
                 };
-                let id = r["id"].as_str().unwrap_or_default().to_owned();
-                ended = Some(json!({"id": id, "state": r["state"], "ended_at": r["ended_at"]}));
+                let id = r.at("id").as_str().unwrap_or_default().to_owned();
+                ended =
+                    Some(json!({"id": id, "state": r.at("state"), "ended_at": r.at("ended_at")}));
                 id
             }
         },
@@ -238,7 +239,7 @@ pub(super) fn read_logs(
     };
     let mut v = json!({"records": recs, "cursor": logs::cursor(&id, end)});
     if let Some(run) = ended {
-        v["ended_run"] = run;
+        *v.at_mut("ended_run") = run;
     }
     Ok(v)
 }
@@ -261,8 +262,8 @@ fn newer_run(d: &D, id: &str) -> Option<String> {
             let _g = HISTORY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             read_history(&d.dir)
         };
-        let r = runs.into_iter().find(|r| r["id"] == id)?;
-        (r["target"].as_str()?.to_owned(), PathBuf::from(r["dir"].as_str()?))
+        let r = runs.into_iter().find(|r| r.at("id") == id)?;
+        (r.at("target").as_str()?.to_owned(), PathBuf::from(r.at("dir").as_str()?))
     };
     let st = d.lock();
     let latest = st.procs.iter().rfind(|p| p.t.name == name && p.t.dir == dir)?.id.clone();

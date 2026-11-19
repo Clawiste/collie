@@ -88,8 +88,8 @@ pub(super) fn xcode_progress<'line>(
         return Some(line.into());
     };
     let p = p.get_or_insert_with(new);
-    (p.done, p.step) = (p.done + 1, true);
-    p.seen.insert(target.into());
+    (p.done, p.step) = (p.done.saturating_add(1), true);
+    _ = p.seen.insert(target.into());
     if let Some(t) = &mut p.targets {
         t.started = u64::try_from(p.seen.len()).unwrap_or(u64::MAX);
     }
@@ -194,11 +194,11 @@ mod tests {
         let fails = by("SumTests/SumXCTests/testFails()");
         assert_eq!(
             (&fails["status"], &fails["failure"]["line"], &fails["failure"]["cursor"]),
-            (&"failed".into(), &6.into(), &"p@1".into())
+            (&"failed".into(), &6_i32.into(), &"p@1".into())
         );
         assert!(
             fails["failure"]["file"].as_str().unwrap().ends_with("T.swift")
-                && fails["duration_ms"] == 101
+                && fails["duration_ms"] == 101_i32
         );
         assert_eq!(
             by("SumTests/Outer/failsHere()")["failure"]["cursor"],

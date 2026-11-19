@@ -1,4 +1,4 @@
-use crate::daemon::{Coded, state_dir};
+use crate::daemon::{At as _, Coded, state_dir, worktree};
 use crate::eco::{Level, Source, Target};
 use crate::logs::Record;
 use crate::{request_with, send_with};
@@ -325,7 +325,7 @@ struct App {
 /// `start` as in `request_with`.
 fn targets_event(start: bool) -> Value {
     match request_with("targets", json!({}), start) {
-        Ok(v) => json!({"event": "targets", "data": v["targets"], "msg": ""}),
+        Ok(v) => json!({"event": "targets", "data": v.at("targets"), "msg": ""}),
         Err(e) => {
             let fix = if e.downcast_ref::<Coded>().is_some_and(|c| c.0 == "bad_config") {
                 " (fix it; the pane picks it up)"
@@ -338,15 +338,7 @@ fn targets_event(start: bool) -> Value {
 }
 
 pub(crate) fn run() -> Result<()> {
-    let cwd = std::env::current_dir()?;
-    let top = std::process::Command::new("git")
-        .args(["rev-parse", "--show-toplevel"])
-        .current_dir(&cwd)
-        .output();
-    let root = match top {
-        Ok(o) if o.status.success() => PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()),
-        _ => cwd,
-    };
+    let root = worktree(&std::env::current_dir()?);
     // Resolved once, as process dirs are in `section`: a cwd reached through a symlink must still
     // match.
     let root = std::fs::canonicalize(&root).unwrap_or(root);
@@ -358,8 +350,8 @@ pub(crate) fn run() -> Result<()> {
     // Targets come and go without the daemon hearing of it: an Xcode project has none until its
     // workspace exists (a new worktree, before `tuist generate`), a scheme is added, collie.toml is
     // fixed or broken.
-    std::thread::spawn(move || poll_targets(&poll_tx));
-    std::thread::spawn(move || {
+    drop(std::thread::spawn(move || poll_targets(&poll_tx)));
+    drop(std::thread::spawn(move || {
         let mut events = Some(events);
         loop {
             for frame in events.take().into_iter().flatten().map_while(Result::ok) {
@@ -381,7 +373,7 @@ pub(crate) fn run() -> Result<()> {
                 return;
             }
         }
-    });
+    }));
     let mut app = App::new(app_tx, root);
     (app.meta, app.sidebar) = load_ui(&state_dir().join("tui.json"));
     if !app.sidebar {
@@ -397,13 +389,14 @@ pub(crate) fn run() -> Result<()> {
             // handling every one let a busy daemon queue them faster than the pane got through
             // them, at full CPU and ever more memory.
             let frames: Vec<Value> = rx.try_iter().collect();
-            let newest = frames.iter().rposition(|f| f["event"] == "status");
-            let lagged = frames.iter().any(|f| f["event"] == "status" && f["lagged"] == true);
-            let redraw = frames.iter().any(|f| f["event"] == "redraw");
+            let newest = frames.iter().rposition(|f| f.at("event") == "status");
+            let lagged = frames.iter().any(|f| f.at("event") == "status" && f.at("lagged") == true);
+            let redraw = frames.iter().any(|f| f.at("event") == "redraw");
             // A process that came and went within the batch is in none but a skipped frame:
             // `on_event` must still reload history for it.
             let ids = |f: &Value| {
-                f["data"]["processes"]
+                f.at("data")
+                    .at("processes")
                     .as_array()
                     .into_iter()
                     .flatten()
@@ -411,23 +404,23 @@ pub(crate) fn run() -> Result<()> {
                     .collect::<Vec<_>>()
             };
             let dropped = newest.is_some_and(|n| {
-                let last = ids(&frames[n]);
+                let last = frames.get(n).map(ids).unwrap_or_default();
                 frames
                     .iter()
-                    .filter(|f| f["event"] == "status")
+                    .filter(|f| f.at("event") == "status")
                     .flat_map(ids)
                     .any(|id| !last.contains(&id))
             });
             let before = std::mem::take(&mut app.msg);
             for (i, mut frame) in frames.into_iter().enumerate() {
-                if frame["event"] == "status" && Some(i) != newest {
+                if frame.at("event") == "status" && Some(i) != newest {
                     continue;
                 }
                 if Some(i) == newest && lagged {
-                    frame["lagged"] = true.into();
+                    *frame.at_mut("lagged") = true.into();
                 }
                 if Some(i) == newest && dropped {
-                    frame["dropped"] = true.into();
+                    *frame.at_mut("dropped") = true.into();
                 }
                 app.on_event(&frame);
             }
@@ -435,7 +428,7 @@ pub(crate) fn run() -> Result<()> {
             if redraw {
                 term.clear()?;
             }
-            term.draw(|f| app.draw(f))?;
+            _ = term.draw(|f| app.draw(f))?;
             if !event::poll(Duration::from_millis(100))? {
                 continue;
             }
@@ -443,7 +436,11 @@ pub(crate) fn run() -> Result<()> {
             match event::read()? {
                 Event::Key(k) if k.kind == KeyEventKind::Press && !app.key(k.code) => return Ok(()),
                 Event::Mouse(m) => app.mouse(m),
-                _ => {}
+                Event::Key(_)
+                | Event::FocusGained
+                | Event::FocusLost
+                | Event::Paste(_)
+                | Event::Resize(..) => {}
             }
             app.settle_msg(said);
         }
@@ -481,7 +478,7 @@ fn poll_targets(tx: &mpsc::Sender<Value>) {
         std::thread::sleep(Duration::from_secs(2));
         // Without `sims`, which would rerun simctl on every ask.
         let now = match request_with("targets", json!({"sims": false}), false) {
-            Ok(v) => Some(v["targets"].clone()),
+            Ok(v) => Some(v.at("targets").clone()),
             Err(e) if e.downcast_ref::<Coded>().is_some() => Some(format!("{e:#}").into()),
             Err(_) => None,
         };
@@ -511,8 +508,8 @@ fn load_ui(path: &Path) -> (Meta, bool) {
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .unwrap_or_default();
     (
-        serde_json::from_value(v["meta"].clone()).unwrap_or_default(),
-        v["sidebar"].as_bool().unwrap_or(true),
+        serde_json::from_value(v.at("meta").clone()).unwrap_or_default(),
+        v.at("sidebar").as_bool().unwrap_or(true),
     )
 }
 
@@ -595,7 +592,7 @@ mod tests {
         drop(std::fs::remove_dir_all(path.parent().unwrap()));
         assert!(load_ui(&path).1, "shown without a file");
         let mut with_pid = Meta::default();
-        with_pid.shown.insert(Col::Pid);
+        _ = with_pid.shown.insert(Col::Pid);
         save_ui(&path, &with_pid, false).unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
@@ -603,7 +600,7 @@ mod tests {
         );
         let (mut meta, sidebar) = load_ui(&path);
         assert!(meta.shown.contains(&Col::Pid) && !sidebar);
-        meta.shown.remove(&Col::Time);
+        _ = meta.shown.remove(&Col::Time);
         save_ui(&path, &meta, sidebar).unwrap();
         let (resaved_meta, resaved_sidebar) = load_ui(&path);
         assert_eq!(

@@ -1,5 +1,6 @@
 use super::classify::heuristic;
 use super::{Ctx, Ecosystem, Level, Resource, Source, Target, Task, port_need};
+use crate::daemon::At as _;
 use crate::logs::Record;
 use anyhow::Result;
 use serde_json::Value;
@@ -19,7 +20,8 @@ impl Ecosystem for Node {
         };
         let pkg: Value =
             serde_json::from_str(&std::fs::read_to_string(root.join("package.json"))?)?;
-        Ok(pkg["scripts"]
+        Ok(pkg
+            .at("scripts")
             .as_object()
             .into_iter()
             .flatten()
@@ -33,7 +35,7 @@ impl Ecosystem for Node {
                     "script"
                 }
                 .into(),
-                package: pkg["name"].as_str().map(Into::into),
+                package: pkg.at("name").as_str().map(Into::into),
                 needs_port: name == "dev" || name == "start",
                 port: None,
                 cargo_target_dir: None,
@@ -68,11 +70,11 @@ impl Ecosystem for Node {
             .find_map(|d| locks.iter().find(|(f, _)| d.join(f).exists()))
             .map_or("npm", |(_, pm)| pm);
         let mut cmd = Command::new(pm);
-        cmd.args(["run", &t.name]).current_dir(&t.dir);
+        _ = cmd.args(["run", &t.name]).current_dir(&t.dir);
         if pm == "npm" {
             // So run args reach the script: npm takes `--fix` after the script name as its own
             // config.
-            cmd.arg("--");
+            _ = cmd.arg("--");
         }
         cmd
     }
@@ -109,7 +111,7 @@ mod tests {
                 .all(|other| other.kind == "script")
         );
         let (recs, code) = classified(&Node, Node.run(t, &Ctx::default()));
-        assert_eq!(code, Some(1));
+        assert_eq!(code, Some(1_i32));
         assert!(recs.contains(&(Level::Error, "not ok 2 - fails".into())), "{recs:#?}");
     }
 

@@ -1,6 +1,6 @@
 use super::methods::send;
 use super::remote_copy::{safe_dir, sync};
-use super::{Coded, D, Proc, VERSION, coded, home, now_ms, worktree};
+use super::{At as _, Coded, D, Proc, VERSION, coded, home, now_ms, worktree};
 use crate::builds;
 use crate::eco::Target;
 use anyhow::{Context as _, Result, bail, ensure};
@@ -107,20 +107,18 @@ fn forward_request(
 ) -> Value {
     let env: HashMap<String, String> = serde_json::from_value(p["env"].clone()).unwrap_or_default();
     let mut q = p.clone();
-    (q["holder"], q["env"], q["offload"]) = (
-        format!("{holder}@{}", hostname()).into(),
-        json!(forward_env(&env, home, prefixes)),
-        "never".into(),
-    );
+    *q.at_mut("holder") = format!("{holder}@{}", hostname()).into();
+    *q.at_mut("env") = json!(forward_env(&env, home, prefixes));
+    *q.at_mut("offload") = "never".into();
     for k in ["device", "runtime", "slim"].into_iter().filter(|_| choice.is_object()) {
-        if q[k].is_null() {
-            q[k] = choice[k].clone();
+        if q.at(k).is_null() {
+            *q.at_mut(k) = choice[k].clone();
         }
     }
     let method = if t.kind.as_str() == "exec" {
         "exec"
     } else {
-        q["target"] = t.name.clone().into();
+        *q.at_mut("target") = t.name.clone().into();
         "run"
     };
     json!({"method": method, "params": q})
@@ -157,10 +155,10 @@ pub(super) fn map_paths(
             .find(|(from, _)| starts && rest.starts_with(from.as_str()) && ends(from))
         {
             out.push_str(to);
-            i += from.len();
+            i = i.saturating_add(from.len());
         } else {
             out.push(c);
-            i += c.len_utf8();
+            i = i.saturating_add(c.len_utf8());
         }
     }
     out
@@ -191,7 +189,7 @@ pub(super) async fn remote_call(
             .await
             .map_err(|e| coded("unreachable", format!("connecting to {}: {e}", sock.display())))?;
         let (r, mut w) = s.into_split();
-        send(&mut w, &json!({"id": 1, "method": method, "params": params})).await?;
+        send(&mut w, &json!({"id": 1_i32, "method": method, "params": params})).await?;
         let line = BufReader::new(r)
             .lines()
             .next_line()
@@ -217,7 +215,8 @@ pub(super) async fn remote_call(
 async fn remote_procs(sock: &Path, name: &str, dir: &str, holder: &str) -> Result<Vec<String>> {
     let v = remote_call(sock, "status", &json!({}), Duration::from_secs(5)).await?;
     let ours = |p: &&Value| p["target"] == name && p["dir"] == dir && p["holder"] == holder;
-    Ok(v["result"]["processes"]
+    Ok(v.at("result")
+        .at("processes")
         .as_array()
         .into_iter()
         .flatten()
@@ -287,7 +286,7 @@ pub(super) fn offload_plan(
     let prefixes: Vec<&str> = r.paths.keys().map(String::as_str).collect();
     let mut forward = forward_request(t, p, holder, choice, &home(), &prefixes);
     if build_only {
-        forward["method"] = "build".into();
+        *forward.at_mut("method") = "build".into();
     }
     let (st, now, name) = (d.lock(), now_ms(), r.name().to_owned());
     let why = || {
@@ -382,12 +381,15 @@ pub(super) async fn start_remote(d: &D, id: &str) -> Result<String> {
     let before = remote_procs(&sock, &name, &cwd, &at).await?;
     let answer = remote_call(
         &sock,
-        req["method"].as_str().unwrap_or_default(),
-        &req["params"],
+        req.at("method").as_str().unwrap_or_default(),
+        req.at("params"),
         FORWARD_LIMIT,
     )
     .await;
-    let said = answer.as_ref().ok().and_then(|v| v["result"]["id"].as_str().map(String::from));
+    let said = answer
+        .as_ref()
+        .ok()
+        .and_then(|v| v.at("result").at("id").as_str().map(String::from));
     let rid = match (said, answer) {
         (Some(rid), _) => rid,
         // Refused there: it never started.
@@ -667,7 +669,7 @@ mod tests {
             tokio::spawn(async move { Slot::take(&dd, id).await.map(|s| s.1.clone()) })
         };
         let settle = async || {
-            for _ in 0..20 {
+            for _ in 0_i32..20_i32 {
                 tokio::task::yield_now().await;
             }
         };

@@ -1,7 +1,7 @@
 use super::fmt::{ago, secs, text, text_form};
 use super::sidebar::badge;
 use super::{Act, App, Focus, TreeRow};
-use crate::daemon::now_ms;
+use crate::daemon::{At as _, now_ms};
 use crate::request;
 use ratatui_core::layout::Rect;
 use ratatui_core::style::{Style, Stylize as _};
@@ -16,14 +16,16 @@ impl App {
     /// Whether the log area shows the report: for a test run, `t`'s choice, else whether it ended
     /// with failures.
     pub(super) fn report_on(&self) -> bool {
-        let Some(p) = self.shown().filter(|p| p["kind"] == "test" || !p["tests"].is_null()) else {
+        let Some(p) = self.shown().filter(|p| p.at("kind") == "test" || !p.at("tests").is_null())
+        else {
             return false;
         };
-        if self.logs_for.as_deref() == p["id"].as_str() {
+        if self.logs_for.as_deref() == p.at("id").as_str() {
             return false;
         }
         self.report.unwrap_or_else(|| {
-            !p["ended_at"].is_null() && p["tests"]["failed"].as_u64().unwrap_or_default() > 0
+            !p.at("ended_at").is_null()
+                && p.at("tests").at("failed").as_u64().unwrap_or_default() > 0
         })
     }
 
@@ -75,7 +77,7 @@ impl App {
             }
             let v = request("tests", json!({"target": t.name, "cwd": dir})).unwrap_or_default();
             self.open.extend(failing_groups(&t.name, &v));
-            self.results.insert(t.name.clone(), (newest, v));
+            drop(self.results.insert(t.name.clone(), (newest, v)));
         }
     }
 
@@ -133,14 +135,14 @@ impl App {
             );
             return;
         }
-        self.test_sel = self.test_sel.min(rows.len() - 1);
+        self.test_sel = self.test_sel.min(rows.len().saturating_sub(1));
         let (h, w) = (usize::from(inner.height), usize::from(inner.width));
-        let first = (self.test_sel + 1).saturating_sub(h);
+        let first = self.test_sel.saturating_add(1).saturating_sub(h);
         let focused = self.focus == Focus::Tests;
         let mut dim = false;
         for (k, row) in rows.iter().enumerate() {
             let status = self.test_status(row, &mut dim);
-            if k < first || k >= first + h {
+            if k < first || k >= first.saturating_add(h) {
                 continue;
             }
             let arrow = match (&row.item, self.open.contains(&row.key)) {
@@ -162,7 +164,9 @@ impl App {
             };
             let lead = format!("{indent}{slot}{arrow}");
             // ponytail: cuts a long name at its end, not its middle.
-            let room = w.saturating_sub(lead.chars().count() + status.width() + 1);
+            let room = w.saturating_sub(
+                lead.chars().count().saturating_add(status.width()).saturating_add(1),
+            );
             let label: String = if row.label.chars().count() > room {
                 row.label.chars().take(room.saturating_sub(1)).chain(['…']).collect()
             } else {
@@ -170,7 +174,9 @@ impl App {
             };
             let r = Rect::new(
                 inner.x,
-                inner.y + u16::try_from(k - first).unwrap_or(u16::MAX),
+                inner
+                    .y
+                    .saturating_add(u16::try_from(k.saturating_sub(first)).unwrap_or(u16::MAX)),
                 inner.width,
                 1,
             );
@@ -189,7 +195,7 @@ impl App {
             if !slot.is_empty() {
                 self.hits.push((
                     Rect {
-                        x: r.x + u16::try_from(indent.len()).unwrap_or(u16::MAX),
+                        x: r.x.saturating_add(u16::try_from(indent.len()).unwrap_or(u16::MAX)),
                         width: 1,
                         ..r
                     },
@@ -250,20 +256,20 @@ impl App {
         };
         let focused = self.focus == Focus::Logs;
         let block = Block::bordered()
-            .title(format!("{} report", text(&p["target"])))
+            .title(format!("{} report", text(p.at("target"))))
             .border_style(if focused { Style::new().cyan() } else { Style::new() });
         let inner = block.inner(area);
         f.render_widget(block, area);
         self.page = usize::from(inner.height);
-        let (id, tests, now) = (text(&p["id"]).to_owned(), &p["tests"], now_ms());
+        let (id, tests, now) = (text(p.at("id")).to_owned(), p.at("tests"), now_ms());
         let n = |k: &str| tests[k].as_u64().unwrap_or_default();
-        let since = p["since"].as_u64().unwrap_or(now);
+        let since = p.at("since").as_u64().unwrap_or(now);
         let mut rows: Vec<(Line<'static>, Option<Act>)> = vec![];
-        rows.push(match p["ended_at"].as_u64() {
+        rows.push(match p.at("ended_at").as_u64() {
             None => (
                 format!(
                     "⟳ {} done · {} failed so far · {}",
-                    n("passed") + n("failed"),
+                    n("passed").saturating_add(n("failed")),
                     n("failed"),
                     ago(now.saturating_sub(since))
                 )
@@ -271,7 +277,7 @@ impl App {
                 .into(),
                 None,
             ),
-            Some(_) if p["stage"] == "unbuilt" => (
+            Some(_) if p.at("stage") == "unbuilt" => (
                 Line::from("build failed — enter for its errors").red(),
                 Some(Act::Failure(id.clone(), None)),
             ),
@@ -320,11 +326,13 @@ impl App {
             }
         }
         let height = usize::from(inner.height);
-        let first = (at + 1).saturating_sub(height);
+        let first = at.saturating_add(1).saturating_sub(height);
         for (k, (line, act)) in rows.into_iter().enumerate().skip(first).take(height) {
             let r = Rect::new(
                 inner.x,
-                inner.y + u16::try_from(k - first).unwrap_or(u16::MAX),
+                inner
+                    .y
+                    .saturating_add(u16::try_from(k.saturating_sub(first)).unwrap_or(u16::MAX)),
                 inner.width,
                 1,
             );
@@ -353,7 +361,7 @@ impl App {
             let took =
                 t["duration_ms"].as_u64().map_or(String::new(), |ms| format!("  {}", secs(ms)));
             if i == self.report_sel {
-                at = rows.len() + 1;
+                at = rows.len().saturating_add(1);
             }
             let name = Line::from(vec![
                 format!("✗ {}", text_form(text(&t["name"]))).red(),
@@ -399,7 +407,9 @@ fn failing_groups(target: &str, v: &Value) -> Vec<String> {
     for t in v["tests"].as_array().into_iter().flatten().filter(|t| t["status"] == "failed") {
         let p = path_of(t);
         keys.push(target.to_owned());
-        keys.extend((1..p.len()).map(|k| format!("{target}\t{}", p[..k].join(sep))));
+        keys.extend(
+            (1..p.len()).map(|k| format!("{target}\t{}", p.get(..k).unwrap_or_default().join(sep))),
+        );
     }
     keys
 }
@@ -455,7 +465,7 @@ fn level(tree: &Tree<'_>, tests: &[&Value], at: usize, depth: usize, rows: &mut 
             .iter()
             .copied()
             .filter(|t| path_of(t).get(at) == Some(&name))
-            .partition(|t| path_of(t).len() == at + 1);
+            .partition(|t| path_of(t).len() == at.saturating_add(1));
         for t in leaves {
             let failed = usize::from(t["status"] == "failed");
             let label = text_form(t["name"].as_str().unwrap_or(name));
@@ -472,24 +482,24 @@ fn level(tree: &Tree<'_>, tests: &[&Value], at: usize, depth: usize, rows: &mut 
         let failed = ms.iter().filter(|t| t["status"] == "failed").count();
         let p = path_of(first);
         let mut end = at;
-        while ms
-            .iter()
-            .all(|t| path_of(t).len() > end + 2 && path_of(t)[end + 1] == p[end + 1])
-        {
-            end += 1;
+        while ms.iter().all(|t| {
+            let next = end.saturating_add(1);
+            path_of(t).len() > end.saturating_add(2) && path_of(t).get(next) == p.get(next)
+        }) {
+            end = end.saturating_add(1);
         }
-        let key = format!("{target}\t{}", p[..=end].join(sep));
+        let key = format!("{target}\t{}", p.get(..=end).unwrap_or_default().join(sep));
         let open_now = open.contains(&key);
         rows.push(TreeRow {
             depth,
             key,
-            label: p[at..=end].join(sep),
+            label: p.get(at..=end).unwrap_or_default().join(sep),
             item: None,
             failed,
             total: ms.len(),
         });
         if open_now {
-            level(tree, &ms, end + 1, depth + 1, rows);
+            level(tree, &ms, end.saturating_add(1), depth.saturating_add(1), rows);
         }
     }
 }
@@ -558,7 +568,7 @@ mod tests {
         // What `r` and marks run: a test's id, a group's path with a trailing `sep`, nothing for
         // the target.
         let mut app = App::new(mpsc::channel().0, "/w".into());
-        app.results.insert("t".into(), ("r1".into(), nested.clone()));
+        drop(app.results.insert("t".into(), ("r1".into(), nested.clone())));
         let ids: Vec<_> = tree("t", &nested, &nested_open).iter().map(|r| app.row_id(r)).collect();
         assert_eq!(
             ids,

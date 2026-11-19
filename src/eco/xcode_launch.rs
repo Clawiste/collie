@@ -48,33 +48,35 @@ impl Xcode {
         let mut cmd = Command::new("sh");
         let bundle = get("PRODUCT_BUNDLE_IDENTIFIER");
         if let Some(udid) = &ctx.device {
-            cmd.args(["-c", LAUNCH_DEVICE, "sh", udid, &app, &bundle]).current_dir(&t.dir);
+            _ = cmd.args(["-c", LAUNCH_DEVICE, "sh", udid, &app, &bundle]).current_dir(&t.dir);
         } else {
             let udid = ctx.simulator.clone().unwrap_or_default();
             let head = if ctx.head { "1" } else { "0" };
-            cmd.args([
-                "-c",
-                LAUNCH,
-                "sh",
-                &udid,
-                &app,
-                &bundle,
-                &get("EXECUTABLE_NAME"),
-                head,
-            ])
-            .current_dir(&t.dir);
+            _ = cmd
+                .args([
+                    "-c",
+                    LAUNCH,
+                    "sh",
+                    &udid,
+                    &app,
+                    &bundle,
+                    &get("EXECUTABLE_NAME"),
+                    head,
+                ])
+                .current_dir(&t.dir);
         }
         for (k, v) in xb.get_envs() {
             if let Some(v) = v {
-                cmd.env(k, v);
+                _ = cmd.env(k, v);
             }
         }
         if ctx.device.is_some() {
             // A device has no `log stream` for collie to follow: this has the app mirror its
             // `Logger` output to stderr, which `--console` bridges, debug level included (DT_MODE
             // alone mirrors info and up). Set here so it beats the caller's env.
-            cmd.env("DEVICECTL_CHILD_OS_ACTIVITY_DT_MODE", "enable");
-            cmd.env("DEVICECTL_CHILD_OS_ACTIVITY_MODE", "debug");
+            _ = cmd
+                .env("DEVICECTL_CHILD_OS_ACTIVITY_DT_MODE", "enable")
+                .env("DEVICECTL_CHILD_OS_ACTIVITY_MODE", "debug");
         }
         cmd
     }

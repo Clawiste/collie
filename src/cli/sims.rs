@@ -1,4 +1,5 @@
 use super::print;
+use crate::daemon::At as _;
 use crate::{SimsCmd, request};
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -34,7 +35,7 @@ pub(crate) fn cmd_sims(json: bool, cmd: Option<&SimsCmd>) -> Result<()> {
                 println!("{v}");
                 return Ok(());
             }
-            for rt in v["runtimes"].as_array().into_iter().flatten() {
+            for rt in v.at("runtimes").as_array().into_iter().flatten() {
                 let devices: Vec<_> = rt["devices"]
                     .as_array()
                     .into_iter()
@@ -44,7 +45,7 @@ pub(crate) fn cmd_sims(json: bool, cmd: Option<&SimsCmd>) -> Result<()> {
                 println!("{}: {}", rt["name"].as_str().unwrap_or_default(), devices.join(", "));
             }
             let s = |field: &Value| field.as_str().unwrap_or_default().to_owned();
-            for d in v["physical"].as_array().into_iter().flatten() {
+            for d in v.at("physical").as_array().into_iter().flatten() {
                 let off = if d["developer_mode"] == false {
                     " · Developer Mode off"
                 } else {
@@ -59,10 +60,10 @@ pub(crate) fn cmd_sims(json: bool, cmd: Option<&SimsCmd>) -> Result<()> {
                     s(&d["udid"])
                 );
             }
-            if let Some(e) = v["physical_error"].as_str() {
+            if let Some(e) = v.at("physical_error").as_str() {
                 println!("physical: {e}");
             }
-            for t in v["templates"].as_array().into_iter().flatten() {
+            for t in v.at("templates").as_array().into_iter().flatten() {
                 println!(
                     "template: {} · {} · {}  {}  ({})",
                     s(&t["target"]),

@@ -1,7 +1,7 @@
 use super::remote::{on_the_way, remote_call, remote_sock};
 use super::remote_copy::{copy_lock, ledger, stale_copies};
 use super::remote_mirror::mirror;
-use super::{Coded, D, Proc, State, VERSION, now_ms};
+use super::{At as _, Coded, D, Proc, State, VERSION, now_ms};
 use crate::builds;
 use crate::logs::LogFile;
 use serde_json::{Value, json};
@@ -53,19 +53,20 @@ fn keep_forward(
     }
     if let (None, Some(r), Some(host)) = (&*ssh, r, r.and_then(|r| r.host.clone())) {
         let mut cmd = tokio::process::Command::new("ssh");
-        cmd.args([
-            "-N",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ExitOnForwardFailure=yes",
-            "-o",
-            "StreamLocalBindUnlink=yes",
-            "-o",
-            "ServerAliveInterval=15",
-            "-L",
-        ]);
-        cmd.arg(format!("{}:{}", d.dir.join("remote.sock").display(), r.socket))
+        _ = cmd
+            .args([
+                "-N",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ExitOnForwardFailure=yes",
+                "-o",
+                "StreamLocalBindUnlink=yes",
+                "-o",
+                "ServerAliveInterval=15",
+                "-L",
+            ])
+            .arg(format!("{}:{}", d.dir.join("remote.sock").display(), r.socket))
             .arg(host)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -100,7 +101,7 @@ async fn prune_stale(d: &D, sock: &Path, r: &builds::Remote) {
         let (d, sock, name) = (Arc::clone(d), sock.to_path_buf(), r.name().to_owned());
         // Spawned: a deletion (a DerivedData scan included) may take minutes; the readings go on
         // meanwhile.
-        tokio::spawn(async move {
+        drop(tokio::spawn(async move {
             let _guard = guard;
             if !gone(Path::new(&root)) {
                 return;
@@ -124,7 +125,7 @@ async fn prune_stale(d: &D, sock: &Path, r: &builds::Remote) {
                 }
                 Err(e) => elog!("collie: couldn't delete {copy} on {name}: {e:#}"),
             }
-        });
+        }));
     }
 }
 
@@ -151,9 +152,9 @@ pub(super) async fn watch_remote(d: D) -> ! {
         let now = now_ms();
         let reading = match &read {
             Ok(frame) => {
-                let b = &frame["result"]["builds"];
+                let b = frame.at("result").at("builds");
                 let n = |k: &str| b[k].as_array().map_or(0, Vec::len);
-                let version = frame["version"].as_str().unwrap_or("unknown");
+                let version = frame.at("version").as_str().unwrap_or("unknown");
                 let error = (version != VERSION || VERSION == "unknown").then(|| {
                     format!(
                         "version mismatch: {} runs collie {version}, this daemon {VERSION}; build \
@@ -168,8 +169,8 @@ pub(super) async fn watch_remote(d: D) -> ! {
             }
             Err(e) => {
                 json!({
-                    "host": r.name(), "cap": 0, "running": 0, "queued": 0, "version": null,
-                    "at": now, "error": format!("unreachable: {e:#}")
+                    "host": r.name(), "cap": 0_i32, "running": 0_i32, "queued": 0_i32,
+                    "version": null, "at": now, "error": format!("unreachable: {e:#}")
                 })
             }
         };

@@ -24,7 +24,7 @@ fn builds_beyond_the_cap_queue_for_a_slot_in_arrival_order() {
         (&"queued".into(), &true.into()),
         "{status}"
     );
-    assert_eq!(status["builds"]["cap"], 1, "{status}");
+    assert_eq!(status["builds"]["cap"], 1_i32, "{status}");
     assert_eq!(status["builds"]["queued"], serde_json::json!([b_id]), "{status}");
     let (err_ok, err) = d.collie("t:p1", &["wait", "--until", "exited", "--timeout", "300", "b"]);
     assert!(!err_ok);
@@ -136,7 +136,7 @@ fn a_ci_build_dib_holds_a_slot_goes_first_and_ends_with_its_pid() {
     );
     assert_eq!(status()["processes"][0]["awaits_slot"], true, "the exec still waits behind B");
     b.kill().unwrap();
-    b.wait().unwrap();
+    _ = b.wait().unwrap();
     // One 5 s sample notices; the rest is slack for a loaded machine.
     let (ran_ok, ran) = d.collie("t:p1", &["wait", "--until", "exited", "--timeout", "15000", "x"]);
     assert!(ran_ok, "B's slot is freed once its pid is gone: {ran}");

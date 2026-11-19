@@ -43,7 +43,8 @@ impl Daemon {
     /// `collie --json <args>` in the node fixture as herdr pane `holder`.
     pub(crate) fn cmd(&self, holder: &str, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_collie"));
-        cmd.arg("--json")
+        _ = cmd
+            .arg("--json")
             .args(args)
             .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/node-app"))
             .env("COLLIE_STATE_DIR", &self.0)
@@ -70,7 +71,7 @@ impl Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        self.collie("t:p0", &["daemon", "stop"]);
+        drop(self.collie("t:p0", &["daemon", "stop"]));
         drop(self.1.take());
     }
 }

@@ -1,4 +1,4 @@
-use super::{D, coded, detect, repo_of};
+use super::{At as _, D, coded, detect, repo_of};
 use crate::eco::{self, Platform, Resource, Sim, SimKind, Target};
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
@@ -15,7 +15,7 @@ pub(super) fn stored(path: &Path, t: &Target) -> (String, Value) {
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
-    let choice = all[&repo][&t.name].clone();
+    let choice = all.at(&repo).at(&t.name).clone();
     (repo, choice)
 }
 
@@ -29,11 +29,11 @@ pub(super) fn store(path: &Path, repo: &str, target: &str, choice: Option<Value>
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
     match choice {
-        Some(c) => all[repo][target] = c,
-        None => drop(all[repo].as_object_mut().map(|m| m.remove(target))),
+        Some(c) => *all.at_mut(repo).at_mut(target) = c,
+        None => drop(all.at_mut(repo).as_object_mut().map(|m| m.remove(target))),
     }
-    if all[repo].as_object().is_some_and(serde_json::Map::is_empty) {
-        all.as_object_mut().map(|m| m.remove(repo));
+    if all.at(repo).as_object().is_some_and(serde_json::Map::is_empty) {
+        drop(all.as_object_mut().map(|m| m.remove(repo)));
     }
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(&all)?)?;
@@ -61,15 +61,15 @@ pub(super) fn next_choice(
         (None, false) => json!({"head": head}),
     };
     if let Some(u) = physical.or_else(|| choice["physical"].as_str().filter(|_| !picked)) {
-        next["physical"] = u.into();
+        *next.at_mut("physical") = u.into();
     }
     // The template outlives any change of kind: a run of another kind just doesn't clone it.
     if choice["template"].is_object() {
-        next["template"] = choice["template"].clone();
+        *next.at_mut("template") = choice["template"].clone();
     }
     let slim = next_slim(choice, p);
     if !slim.is_null() {
-        next["slim"] = slim;
+        *next.at_mut("slim") = slim;
     }
     next
 }
@@ -161,11 +161,11 @@ pub(super) fn sim_json(pf: &dyn Platform, rts: &Result<Vec<Value>>, choice: &Val
     match rts.as_ref().map(|r| pf.resolve(r, choice, None, None)) {
         Ok(Ok(k)) => {
             let mut v = json!(k);
-            v["default"] = choice["device"].is_null().into();
-            v["installed"] = true.into();
-            v["head"] = (choice["head"] == true).into();
-            v["template"] = choice["template"].is_object().into();
-            v["slim"] = choice["slim"].clone();
+            *v.at_mut("default") = choice["device"].is_null().into();
+            *v.at_mut("installed") = true.into();
+            *v.at_mut("head") = (choice["head"] == true).into();
+            *v.at_mut("template") = choice["template"].is_object().into();
+            *v.at_mut("slim") = choice["slim"].clone();
             v
         }
         _ if choice["device"].is_null() => Value::Null,
@@ -204,7 +204,7 @@ pub(super) async fn destination(
     );
     tokio::task::spawn_blocking(move || {
         let choice = stored(&path, &t).1;
-        if let (Some(u), None, None) = (choice["physical"].as_str(), &device, &runtime) {
+        if let (Some(u), None, None) = (choice.at("physical").as_str(), &device, &runtime) {
             return Ok((
                 None,
                 Some(pf.find_physical(&pf.physical_devices()?, u, true)?.sim()),
@@ -221,8 +221,8 @@ pub(super) async fn destination(
         Ok((
             Some(kind),
             None,
-            choice["head"] == true,
-            serde_json::from_value(choice["template"].clone()).ok(),
+            choice.at("head") == true,
+            serde_json::from_value(choice.at("template").clone()).ok(),
         ))
     })
     .await?
@@ -246,20 +246,20 @@ pub(super) async fn targets(d: &D, cwd: &Path, p: &Value) -> Result<Value> {
                     (sims, needs.contains(&Resource::Simulator), e.platform())
                 {
                     let choice = stored(&path, t).1;
-                    v["sim"] = sim_json(
+                    *v.at_mut("sim") = sim_json(
                         pf,
                         rts.entry(pf.id()).or_insert_with(|| pf.runtimes(None)),
                         &choice,
                     );
-                    if let Some(u) = choice["physical"].as_str() {
-                        v["sim"]["physical"] = physical_json(
+                    if let Some(u) = choice.at("physical").as_str() {
+                        *v.at_mut("sim").at_mut("physical") = physical_json(
                             phys.entry(pf.id())
                                 .or_insert_with(|| pf.physical_devices().unwrap_or_default()),
                             u,
                         );
                     }
                 }
-                v["needs"] = json!(needs);
+                *v.at_mut("needs") = json!(needs);
                 Ok(v)
             })
             .collect::<Result<Vec<_>>>()
@@ -275,9 +275,10 @@ pub(super) async fn sims(d: &D) -> Result<Value> {
         let pf = &eco::Ios;
         let mut v = eco::sims_json(&pf.runtimes(None)?);
         match pf.physical_devices() {
-            Ok(ds) => v["physical"] = json!(ds),
+            Ok(ds) => *v.at_mut("physical") = json!(ds),
             Err(e) => {
-                (v["physical"], v["physical_error"]) = (json!([]), format!("{e:#}").into());
+                *v.at_mut("physical") = json!([]);
+                *v.at_mut("physical_error") = format!("{e:#}").into();
             }
         }
         let all: Value = std::fs::read(&path)
@@ -293,11 +294,12 @@ pub(super) async fn sims(d: &D) -> Result<Value> {
                 .filter(|(_, c)| c["template"].is_object())
             {
                 let mut tm = choice["template"].clone();
-                (tm["repo"], tm["target"]) = (repo.as_str().into(), target.as_str().into());
+                *tm.at_mut("repo") = repo.as_str().into();
+                *tm.at_mut("target") = target.as_str().into();
                 templates.push(tm);
             }
         }
-        v["templates"] = templates.into();
+        *v.at_mut("templates") = templates.into();
         Ok::<_, anyhow::Error>(v)
     });
     sims.await?
@@ -313,16 +315,16 @@ pub(super) async fn set_sim(d: &D, cwd: &Path, target: Option<&str>, p: &Value) 
     let (true, Some(pf)) = (e.needs(&t).contains(&Resource::Simulator), e.platform()) else {
         bail!(coded("bad_request", format!("{name} does not run on a simulator")));
     };
-    if p["physical"].is_string()
-        && (p["device"].is_string() || p["runtime"].is_string() || p["reset"] == true)
+    if p.at("physical").is_string()
+        && (p.at("device").is_string() || p.at("runtime").is_string() || p.at("reset") == true)
     {
         bail!(coded(
             "bad_request",
             "physical picks a device instead of a simulator kind: pass it alone"
         ));
     }
-    if let Some(set) = p["slim"].as_str() {
-        if p["physical"].is_string() {
+    if let Some(set) = p.at("slim").as_str() {
+        if p.at("physical").is_string() {
             bail!(coded(
                 "bad_request",
                 "simslim is simulator-only: --slim doesn't go with --physical"
@@ -339,7 +341,7 @@ pub(super) async fn set_sim(d: &D, cwd: &Path, target: Option<&str>, p: &Value) 
         // runtime.
         let rts = pf.runtimes(None);
         let mut list = None;
-        let physical = match p["physical"].as_str() {
+        let physical = match p.at("physical").as_str() {
             Some(wanted) => Some(
                 pf.find_physical(list.insert(pf.physical_devices()?), wanted, false)?
                     .udid
@@ -349,23 +351,23 @@ pub(super) async fn set_sim(d: &D, cwd: &Path, target: Option<&str>, p: &Value) 
         };
         let _sims = SIMS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (repo, choice) = stored(&path, &t);
-        let next = if p["reset"] == true {
+        let next = if p.at("reset") == true {
             // Back to the default kind; the template (`sims template --rm` deletes it) and slim
             // stay, unless this call sets slim too.
             let mut kept = serde_json::Map::new();
             for (k, v) in [
-                ("template", choice["template"].clone()),
+                ("template", choice.at("template").clone()),
                 ("slim", next_slim(&choice, &p)),
             ] {
                 if !v.is_null() {
-                    kept.insert(k.into(), v);
+                    drop(kept.insert(k.into(), v));
                 }
             }
             let kept = (!kept.is_empty()).then_some(Value::Object(kept));
             store(&path, &repo, &t.name, kept.clone())?;
             kept.unwrap_or(Value::Null)
         } else {
-            let picked = match (p["device"].as_str(), p["runtime"].as_str(), &rts) {
+            let picked = match (p.at("device").as_str(), p.at("runtime").as_str(), &rts) {
                 (None, None, _) => None,
                 (dev, rt, Ok(rts)) => Some(pf.resolve(rts, &choice, dev, rt)?),
                 (_, _, Err(err)) => bail!(coded("no_xcode", format!("{err:#}"))),
@@ -375,8 +377,8 @@ pub(super) async fn set_sim(d: &D, cwd: &Path, target: Option<&str>, p: &Value) 
             next
         };
         let mut sim = sim_json(pf, &rts, &next);
-        if let Some(u) = next["physical"].as_str() {
-            sim["physical"] = physical_json(
+        if let Some(u) = next.at("physical").as_str() {
+            *sim.at_mut("physical") = physical_json(
                 &list.take().unwrap_or_else(|| pf.physical_devices().unwrap_or_default()),
                 u,
             );
@@ -466,7 +468,7 @@ mod tests {
         assert!(next_slim(&next, &json!({"reset": true, "slim": "off"})).is_null());
         assert_eq!(next_slim(&next, &json!({"reset": true, "slim": "store"})), json!(["store"]));
         // Anything but null, false or an array of category ids is refused, not read as stock.
-        for bad in [json!(true), json!("on"), json!([1]), json!({})] {
+        for bad in [json!(true), json!("on"), json!([1_i32]), json!({})] {
             assert_eq!(code(slim_for(&bad, &Value::Null, false)), "bad_request", "{bad}");
         }
         let iphone = json!({"identifier": "17 Pro", "name": "17 Pro", "productFamily": "iPhone"});

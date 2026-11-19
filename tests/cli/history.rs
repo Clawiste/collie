@@ -45,7 +45,7 @@ fn a_stopped_run_reaches_the_history() {
     assert_eq!(runs.len(), 1, "{history}");
     assert_eq!(
         (&runs[0]["id"], &runs[0]["state"], &runs[0]["signal"]),
-        (&started["id"], &"stopped".into(), &15.into()),
+        (&started["id"], &"stopped".into(), &15_i32.into()),
         "{history}"
     );
     assert!(runs[0]["ended_at"].is_u64(), "{history}");
@@ -84,7 +84,7 @@ fn a_cargo_test_runs_totals_reach_the_history_and_its_tests_are_listed() {
     let totals = &history["runs"][0]["tests"];
     assert_eq!(
         (&totals["passed"], &totals["failed"], &totals["skipped"]),
-        (&1.into(), &1.into(), &1.into()),
+        (&1_i32.into(), &1_i32.into(), &1_i32.into()),
         "{history}"
     );
     let (tests_ok, tests) = run(&["tests", "cargo test"]);
@@ -124,7 +124,7 @@ fn a_cargo_test_runs_totals_reach_the_history_and_its_tests_are_listed() {
             &only_ended["tests"]["failed"],
             &only_ended["scope"]
         ),
-        (&1.into(), &0.into(), &"some-tests".into()),
+        (&1_i32.into(), &0_i32.into(), &"some-tests".into()),
         "{only_ended}"
     );
     let (_, merged_tests) = run(&["tests", "cargo test"]);

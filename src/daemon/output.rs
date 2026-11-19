@@ -1,6 +1,6 @@
 use super::history::{HISTORY, read_history};
 use super::results::count;
-use super::{D, Stage, now_ms};
+use super::{At as _, D, Stage, now_ms};
 use crate::eco::{self, Ecosystem, Level, Source};
 use crate::logs::{self, LogFile, Record};
 use serde_json::json;
@@ -17,8 +17,8 @@ pub(super) fn emit(d: &D, id: &str, log: &Mutex<LogFile>, rec: Record) {
             return;
         }
     };
-    v["process"] = id.into();
-    v["cursor"] = logs::cursor(id, off).into();
+    *v.at_mut("process") = id.into();
+    *v.at_mut("cursor") = logs::cursor(id, off).into();
     drop(d.tx.send(json!({"event": "log", "data": v})));
 }
 
@@ -66,12 +66,15 @@ impl Block {
     fn push(&mut self, ts: u64, line: &str, continues: bool) -> (bool, Option<Finished>) {
         let open = self.head.is_some() && !self.rest.is_empty();
         if open && line.trim().is_empty() {
-            self.blanks += 1;
+            self.blanks = self.blanks.saturating_add(1);
             return (false, None);
         }
         // ponytail: 200 lines a block, against runaway input; past that, lines go on as records of
         // their own.
-        if continues && self.head.is_some() && 1 + self.rest.len() + self.blanks < 200 {
+        if continues
+            && self.head.is_some()
+            && self.rest.len().saturating_add(self.blanks).saturating_add(1) < 200
+        {
             self.rest
                 .extend(std::iter::repeat_n(String::new(), std::mem::take(&mut self.blanks)));
             self.rest.push(line.into());
@@ -141,7 +144,7 @@ pub(super) async fn pump(
     // `read_until` keeps a line cut short in `buf`; once `cut`, `left` holds the rest `r` had read.
     let (mut buf, mut left) = (vec![], None::<std::io::Cursor<Vec<u8>>>);
     tokio::pin!(cut);
-    let (mut counted_at, mut shown_at) = (0, 0);
+    let (mut counted_at, mut shown_at) = (0_u64, 0_u64);
     let mut block = Block::default();
     let tracks =
         src == Source::Build || d.lock().procs.iter().any(|p| p.id == id && p.kind == "exec");
@@ -181,7 +184,7 @@ pub(super) async fn pump(
             let now = progress.as_ref().map(|pr| (pr.done, pr.total, pr.targets.clone()));
             // ponytail: no trailing send; a change within 500 ms of the last one shows with the
             // next line.
-            if now != shown && (now.is_none() || now_ms() >= shown_at + 500) {
+            if now != shown && (now.is_none() || now_ms() >= shown_at.saturating_add(500)) {
                 (shown, shown_at) = (now, now_ms());
                 if let Some(p) = d.lock().procs.iter_mut().find(|p| p.id == id) {
                     p.progress = progress.as_ref().map(|pr| json!(pr));
@@ -229,7 +232,7 @@ pub(super) async fn pump(
                 .is_some();
             // ponytail: each snapshot goes to every subscriber, so counts go out at most every 500
             // ms per stream; the last ones with `finish`'s.
-            if counted && now_ms() >= counted_at + 500 {
+            if counted && now_ms() >= counted_at.saturating_add(500) {
                 counted_at = now_ms();
                 d.changed();
             }
@@ -334,8 +337,8 @@ mod tests {
             (
                 &json!("warning"),
                 &json!("Packages/StepFlow/Module/Sources/Views/StepContainerView.swift"),
-                &json!(85),
-                &json!(95)
+                &json!(85_i32),
+                &json!(95_i32)
             )
         );
         assert_eq!(
@@ -373,7 +376,7 @@ mod tests {
             e: &eco::Task,
         };
         let cut = tokio::time::sleep(Duration::from_millis(100));
-        pump(sink, rd, Source::Stdout, false, cut).await;
+        drop(pump(sink, rd, Source::Stdout, false, cut).await);
         let (recs, _) = logs::tail(&path, 10, &logs::Filter::default()).unwrap();
         let lines: Vec<&str> = recs.iter().map(|r| r.line.as_str()).collect();
         assert_eq!(lines, ["first", "second", "begun"]);

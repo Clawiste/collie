@@ -47,7 +47,7 @@ pub(super) fn prepared(state: &Path, root: &Path) {
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
-    stamps.insert(root.to_string_lossy().into(), now_ms());
+    _ = stamps.insert(root.to_string_lossy().into(), now_ms());
     if let Err(e) = std::fs::write(&path, json!(stamps).to_string()) {
         elog!("collie: couldn't write {}: {e}", path.display());
     }
@@ -87,7 +87,7 @@ pub(super) async fn prepare(
     };
     say(Level::Info, format!("collie: prepare: {} (in {})", prep.cmd, root.display()));
     let mut cmd = std::process::Command::new("sh");
-    cmd.args(["-c", &prep.cmd]).current_dir(&root);
+    _ = cmd.args(["-c", &prep.cmd]).current_dir(&root);
     let status = exec(Sink { d, id, log, e }, cmd, env, None, St::Building).await.map(|(s, _)| s);
     if status.is_none() && moved(d, id) {
         return Err(None);
@@ -110,7 +110,7 @@ pub(super) async fn prepare_up_front(d: &D, cwd: &Path, p: &Value) -> Result<boo
     };
     let env: HashMap<String, String> = serde_json::from_value(p["env"].clone()).unwrap_or_default();
     let mut cmd = tokio::process::Command::new("sh");
-    cmd.args(["-c", &prep.cmd]).current_dir(&root).envs(env).stdin(Stdio::null());
+    _ = cmd.args(["-c", &prep.cmd]).current_dir(&root).envs(env).stdin(Stdio::null());
     let out = cmd.output().await.with_context(|| format!("prepare: {}", prep.cmd))?;
     if !out.status.success() {
         let text = format!(

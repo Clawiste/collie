@@ -2,7 +2,7 @@ use super::draw::chip;
 use super::fmt::{ago, elide, text, text_form, wrap};
 use super::state::inside;
 use super::{Act, App, Focus, TreeRow};
-use crate::daemon::now_ms;
+use crate::daemon::{At as _, now_ms};
 use crate::request_with;
 use ratatui_core::layout::Rect;
 use ratatui_core::style::Stylize as _;
@@ -33,7 +33,7 @@ impl App {
 
     /// The problems tab's rows, as its view shows them (`problem_rows`).
     pub(super) fn problem_rows(&self) -> Vec<TreeRow> {
-        let items = self.problems["items"].as_array().map_or(&[][..], Vec::as_slice);
+        let items = self.problems.at("items").as_array().map_or(&[][..], Vec::as_slice);
         problem_rows(items, self.problems_new, self.problems_kind, &self.open)
     }
 
@@ -45,12 +45,12 @@ impl App {
         }
         self.fetching = true;
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
+        drop(std::thread::spawn(move || {
             drop(tx.send(match request_with("problems", json!({"rescan": rescan}), false) {
                 Ok(v) => json!({"event": "problems", "data": v}),
                 Err(e) => json!({"event": "problems", "error": format!("problems: {e:#}")}),
             }));
-        });
+        }));
     }
 
     /// This worktree's problems: a chip row (all or new; a filter per kind), in the new view how
@@ -63,17 +63,19 @@ impl App {
         }
         let v = self.problems.clone();
         let (narrow, focused) = (inner.width < 40, self.focus == Focus::Problems);
-        let total = |k: &str| v["totals"][k].as_u64().unwrap_or_default();
-        let base = v["base"]["ref"]
+        let total = |k: &str| v.at("totals").at(k).as_u64().unwrap_or_default();
+        let base = v
+            .at("base")
+            .at("ref")
             .as_str()
             .map(|b| b.strip_prefix("origin/").unwrap_or(b).to_owned());
         let mut chips = vec![chip("all", !self.problems_new, Act::ProblemsNew(false))];
-        if let Some(t) = v["new_totals"].as_object() {
+        if let Some(t) = v.at("new_totals").as_object() {
             let new: u64 = t.values().filter_map(Value::as_u64).sum();
             chips.push(chip(&format!("new +{new}"), self.problems_new, Act::ProblemsNew(true)));
         }
         chips.push(("│".dim(), None));
-        let scan_error = v["scan"]["error"].as_str();
+        let scan_error = v.at("scan").at("error").as_str();
         for (k, glyph, letter) in [
             ("error", "✗", "✗"),
             ("warning", "⚠", "⚠"),
@@ -105,8 +107,8 @@ impl App {
         let rows = self.problem_rows();
         if rows.is_empty() {
             let never = v.is_null()
-                || v["items"].as_array().is_some_and(Vec::is_empty)
-                    && v["base"]["builds"].as_object().is_some_and(serde_json::Map::is_empty);
+                || v.at("items").as_array().is_some_and(Vec::is_empty)
+                    && v.at("base").at("builds").as_object().is_some_and(serde_json::Map::is_empty);
             let say = if never {
                 "no builds in this worktree yet · u to scan TODOs"
             } else if self.problems_new {
@@ -116,15 +118,15 @@ impl App {
             };
             notes.push(Line::from(say).dim());
         }
-        let mut y = inner.y + 1;
+        let mut y = inner.y.saturating_add(1);
         for line in notes.into_iter().take(usize::from(inner.height.saturating_sub(1))) {
             f.render_widget(line, Rect { y, height: 1, ..inner });
-            y += 1;
+            y = y.saturating_add(1);
         }
         if rows.is_empty() {
             return;
         }
-        self.problems_sel = self.problems_sel.min(rows.len() - 1);
+        self.problems_sel = self.problems_sel.min(rows.len().saturating_sub(1));
         let body = Rect {
             y,
             height: inner.bottom().saturating_sub(y),
@@ -135,9 +137,10 @@ impl App {
         let at = self.problem_lines(&v, &rows, width, focused, &mut lines);
         let height = usize::from(body.height);
         let span = lines.iter().filter(|(_, _, k)| *k == self.problems_sel).count();
-        let first = (at + span).saturating_sub(height).min(at);
+        let first = at.saturating_add(span).saturating_sub(height).min(at);
         for (j, (line, right, k)) in lines.into_iter().skip(first).take(height).enumerate() {
-            let r = Rect::new(body.x, body.y + u16::try_from(j).unwrap_or(u16::MAX), body.width, 1);
+            let row_y = body.y.saturating_add(u16::try_from(j).unwrap_or(u16::MAX));
+            let r = Rect::new(body.x, row_y, body.width, 1);
             f.render_widget(line, r);
             if let Some(right) = right {
                 f.render_widget(right.right_aligned(), r);
@@ -159,7 +162,7 @@ impl App {
         let running: HashSet<String> = self
             .items
             .iter()
-            .filter(|i| self.proc_of(i).is_some_and(|p| p["ended_at"].is_null()))
+            .filter(|i| self.proc_of(i).is_some_and(|p| p.at("ended_at").is_null()))
             .map(|i| i.name.clone())
             .collect();
         let mut at = 0;
@@ -169,7 +172,7 @@ impl App {
                 at = lines.len();
             }
             let Some(p) = &row.item else {
-                let unfolded = rows.get(k + 1).is_some_and(|r| r.depth == 1);
+                let unfolded = rows.get(k.saturating_add(1)).is_some_and(|r| r.depth == 1);
                 let (line, right) = problem_file_line(v, row, unfolded, width);
                 lines.push((
                     if sel { line.reversed() } else { line },
@@ -178,26 +181,26 @@ impl App {
                 ));
                 continue;
             };
-            let (kind, new) = (text(&p["kind"]), p["new"] == true);
+            let (kind, new) = (text(p.at("kind")), p.at("new") == true);
             let glyph = match kind {
                 "error" => "✗".red(),
                 "warning" => "⚠".yellow(),
                 "lint" => "L".dim(),
-                _ => text(&p["tag"]).to_owned().cyan(),
+                _ => text(p.at("tag")).to_owned().cyan(),
             };
             let mut spans = vec![
                 if new { "  + ".yellow() } else { "    ".into() },
-                format!("{:>4} ", p["line"].as_u64().map_or(String::new(), |l| l.to_string()))
+                format!("{:>4} ", p.at("line").as_u64().map_or(String::new(), |l| l.to_string()))
                     .dim(),
                 glyph,
                 " ".into(),
             ];
-            spans.push(Span::raw(text_form(text(&p["message"]))));
-            if let Some(rule) = p["rule"].as_str() {
+            spans.push(Span::raw(text_form(text(p.at("message")))));
+            if let Some(rule) = p.at("rule").as_str() {
                 spans.push(format!(" ({rule})").dim());
             }
             let rebuilding =
-                p["sources"][0]["target"].as_str().is_some_and(|t| running.contains(t));
+                p.at("sources").at(0).at("target").as_str().is_some_and(|t| running.contains(t));
             let line = Line::from(spans);
             let line = if rebuilding { line.dim() } else { line };
             lines.push((if sel { line.reversed() } else { line }, None, k));
@@ -214,17 +217,17 @@ impl App {
 
 /// The new view's notes on how this branch's builds compare with `base`'s, onto `notes`.
 fn base_notes(v: &Value, base: &str, notes: &mut Vec<Line<'static>>) {
-    let builds = v["base"]["builds"].as_object().cloned().unwrap_or_default();
+    let builds = v.at("base").at("builds").as_object().cloned().unwrap_or_default();
     let mut parts = vec![];
     for (dir, sign) in [("added", "+"), ("fixed", "−")] {
         for (k, glyph) in [("error", "✗"), ("warning", "⚠"), ("lint", "L")] {
-            let c: u64 = builds.values().filter_map(|b| b[dir][k].as_u64()).sum();
+            let c: u64 = builds.values().filter_map(|b| b.at(dir).at(k).as_u64()).sum();
             if c > 0 {
                 parts.push(format!("{sign}{c}{glyph}"));
             }
         }
     }
-    let newest = builds.values().filter_map(|b| b["ended_at"].as_u64()).max();
+    let newest = builds.values().filter_map(|b| b.at("ended_at").as_u64()).max();
     let missing: Vec<&str> =
         builds.iter().filter(|(_, b)| b.is_null()).map(|(t, _)| t.as_str()).collect();
     if let Some(at) = newest {
@@ -279,7 +282,7 @@ fn problem_file_line(
         right.push(format!("✗{}", row.failed));
     }
     if row.total > row.failed {
-        right.push(format!("⚠{}", row.total - row.failed));
+        right.push(format!("⚠{}", row.total.saturating_sub(row.failed)));
     }
     if targets.len() > 1 {
         right.push(format!("· {}", targets.into_iter().collect::<Vec<_>>().join(", ")));
@@ -291,7 +294,7 @@ fn problem_file_line(
         } else {
             row.label.as_str()
         },
-        width.saturating_sub(right.chars().count() + 4),
+        width.saturating_sub(right.chars().count().saturating_add(4)),
     );
     let line = Line::from(format!("{} {label}", if unfolded { "▾" } else { "▸" }));
     (line, right)
@@ -306,16 +309,17 @@ fn problem_detail(
     k: usize,
     lines: &mut Vec<(Line<'static>, Option<Line<'static>>, usize)>,
 ) {
-    for mut l in wrap(Line::from(text_form(text(&p["message"]))), width.saturating_sub(6)) {
+    for mut l in wrap(Line::from(text_form(text(p.at("message")))), width.saturating_sub(6)) {
         l.spans.insert(0, "      ".into());
         lines.push((l, None, k));
     }
-    let src = &p["sources"][0];
+    let src = p.at("sources").at(0);
     let from = src["target"].as_str().map_or_else(
         || {
             format!(
                 "scan {} ago",
-                ago(now_ms().saturating_sub(v["scan"]["scanned_at"].as_u64().unwrap_or_default()))
+                ago(now_ms()
+                    .saturating_sub(v.at("scan").at("scanned_at").as_u64().unwrap_or_default()))
             )
         },
         |t| {
@@ -325,14 +329,14 @@ fn problem_detail(
             )
         },
     );
-    let found = if p["resolved"] == false {
+    let found = if p.at("resolved") == false {
         " (not found in this worktree)"
     } else {
         ""
     };
-    if p["path"] != "" {
+    if p.at("path") != "" {
         lines.push((
-            Line::from(format!("      {}:{}{found}", text(&p["path"]), p["line"])).dim(),
+            Line::from(format!("      {}:{}{found}", text(p.at("path")), p.at("line"))).dim(),
             None,
             k,
         ));
@@ -432,10 +436,10 @@ mod tests {
         assert_eq!(
             b,
             [
-                Some(json!(5)),
-                Some(json!(1)),
-                Some(json!(2)),
-                Some(json!(9))
+                Some(json!(5_i32)),
+                Some(json!(1_i32)),
+                Some(json!(2_i32)),
+                Some(json!(9_i32))
             ]
         );
         assert_eq!(

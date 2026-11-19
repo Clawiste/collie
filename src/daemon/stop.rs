@@ -22,7 +22,7 @@ pub(super) async fn kill_group(pgid: u32) {
 
 /// Waits up to 3 s for process group `pgid` to be gone, without signalling it: true once it is.
 pub(super) async fn await_group(pgid: u32) -> bool {
-    for _ in 0..30 {
+    for _ in 0_i32..30_i32 {
         let alive = tokio::process::Command::new("kill")
             .args(["-s", "0", "--", &format!("-{pgid}")])
             .stderr(Stdio::null())
@@ -77,13 +77,13 @@ pub(super) async fn stop_where(d: &D, pred: impl Fn(&Proc) -> bool) -> Vec<Strin
         for p in gone.iter().filter(|p| !p.ended()) {
             let mut p = p.clone();
             (p.state, p.code, p.signal, p.pid, p.ended_at, p.blocked) =
-                (St::Stopped, None, Some(15), None, Some(now_ms()), false);
+                (St::Stopped, None, Some(15_i32), None, Some(now_ms()), false);
             record(&d.dir, &p);
         }
         let ids: Vec<u64> = gone.iter().flat_map(|p| p.leases.clone()).collect();
         let of_gone = |p: &Option<String>| gone.iter().any(|g| p.as_ref() == Some(&g.id));
         st.leases.queue.retain(|w| !of_gone(&w.process));
-        st.leases.remove(|l| ids.contains(&l.id) || of_gone(&l.process), now_ms());
+        drop(st.leases.remove(|l| ids.contains(&l.id) || of_gone(&l.process), now_ms()));
         gone
     };
     if !gone.is_empty() {
@@ -142,11 +142,11 @@ mod tests {
             wake: tokio::sync::Notify::default(),
         });
         d.lock().procs.push(my_app("APP-1", vec![], &Lease::default(), true));
-        stop_where(&d, |p| p.id == "APP-1").await;
+        drop(stop_where(&d, |p| p.id == "APP-1").await);
         let runs = crate::daemon::history::read_history(&d.dir);
         assert_eq!(
             (&runs[0]["state"], &runs[0]["code"], &runs[0]["signal"]),
-            (&json!("stopped"), &Value::Null, &json!(15)),
+            (&json!("stopped"), &Value::Null, &json!(15_i32)),
             "{runs:?}"
         );
     }

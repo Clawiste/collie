@@ -2,7 +2,7 @@ use super::draw::{chip, progress_text};
 use super::fmt::{ago, level_style, text};
 use super::state::inside;
 use super::{Act, App, Focus, TABS};
-use crate::daemon::{now_ms, quiet, who};
+use crate::daemon::{At as _, now_ms, quiet, who};
 use crate::eco::Level;
 use ratatui_core::layout::Rect;
 use ratatui_core::style::{Style, Stylize as _};
@@ -32,7 +32,7 @@ impl App {
         let sel = self.live_row();
         let at = rows.iter().position(|(r, _)| r.is_some() && *r == sel).unwrap_or(0);
         let first = window(&rows.iter().map(|(r, _)| r.is_none()).collect::<Vec<_>>(), at, h);
-        let below = rows.len().saturating_sub(first + h);
+        let below = rows.len().saturating_sub(first.saturating_add(h));
         let mut title = format!("running {}", self.running.len());
         if first > 0 {
             title = format!("{title} ↑{first}");
@@ -49,13 +49,15 @@ impl App {
         f.render_widget(block, area);
         let (me, now) = (crate::holder(), now_ms());
         for (k, (i, section)) in rows.into_iter().skip(first).take(h).enumerate() {
-            let row =
-                Rect::new(inner.x, inner.y + u16::try_from(k).unwrap_or(u16::MAX), inner.width, 1);
+            let row_y = inner.y.saturating_add(u16::try_from(k).unwrap_or(u16::MAX));
+            let row = Rect::new(inner.x, row_y, inner.width, 1);
             let Some(i) = i else {
                 f.render_widget(Line::from(section).dim().italic(), row);
                 continue;
             };
-            let p = &self.running[i].1;
+            let Some((_, p)) = self.running.get(i) else {
+                continue;
+            };
             let mut spans = vec![
                 Span::raw(format!(
                     "{} {} ",
@@ -111,7 +113,7 @@ impl App {
         let inner = block.inner(area);
         f.render_widget(block, area);
         let line = Rect {
-            x: area.x + 1,
+            x: area.x.saturating_add(1),
             height: 1,
             width: area.width.saturating_sub(2),
             ..area
@@ -122,13 +124,14 @@ impl App {
             .flat_map(|(_, v)| v["tests"].as_array().into_iter().flatten())
             .filter(|t| t["status"] == "failed")
             .count();
-        let total = |k: &str| self.problems["totals"][k].as_u64().unwrap_or_default();
+        let total = |k: &str| self.problems.at("totals").at(k).as_u64().unwrap_or_default();
         let (errors, warnings) = (total("error"), total("warning"));
-        let added = self.problems["new_totals"].as_object();
+        let added = self.problems.at("new_totals").as_object();
         let new_else_all = |k: &str| {
             added.map_or_else(|| total(k), |t| t.get(k).and_then(Value::as_u64).unwrap_or_default())
         };
-        let new = added.map_or(0, |_| new_else_all("error") + new_else_all("warning"));
+        let new =
+            added.map_or(0, |_| new_else_all("error").saturating_add(new_else_all("warning")));
         let chips = |counts: bool, short: bool| -> Vec<(Span<'static>, Option<Act>)> {
             let n = |t| match t {
                 Focus::Dibs if self.leases() > 0 => (format!(" {}", self.leases()), Style::new()),
@@ -148,7 +151,12 @@ impl App {
                         Style::new()
                     },
                 ),
-                _ => (String::new(), Style::new()),
+                Focus::Dibs
+                | Focus::Tests
+                | Focus::Running
+                | Focus::Targets
+                | Focus::History
+                | Focus::Logs => (String::new(), Style::new()),
             };
             TABS.iter()
                 .map(|&(t, label, s)| {
@@ -180,7 +188,7 @@ impl App {
             Focus::Dibs => self.draw_leases(f, inner),
             Focus::Tests => self.draw_tests(f, inner),
             Focus::Problems => self.draw_problems(f, inner),
-            _ => self.draw_targets(f, inner),
+            Focus::Running | Focus::Targets | Focus::Logs => self.draw_targets(f, inner),
         }
     }
 
@@ -192,15 +200,19 @@ impl App {
             f.render_widget(why.dim(), inner);
             return;
         }
-        let first = (self.sel + 1).saturating_sub(h);
+        let first = self.sel.saturating_add(1).saturating_sub(h);
         for i in (first..self.items.len()).take(h) {
             let row = Rect::new(
                 inner.x,
-                inner.y + u16::try_from(i - first).unwrap_or(u16::MAX),
+                inner
+                    .y
+                    .saturating_add(u16::try_from(i.saturating_sub(first)).unwrap_or(u16::MAX)),
                 inner.width,
                 1,
             );
-            let it = &self.items[i];
+            let Some(it) = self.items.get(i) else {
+                continue;
+            };
             let mut spans = vec![Span::raw(format!(
                 "{} {}",
                 if i == self.sel { "›" } else { " " },
@@ -241,7 +253,7 @@ impl App {
         let h = usize::from(inner.height);
         let at = self.run_row();
         // The window follows the pinned run.
-        let first = at.map_or(0, |a| (a + 1).saturating_sub(h));
+        let first = at.map_or(0, |a| a.saturating_add(1).saturating_sub(h));
         let now = now_ms();
         for (k, r) in self.runs.iter().enumerate().skip(first).take(h) {
             let dir = Path::new(text(&r["dir"]));
@@ -266,7 +278,9 @@ impl App {
             let line = if here { line } else { line.dim() };
             let row = Rect::new(
                 inner.x,
-                inner.y + u16::try_from(k - first).unwrap_or(u16::MAX),
+                inner
+                    .y
+                    .saturating_add(u16::try_from(k.saturating_sub(first)).unwrap_or(u16::MAX)),
                 inner.width,
                 1,
             );
@@ -281,7 +295,7 @@ impl App {
         let now = now_ms();
         let holder = |v: &Value| who(text(&v["holder"]), v["agent"].as_str());
         let mut rows: Vec<(Line<'_>, Option<LeaseAt>)> = vec![];
-        for (i, l) in self.status["leases"].as_array().into_iter().flatten().enumerate() {
+        for (i, l) in self.status.at("leases").as_array().into_iter().flatten().enumerate() {
             let age = ago(now.saturating_sub(l["acquired_at"].as_u64().unwrap_or(now)));
             let sim = if l["device"].is_object() {
                 &l["device"]
@@ -304,23 +318,23 @@ impl App {
                 rows.push((Line::from(kind).dim(), id));
             }
         }
-        for w in self.status["queue"].as_array().into_iter().flatten() {
-            let want = match (w["device"]["name"].as_str(), w["preferred"].as_u64()) {
-                _ if w["resource"] == "build" => format!(
+        for w in self.status.at("queue").as_array().into_iter().flatten() {
+            let want = match (w.at("device").at("name").as_str(), w.at("preferred").as_u64()) {
+                _ if w.at("resource") == "build" => format!(
                     "a build slot{}",
-                    w["name"].as_str().map_or(String::new(), |n| format!(" ({n})"))
+                    w.at("name").as_str().map_or(String::new(), |n| format!(" ({n})"))
                 ),
                 (Some(name), _) => name.to_owned(),
                 (None, Some(p)) => format!(":{p}"),
                 (None, None) => "any port".into(),
             };
-            let process = w["process"].as_str().map_or(String::new(), |p| format!(" ({p})"));
+            let process = w.at("process").as_str().map_or(String::new(), |p| format!(" ({p})"));
             rows.push((
                 Line::from(format!("… {}{process} waits for {want}", holder(w))).dim(),
                 None,
             ));
         }
-        if let Some(there) = remote_slots(&self.status["builds"]["remote"]) {
+        if let Some(there) = remote_slots(self.status.at("builds").at("remote")) {
             rows.push((Line::from(format!("⇄ {there}")).dim(), None));
         }
         if rows.is_empty() {
@@ -336,12 +350,14 @@ impl App {
             .iter()
             .rposition(|(_, l)| l.is_some_and(|(i, _)| i == self.dibs_sel))
             .unwrap_or(0);
-        let first = (at + 1).saturating_sub(h);
+        let first = at.saturating_add(1).saturating_sub(h);
         let focused = self.focus == Focus::Dibs;
         for (k, (line, lease)) in rows.into_iter().enumerate().skip(first).take(h) {
             let row = Rect::new(
                 inner.x,
-                inner.y + u16::try_from(k - first).unwrap_or(u16::MAX),
+                inner
+                    .y
+                    .saturating_add(u16::try_from(k.saturating_sub(first)).unwrap_or(u16::MAX)),
                 inner.width,
                 1,
             );
@@ -357,10 +373,13 @@ impl App {
 /// The first of `h` rows to show so row `at` is in view, scrolling no further than it needs;
 /// `header[i]` marks section headers. Back one row when that row is a header and `at` still fits,
 /// so a section's first item keeps its header.
-const fn window(header: &[bool], at: usize, h: usize) -> usize {
-    let first = (at + 1).saturating_sub(h);
-    if first > 0 && header[first - 1] && at + 1 < first + h {
-        first - 1
+fn window(header: &[bool], at: usize, h: usize) -> usize {
+    let first = at.saturating_add(1).saturating_sub(h);
+    if let Some(prev) = first.checked_sub(1)
+        && header.get(prev) == Some(&true)
+        && at.saturating_add(1) < first.saturating_add(h)
+    {
+        prev
     } else {
         first
     }
@@ -369,7 +388,7 @@ const fn window(header: &[bool], at: usize, h: usize) -> usize {
 /// Whether row `i` of rows in sections `secs` starts a section with a header: each non-empty one,
 /// except `yours` when it is all there is.
 pub(super) fn heads(secs: &[&str], i: usize) -> bool {
-    let first = i == 0 || secs[i - 1] != secs[i];
+    let first = i == 0 || secs.get(i.saturating_sub(1)) != secs.get(i);
     first && secs.iter().any(|s| *s != "yours")
 }
 
@@ -414,23 +433,25 @@ pub(super) fn remote_slots(r: &Value) -> Option<String> {
 }
 
 pub(super) fn badge(p: &Value) -> Span<'static> {
-    let state = text(&p["state"]);
-    let code = match (p["code"].as_i64(), p["signal"].as_i64()) {
+    let state = text(p.at("state"));
+    let code = match (p.at("code").as_i64(), p.at("signal").as_i64()) {
         (Some(c), _) => format!("({c})"),
         (None, Some(s)) => format!("(sig {s})"),
         (None, None) => String::new(),
     };
-    let port = p["port"].as_u64().map_or(String::new(), |n| format!(" :{n}"));
-    let sim = p["simulator"]["name"]
+    let port = p.at("port").as_u64().map_or(String::new(), |n| format!(" :{n}"));
+    let sim = p
+        .at("simulator")
+        .at("name")
         .as_str()
-        .or_else(|| p["device"]["name"].as_str())
+        .or_else(|| p.at("device").at("name").as_str())
         .map_or(String::new(), |n| format!(" {n}"));
-    let lock = if p["blocked"] == true {
+    let lock = if p.at("blocked") == true {
         " · waiting for a lock"
     } else {
         ""
     };
-    let on = match (p["remote"]["name"].as_str(), p["remote"]["id"].is_null()) {
+    let on = match (p.at("remote").at("name").as_str(), p.at("remote").at("id").is_null()) {
         (Some(h), true) => format!(" → {h}"),
         (Some(h), false) => format!(" @{h}"),
         (None, _) => String::new(),
@@ -492,7 +513,7 @@ mod tests {
         let min = 60_000;
         let p = |state: &str, kind: &str, at: Option<u64>| {
             json!({
-                "state": state, "kind": kind, "since": 0, "output_at": at
+                "state": state, "kind": kind, "since": 0_i32, "output_at": at
             })
         };
         assert_eq!(
@@ -522,7 +543,7 @@ mod tests {
             }),
         )];
         let mut term = Terminal::new(TestBackend::new(60, 3)).unwrap();
-        term.draw(|f| app.draw_running(f, f.area())).unwrap();
+        _ = term.draw(|f| app.draw_running(f, f.area())).unwrap();
         let row: String = (0..60).map(|x| term.backend().buffer()[(x, 1)].symbol()).collect();
         assert!(row.contains("app [building] (build only) quiet 12m 13m"), "{row}");
     }
@@ -563,15 +584,19 @@ mod tests {
             "✓ 4m ago · 2m"
         );
         assert_eq!(
-            text(json!({"state": "crashed", "code": 65, "since": 0, "ended_at": 9 * min + 48_000})),
+            text(json!({
+                "state": "crashed", "code": 65_i32, "since": 0_i32, "ended_at": 9 * min + 48_000
+            })),
             "✗ 65 12s ago · 9m"
         );
         assert_eq!(
-            run_badge(&json!({"state": "exited", "since": 0, "ended_at": 0}), 0)[0].style.fg,
+            run_badge(&json!({"state": "exited", "since": 0_i32, "ended_at": 0_i32}), 0)[0]
+                .style
+                .fg,
             Some(Color::Green)
         );
         let stopped = run_badge(
-            &json!({"state": "stopped", "signal": 15, "since": 4 * min, "ended_at": 7 * min}),
+            &json!({"state": "stopped", "signal": 15_i32, "since": 4 * min, "ended_at": 7 * min}),
             10 * min,
         );
         assert_eq!(

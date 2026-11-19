@@ -1,4 +1,4 @@
-use crate::daemon::{self, coded};
+use crate::daemon::{self, At as _, coded};
 use crate::{request, send, tui};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 /// `collie logs` with the request's params `p`, `since` as typed: streams with `follow`, prints
 /// only the cursor with `mark`.
 pub(crate) fn cmd_logs(json: bool, mut p: Value, follow: bool, mark: bool) -> Result<()> {
-    let after = p["since"].as_str().and_then(|s| {
+    let after = p.at("since").as_str().and_then(|s| {
         let (n, unit) = s.split_at_checked(s.len().checked_sub(1)?)?;
         let unit_ms = match unit {
             "s" => 1000,
@@ -18,16 +18,17 @@ pub(crate) fn cmd_logs(json: bool, mut p: Value, follow: bool, mark: bool) -> Re
         Some(daemon::now_ms().saturating_sub(n.parse::<u64>().ok()?.saturating_mul(unit_ms)))
     });
     if let Some(ms) = after {
-        (p["since"], p["after"]) = (Value::Null, ms.into());
+        *p.at_mut("since") = Value::Null;
+        *p.at_mut("after") = ms.into();
     }
-    let since_cursor = p["since"].is_string();
-    if since_cursor && p["process"].is_string() {
+    let since_cursor = p.at("since").is_string();
+    if since_cursor && p.at("process").is_string() {
         bail!(coded(
             "bad_request",
             "a cursor names its run already: drop --run, or pass --since a duration (10m)"
         ));
     }
-    if since_cursor && p["tail"].is_u64() {
+    if since_cursor && p.at("tail").is_u64() {
         bail!(coded(
             "bad_request",
             "a cursor reads every record after it: drop --tail, or pass --since a duration (10m)"
@@ -35,18 +36,18 @@ pub(crate) fn cmd_logs(json: bool, mut p: Value, follow: bool, mark: bool) -> Re
     }
     if follow {
         for frame in send("logs", p)? {
-            print_record(json, &frame?["data"]);
+            print_record(json, frame?.at("data"));
         }
         return Ok(());
     }
-    let target = p["target"].as_str().unwrap_or_default().to_owned();
+    let target = p.at("target").as_str().unwrap_or_default().to_owned();
     let v = request("logs", p)?;
     if let (Some(id), Some(state)) =
-        (v["ended_run"]["id"].as_str(), v["ended_run"]["state"].as_str())
+        (v.at("ended_run").at("id").as_str(), v.at("ended_run").at("state").as_str())
     {
         let ago = tui::ago(
             daemon::now_ms()
-                .saturating_sub(v["ended_run"]["ended_at"].as_u64().unwrap_or_default()),
+                .saturating_sub(v.at("ended_run").at("ended_at").as_u64().unwrap_or_default()),
         );
         let note = if target == id {
             format!("{id} isn't running ({state}, ended {ago} ago)")
@@ -60,7 +61,7 @@ pub(crate) fn cmd_logs(json: bool, mut p: Value, follow: bool, mark: bool) -> Re
         }
     }
     if let (Some(old), Some(latest)) =
-        (v["stale"]["process"].as_str(), v["stale"]["latest"].as_str())
+        (v.at("stale").at("process").as_str(), v.at("stale").at("latest").as_str())
     {
         let w = format!(
             "cursor is for ended run {old}; latest is {latest} (collie logs --all --run {latest} \
@@ -72,9 +73,9 @@ pub(crate) fn cmd_logs(json: bool, mut p: Value, follow: bool, mark: bool) -> Re
             eprintln!("warning: {w}");
         }
     }
-    let cursor = v["cursor"].as_str().unwrap_or_default();
+    let cursor = v.at("cursor").as_str().unwrap_or_default();
     if !mark {
-        for r in v["records"].as_array().into_iter().flatten() {
+        for r in v.at("records").as_array().into_iter().flatten() {
             print_record(json, r);
         }
     }

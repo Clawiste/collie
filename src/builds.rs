@@ -31,7 +31,7 @@ impl Knobs {
         // ponytail: cores / 4 because one xcodebuild or cargo build already spreads over every
         // core; tune per machine.
         Self {
-            max: (cores / 4).max(1),
+            max: cores.div_euclid(4).max(1),
             cpu: 70.0,
             memory: 50.0,
         }
@@ -133,7 +133,7 @@ pub(crate) fn machine() -> (usize, u64) {
             .lines()
             .find_map(|l| l.strip_prefix("MemTotal:"))
             .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
-            .map(|kb| kb * 1024)
+            .map(|kb| kb.saturating_mul(1024))
     };
     (cores, ram.unwrap_or(0))
 }
@@ -156,7 +156,7 @@ pub(crate) fn sample() -> Vec<Row> {
                 f.next()?.parse().ok()?,
                 f.next()?.parse::<u64>().ok()?,
             );
-            Some((pid, parent, cpu, rss * 1024))
+            Some((pid, parent, cpu, rss.saturating_mul(1024)))
         })
         .collect()
 }
@@ -189,7 +189,10 @@ pub(crate) fn tree(rows: &[Row], root: u32) -> Vec<u32> {
 pub(crate) fn usage(rows: &[Row], pids: &[u32]) -> Usage {
     rows.iter()
         .filter(|r| pids.contains(&r.0))
-        .fold(Usage::default(), |u, r| Usage { cpu: u.cpu + r.2, mem: u.mem + r.3 })
+        .fold(Usage::default(), |u, r| Usage {
+            cpu: u.cpu + r.2,
+            mem: u.mem.saturating_add(r.3),
+        })
 }
 
 /// The cap and the pressure controller behind it.
@@ -272,7 +275,7 @@ impl Slots {
     pub(crate) fn remote_idle(&self, now: u64, ours: &str, pending: usize) -> bool {
         let n = |k: &str| self.remote.as_ref().and_then(|r| r[k].as_u64()).unwrap_or_default();
         self.remote_usable(now, ours)
-            && n("running") + u64::try_from(pending).unwrap_or(u64::MAX) < n("cap")
+            && n("running").saturating_add(u64::try_from(pending).unwrap_or(u64::MAX)) < n("cap")
             && n("queued") == 0
     }
 
@@ -297,14 +300,14 @@ impl Slots {
             self.queued.len()
         };
         if first {
-            self.prioritised.insert(id.clone());
+            _ = self.prioritised.insert(id.clone());
         }
         self.queued.insert(at, id);
     }
 
     pub(crate) fn leave(&mut self, id: &str) {
         self.queued.retain(|q| q != id);
-        self.prioritised.remove(id);
+        _ = self.prioritised.remove(id);
     }
 
     /// Takes in one sample of the slot holders' total usage, under (possibly new) knobs.
@@ -314,14 +317,16 @@ impl Slots {
         self.cap = self.cap.min(knobs.max);
         // In KiB, which `f64::from` takes exactly up to 4 TiB: both come in whole KiB (`ps` RSS,
         // `hw.memsize`, `MemTotal`).
-        let kib = |bytes: u64| f64::from(u32::try_from(bytes / 1024).unwrap_or(u32::MAX));
+        let kib = |bytes: u64| f64::from(u32::try_from(bytes.div_euclid(1024)).unwrap_or(u32::MAX));
         let cpu_limit = knobs.cpu * f64::from(u32::try_from(self.cores).unwrap_or(u32::MAX));
-        let mem_limit = knobs.memory / 100.0 * kib(self.ram);
+        let mem_limit = knobs.memory / 100.0_f64 * kib(self.ram);
         let over = usage.cpu > cpu_limit || (self.ram > 0 && kib(usage.mem) > mem_limit);
-        let under =
-            usage.cpu < 0.8 * cpu_limit && (self.ram == 0 || kib(usage.mem) < 0.8 * mem_limit);
-        (self.over, self.under) =
-            (if over { self.over + 1 } else { 0 }, if under { self.under + 1 } else { 0 });
+        let under = usage.cpu < 0.8_f64 * cpu_limit
+            && (self.ram == 0 || kib(usage.mem) < 0.8_f64 * mem_limit);
+        (self.over, self.under) = (
+            if over { self.over.saturating_add(1) } else { 0 },
+            if under { self.under.saturating_add(1) } else { 0 },
+        );
         if self.over >= OVER {
             // Below what runs now, or a cap above the running count would change nothing.
             // ponytail: steps down every 10 s while the pressure lasts; wait for running builds to
@@ -330,7 +335,7 @@ impl Slots {
             self.slowed = true;
             self.over = 0;
         } else if self.under >= UNDER {
-            self.cap = (self.cap + 1).min(knobs.max);
+            self.cap = self.cap.saturating_add(1).min(knobs.max);
             self.slowed = false;
             self.under = 0;
         }
@@ -354,12 +359,12 @@ mod tests {
         // collie's shell 10 → xcodebuild 11 → build service 12 → two compilers; 20 is someone
         // else's.
         let rows = [
-            (10, 1, 0.0, 1),
-            (11, 10, 5.0, 2),
-            (12, 11, 1.0, 4),
-            (13, 12, 95.0, 8),
-            (14, 12, 90.0, 16),
-            (20, 1, 99.0, 32),
+            (10, 1, 0.0_f64, 1),
+            (11, 10, 5.0_f64, 2),
+            (12, 11, 1.0_f64, 4),
+            (13, 12, 95.0_f64, 8),
+            (14, 12, 90.0_f64, 16),
+            (20, 1, 99.0_f64, 32),
         ];
         let mut t = tree(&rows, 10);
         t.sort_unstable();
@@ -377,7 +382,7 @@ mod tests {
         assert_eq!(s.cap, 4, "one hot sample is noise");
         s.step(knobs(4), hot);
         assert_eq!((s.cap, s.slowed), (2, true), "below the 3 running, so the next waits");
-        for _ in 0..10 {
+        for _ in 0_i32..10_i32 {
             s.step(knobs(4), hot);
         }
         assert_eq!(s.cap, 1);
@@ -394,19 +399,19 @@ mod tests {
         let mut s = Slots::new(knobs(3), 10, 32 * GB);
         (s.cap, s.slowed) = (1, true);
         let calm = Usage { cpu: 100.0, mem: GB };
-        for _ in 0..5 {
+        for _ in 0_i32..5_i32 {
             s.step(knobs(3), calm);
         }
         assert_eq!((s.cap, s.slowed), (1, true), "30 s of calm first");
         s.step(knobs(3), calm);
         assert_eq!((s.cap, s.slowed), (2, false));
-        for _ in 0..30 {
+        for _ in 0_i32..30_i32 {
             s.step(knobs(3), calm);
         }
         assert_eq!(s.cap, 3, "never above max");
         let between = Usage { cpu: 600.0, mem: GB };
         s.cap = 2;
-        for _ in 0..30 {
+        for _ in 0_i32..30_i32 {
             s.step(knobs(3), between);
         }
         assert_eq!(s.cap, 2, "between 80% and the threshold holds the cap where it is");
@@ -463,8 +468,8 @@ mod tests {
         let at = |s: &mut Slots, v: serde_json::Value| s.remote = Some(v);
         let mut s = Slots::new(knobs(1), 4, GB);
         let idle = serde_json::json!({
-            "host": "mini", "cap": 2, "running": 1, "queued": 0, "version": "abc", "at": 1000,
-            "error": null
+            "host": "mini", "cap": 2_i32, "running": 1_i32, "queued": 0_i32, "version": "abc",
+            "at": 1_000_i32, "error": null
         });
         assert!(!s.remote_idle(1000, "abc", 0), "no reading yet");
         at(&mut s, idle.clone());
@@ -479,12 +484,12 @@ mod tests {
             r[k] = v;
             r
         };
-        at(&mut s, with("queued", 1.into()));
+        at(&mut s, with("queued", 1_i32.into()));
         assert!(
             !s.remote_idle(1000, "abc", 0) && s.remote_usable(1000, "abc"),
             "a CI job queued there goes first"
         );
-        at(&mut s, with("cap", 1.into()));
+        at(&mut s, with("cap", 1_i32.into()));
         assert!(!s.remote_idle(1000, "abc", 0), "its cap dropped to what runs");
         at(&mut s, with("version", "def".into()));
         assert!(!s.remote_usable(1000, "abc"), "another commit");

@@ -139,23 +139,23 @@ impl App {
         self.page = usize::from(inner.height);
         self.scroll = self.scroll.min(rows.len().saturating_sub(self.page));
         // The cursor follows the window when g/G or paging move it.
-        let shown = rows.len().min(self.scroll + self.page);
+        let shown = rows.len().min(self.scroll.saturating_add(self.page));
         self.cursor = self.cursor.clamp(self.scroll, shown.saturating_sub(1).max(self.scroll));
         if self.scroll > 0 {
             title = format!("{title} ↑{} (G to follow)", self.scroll);
         }
         f.render_widget(block.title(title), area);
-        let end = rows.len() - self.scroll;
+        let end = rows.len().saturating_sub(self.scroll);
         let start = end.saturating_sub(self.page);
         let cur = rows
             .len()
-            .checked_sub(self.cursor + 1)
+            .checked_sub(self.cursor.saturating_add(1))
             .and_then(|j| rows.get(j))
             .map(|(_, i)| *i);
-        for (k, (line, i)) in rows[start..end].iter().enumerate() {
-            let row =
-                Rect::new(inner.x, inner.y + u16::try_from(k).unwrap_or(u16::MAX), inner.width, 1);
-            let from_bottom = rows.len() - 1 - (start + k);
+        for (k, (line, i)) in rows.get(start..end).unwrap_or_default().iter().enumerate() {
+            let row_y = inner.y.saturating_add(u16::try_from(k).unwrap_or(u16::MAX));
+            let row = Rect::new(inner.x, row_y, inner.width, 1);
+            let from_bottom = rows.len().saturating_sub(1).saturating_sub(start.saturating_add(k));
             let line = if focused && cur == Some(*i) {
                 line.clone().on_dark_gray()
             } else {
@@ -163,7 +163,12 @@ impl App {
             };
             f.render_widget(line, row);
             self.hits.push((row, Act::Cursor(from_bottom)));
-            if self.view[*i].as_ref().is_some_and(|r| r.line.contains('\n')) {
+            if self
+                .view
+                .get(*i)
+                .and_then(Option::as_ref)
+                .is_some_and(|r| r.line.contains('\n'))
+            {
                 self.hits.push((row, Act::Toggle(*i)));
             }
         }
@@ -189,22 +194,23 @@ impl App {
             u16::try_from(Col::ALL.len())
                 .unwrap_or(u16::MAX)
                 .saturating_add(2)
-                .min(bottom_y.saturating_sub(anchor.y + 1)),
+                .min(bottom_y.saturating_sub(anchor.y.saturating_add(1))),
         );
         if h < 3 {
             self.input = None;
             self.msg = "pane too short for the metadata list".into();
             return;
         }
-        let area = Rect::new(anchor.x.min(screen.right().saturating_sub(w)), anchor.y + 1, w, h);
+        let x = anchor.x.min(screen.right().saturating_sub(w));
+        let area = Rect::new(x, anchor.y.saturating_add(1), w, h);
         f.render_widget(ratatui_widgets::clear::Clear, area);
         let block = Block::bordered().title(" metadata ");
         let inner = block.inner(area);
         f.render_widget(block, area);
         self.hits.push((screen, Act::Cancel));
         for (i, col) in Col::ALL.into_iter().enumerate().take(usize::from(inner.height)) {
-            let row =
-                Rect::new(inner.x, inner.y + u16::try_from(i).unwrap_or(u16::MAX), inner.width, 1);
+            let row_y = inner.y.saturating_add(u16::try_from(i).unwrap_or(u16::MAX));
+            let row = Rect::new(inner.x, row_y, inner.width, 1);
             let line = Line::from(format!(
                 " [{}] {:<width$}",
                 if self.meta.shown.contains(&col) { "✓" } else { " " },
@@ -220,53 +226,61 @@ impl App {
     /// it when it fits.
     pub(super) fn show_cursor(&mut self) {
         let entries: Vec<usize> = self.rows(self.logs_width()).iter().map(|(_, i)| *i).collect();
-        let Some(at) = entries.len().checked_sub(self.cursor + 1) else {
+        let Some(at) = entries.len().checked_sub(self.cursor.saturating_add(1)) else {
             return;
         };
         let (first, last) = record_span(&entries, at);
-        let len = entries.len();
-        self.scroll = reveal(self.scroll, self.page.max(1), len - 1 - first, len - 1 - last);
+        let top = entries.len().saturating_sub(1);
+        self.scroll = reveal(
+            self.scroll,
+            self.page.max(1),
+            top.saturating_sub(first),
+            top.saturating_sub(last),
+        );
     }
 
     /// Moves the log cursor to the next (`down`) or previous record. It rests on the record's last
     /// row, so the newest record is row 0 and keeps following new output.
     pub(super) fn step_record(&mut self, down: bool) {
         let entries: Vec<usize> = self.rows(self.logs_width()).iter().map(|(_, i)| *i).collect();
-        let Some(at) = entries.len().checked_sub(self.cursor + 1) else {
+        let Some(at) = entries.len().checked_sub(self.cursor.saturating_add(1)) else {
             return;
         };
         let (first, last) = record_span(&entries, at);
+        let next = last.saturating_add(1);
         let to = match down {
-            true if last + 1 < entries.len() => record_span(&entries, last + 1).1,
-            false if first > 0 => record_span(&entries, first - 1).1,
+            true if next < entries.len() => record_span(&entries, next).1,
+            false if first > 0 => record_span(&entries, first.saturating_sub(1)).1,
             _ => last,
         };
-        self.cursor = entries.len() - 1 - to;
+        self.cursor = entries.len().saturating_sub(1).saturating_sub(to);
         self.show_cursor();
     }
 
     /// Moves the log cursor to its record's last row, as `step_record` leaves it.
     pub(super) fn park_cursor(&mut self) {
         let entries: Vec<usize> = self.rows(self.logs_width()).iter().map(|(_, i)| *i).collect();
-        if let Some(at) = entries.len().checked_sub(self.cursor + 1) {
-            self.cursor = entries.len() - 1 - record_span(&entries, at).1;
+        if let Some(at) = entries.len().checked_sub(self.cursor.saturating_add(1)) {
+            self.cursor =
+                entries.len().saturating_sub(1).saturating_sub(record_span(&entries, at).1);
         }
     }
 
     /// Expands or collapses the record under the log cursor, keeping the cursor on it.
     pub(super) fn toggle_at_cursor(&mut self) {
         let rows = self.rows(self.logs_width());
-        let Some(&(_, i)) = rows.len().checked_sub(self.cursor + 1).and_then(|j| rows.get(j))
+        let Some(&(_, i)) =
+            rows.len().checked_sub(self.cursor.saturating_add(1)).and_then(|j| rows.get(j))
         else {
             return;
         };
-        if !self.view[i].as_ref().is_some_and(|r| r.line.contains('\n')) {
+        if !self.view.get(i).and_then(Option::as_ref).is_some_and(|r| r.line.contains('\n')) {
             return;
         }
         self.act(Act::Toggle(i));
         let toggled = self.rows(self.logs_width());
         if let Some(last) = toggled.iter().rposition(|(_, j)| *j == i) {
-            self.cursor = toggled.len() - 1 - last;
+            self.cursor = toggled.len().saturating_sub(1).saturating_sub(last);
             self.show_cursor();
         }
     }
@@ -284,14 +298,15 @@ impl App {
     ) {
         let rows = self.rows(self.logs_width());
         let (len, h) = (rows.len(), self.page.max(1));
-        let top = (len - self.scroll.min(len.saturating_sub(h))).saturating_sub(h);
+        let top = len.saturating_sub(self.scroll.min(len.saturating_sub(h))).saturating_sub(h);
+        let matches = |j: &usize| rows.get(*j).is_some_and(|r| pred(self, r));
         let found = if older {
-            (0..top).rev().find(|&j| pred(self, &rows[j]))
+            (0..top).rev().find(matches)
         } else {
-            (top + 1..len).find(|&j| pred(self, &rows[j]))
+            (top.saturating_add(1)..len).find(matches)
         };
         match found {
-            Some(j) => self.scroll = len.saturating_sub(j + h),
+            Some(j) => self.scroll = len.saturating_sub(j.saturating_add(h)),
             None => self.msg = "no further match".into(),
         }
     }
@@ -300,7 +315,7 @@ impl App {
 /// The first and last of the log rows (top down) that show the same entry as row `at`; `entries`
 /// holds each row's view entry, as `rows()` tags them.
 pub(super) fn record_span(entries: &[usize], at: usize) -> (usize, usize) {
-    let same = |k: &usize| entries[*k] == entries[at];
+    let same = |k: &usize| entries.get(*k) == entries.get(at);
     let first = (0..=at).rev().take_while(same).last().unwrap_or(at);
     let last = (at..entries.len()).take_while(same).last().unwrap_or(at);
     (first, last)
@@ -310,9 +325,9 @@ pub(super) fn record_span(entries: &[usize], at: usize) -> (usize, usize) {
 /// rows, and the whole record when it fits, scrolling no further than it needs; `top` and `bottom`
 /// are its first and last rows, from the bottom too.
 pub(super) const fn reveal(scroll: usize, page: usize, top: usize, bottom: usize) -> usize {
-    let fits = top - bottom < page;
-    if top >= scroll + page || (top < scroll && !fits) {
-        top + 1 - page
+    let fits = top.saturating_sub(bottom) < page;
+    if top >= scroll.saturating_add(page) || (top < scroll && !fits) {
+        top.saturating_add(1).saturating_sub(page)
     } else if bottom < scroll && fits {
         bottom
     } else {

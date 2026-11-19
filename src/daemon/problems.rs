@@ -1,5 +1,5 @@
 use super::history::{HISTORY, read_history, records};
-use super::{D, git, now_ms, repo_of, unix_ms, worktree};
+use super::{At as _, D, git, now_ms, repo_of, unix_ms, worktree};
 use crate::eco::{self, Level, Source, Target};
 use crate::logs::Record;
 use serde_json::{Value, json};
@@ -78,17 +78,18 @@ pub(super) fn build_problems(
             continue;
         };
         let Some((path, resolved)) =
-            resolve(i["path"].as_str().unwrap_or_default(), dir, root, &mut tracked)
+            resolve(i.at("path").as_str().unwrap_or_default(), dir, root, &mut tracked)
         else {
             continue;
         };
-        (i["path"], i["resolved"], i["cursor"]) =
-            (path.into(), resolved.into(), cursor.as_str().into());
+        *i.at_mut("path") = path.into();
+        *i.at_mut("resolved") = resolved.into();
+        *i.at_mut("cursor") = cursor.as_str().into();
         if seen.insert(spot(&i)) {
             items.push(i);
         }
     }
-    if failed && !items.iter().any(|i| i["kind"] == "error") {
+    if failed && !items.iter().any(|i| i.at("kind") == "error") {
         let errors: Vec<&(String, Record)> = recs
             .iter()
             .filter(|(_, r)| r.source == Source::Build && r.level == Level::Error)
@@ -131,10 +132,10 @@ pub(super) async fn save_problems(d: &D, id: &str, t: &Target, build_only: bool,
         build_problems(&records(&log, &pid), &dir, &root, build_only, failed)
     });
     let Ok(items) = found.await else { return };
-    let mut counts = json!({"error": 0, "warning": 0, "lint": 0});
+    let mut counts = json!({"error": 0_i32, "warning": 0_i32, "lint": 0_i32});
     for i in &items {
         let k = i["kind"].as_str().unwrap_or("warning");
-        counts[k] = (counts[k].as_u64().unwrap_or_default() + 1).into();
+        *counts.at_mut(k) = counts.at(k).as_u64().unwrap_or_default().saturating_add(1).into();
     }
     {
         let mut st = d.lock();
@@ -170,15 +171,16 @@ fn merge_problems(
     for (i, (r, f)) in runs.iter().enumerate() {
         for item in f["items"].as_array().into_iter().flatten() {
             let (name, dir) = target(r);
-            latest.insert((name, dir, s(&item["path"])), i);
+            _ = latest.insert((name, dir, s(item.at("path"))), i);
         }
     }
     let (mut out, mut at): (Vec<Value>, HashMap<_, usize>) = (vec![], HashMap::new());
     for ((name, dir, path), i) in latest {
-        let (run, file) = &runs[i];
-        if path.is_empty()
-            && runs[i + 1..].iter().any(|(r, _)| target(r) == (name.clone(), dir.clone()))
-        {
+        let Some((run, file)) = runs.get(i) else {
+            continue;
+        };
+        let later = || runs.iter().skip(i.saturating_add(1));
+        if path.is_empty() && later().any(|(r, _)| target(r) == (name.clone(), dir.clone())) {
             continue;
         }
         let items: Vec<&Value> = file["items"]
@@ -190,7 +192,7 @@ fn merge_problems(
         if items.iter().any(|it| it["resolved"] == true) {
             let since = run["since"].as_u64().unwrap_or_default();
             let rebuilt = |m: u64| {
-                runs[i + 1..].iter().any(|(r, _)| {
+                later().any(|(r, _)| {
                     target(r) == (name.clone(), dir.clone())
                         && r["stage"] != "unbuilt"
                         && r["since"].as_u64().is_some_and(|since_ms| since_ms > m)
@@ -210,22 +212,24 @@ fn merge_problems(
                 "ended_at": run["ended_at"]
             });
             if let Some(&k) = at.get(&spot(it)) {
-                if let Some(sources) = out[k]["sources"].as_array_mut() {
+                if let Some(sources) =
+                    out.get_mut(k).and_then(|o| o.at_mut("sources").as_array_mut())
+                {
                     sources.push(src);
                 }
             } else {
                 let mut item = it.clone();
                 if let Some(problem) = item.as_object_mut() {
-                    problem.remove("cursor");
+                    drop(problem.remove("cursor"));
                 }
-                item["sources"] = json!([src]);
-                at.insert(spot(it), out.len());
+                *item.at_mut("sources") = json!([src]);
+                _ = at.insert(spot(it), out.len());
                 out.push(item);
             }
         }
     }
-    for sources in out.iter_mut().filter_map(|item| item["sources"].as_array_mut()) {
-        sources.sort_by_key(|source| std::cmp::Reverse(source["ended_at"].as_u64()));
+    for sources in out.iter_mut().filter_map(|item| item.at_mut("sources").as_array_mut()) {
+        sources.sort_by_key(|source| std::cmp::Reverse(source.at("ended_at").as_u64()));
     }
     out.sort_by_key(|i| (s(&i["path"]), i["line"].as_u64()));
     out
@@ -281,21 +285,21 @@ fn todo_item(hit: &str) -> Option<Value> {
     let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
     let whole = |i: usize, tag: &str| {
         !word(text.get(..i).and_then(|s| s.chars().next_back()))
-            && !word(text.get(i + tag.len()..).and_then(|s| s.chars().next()))
+            && !word(text.get(i.saturating_add(tag.len())..).and_then(|s| s.chars().next()))
     };
     let hits = ["TODO", "FIXME", "HACK"]
         .into_iter()
         .flat_map(|tag| text.match_indices(tag).filter(move |(i, _)| whole(*i, tag)));
     let (col, tag) = hits.min_by_key(|(i, _)| *i)?;
     let message = text
-        .get(col + tag.len()..)?
+        .get(col.saturating_add(tag.len())..)?
         .trim_start_matches(|c: char| c == ':' || c.is_whitespace())
         .trim_end_matches("*/")
         .trim();
     let line: u64 = line.parse().ok()?;
     Some(json!({
         "kind": "todo", "tag": tag, "rule": null, "path": path, "resolved": true, "line": line,
-        "col": col + 1, "message": message, "sources": "scan"
+        "col": col.saturating_add(1), "message": message, "sources": "scan"
     }))
 }
 
@@ -400,12 +404,15 @@ fn added_since_base(root: &Path) -> (Value, Option<String>, Option<Added>) {
 /// Each item's `new`: on a line `added` has, or without a file; null for all without `added`.
 fn mark_new(items: &mut [Value], added: Option<&Added>) {
     for i in items {
-        let ranges = added.map(|a| a.get(i["path"].as_str().unwrap_or_default()));
-        let line = i["line"].as_u64().unwrap_or_default();
-        let fileless = i["path"] == "";
-        i["new"] = ranges
+        let ranges = added.map(|a| a.get(i.at("path").as_str().unwrap_or_default()));
+        let line = i.at("line").as_u64().unwrap_or_default();
+        let fileless = i.at("path") == "";
+        *i.at_mut("new") = ranges
             .map(|r| {
-                fileless || r.is_some_and(|r| r.iter().any(|(s, c)| (*s..s + c).contains(&line)))
+                fileless
+                    || r.is_some_and(|r| {
+                        r.iter().any(|(s, c)| (*s..s.saturating_add(*c)).contains(&line))
+                    })
             })
             .into();
     }
@@ -413,10 +420,10 @@ fn mark_new(items: &mut [Value], added: Option<&Added>) {
 
 /// `items`' totals by kind.
 fn count(items: &mut dyn Iterator<Item = &Value>) -> Value {
-    let mut t = json!({"error": 0, "warning": 0, "lint": 0, "todo": 0});
+    let mut t = json!({"error": 0_i32, "warning": 0_i32, "lint": 0_i32, "todo": 0_i32});
     for i in items {
         let k = i["kind"].as_str().unwrap_or("warning");
-        t[k] = (t[k].as_u64().unwrap_or_default() + 1).into();
+        *t.at_mut(k) = t.at(k).as_u64().unwrap_or_default().saturating_add(1).into();
     }
     t
 }
@@ -453,7 +460,8 @@ fn against_base(
     let tally = |ids: Vec<&(String, String, String)>| {
         let mut t = serde_json::Map::new();
         for (_, k, _) in ids {
-            t.insert(k.clone(), (t.get(k).and_then(Value::as_u64).unwrap_or_default() + 1).into());
+            let n = t.get(k).and_then(Value::as_u64).unwrap_or_default().saturating_add(1);
+            drop(t.insert(k.clone(), n.into()));
         }
         Value::Object(t)
     };
@@ -502,7 +510,7 @@ pub(super) fn problems(d: &D, cwd: &Path, rescan: bool, only_new: bool) -> Value
     let mut items = merge_problems(&runs, |_, path| mtime(&root.join(path)));
 
     let scan = todo_scan(&root, rescan);
-    let todos = scan["items"].as_array().cloned().unwrap_or_default();
+    let todos = scan.at("items").as_array().cloned().unwrap_or_default();
     let at = |i: &Value| (i["path"].clone(), i["line"].clone());
     // SwiftLint's TODO rule, at a TODO the scan has: the scan's item stands.
     let linted = |i: &Value| {
@@ -545,12 +553,12 @@ pub(super) fn problems(d: &D, cwd: &Path, rescan: bool, only_new: bool) -> Value
             .rev()
             .find(|(r, _)| r["stage"] != "unbuilt")
             .map(|(r, _)| r.clone());
-        builds.insert(
+        drop(builds.insert(
             name.clone(),
             newest.map_or(Value::Null, |r| {
                 against_base(&r, &there_runs, &items, &name, linted, mtime)
             }),
-        );
+        ));
     }
     // After the comparison, which needs every item.
     if only_new {
@@ -558,14 +566,14 @@ pub(super) fn problems(d: &D, cwd: &Path, rescan: bool, only_new: bool) -> Value
     }
     let totals = count(&mut items.iter());
     let new_totals = added.is_some().then(|| count(&mut items.iter().filter(|i| i["new"] == true)));
-    base["builds"] = builds.into();
+    *base.at_mut("builds") = builds.into();
     json!({
         "root": root,
         "items": items,
         "totals": totals,
         "new_totals": new_totals,
         "base": base,
-        "scan": {"scanned_at": scan["scanned_at"], "error": scan["error"]},
+        "scan": {"scanned_at": scan.at("scanned_at"), "error": scan.at("error")},
     })
 }
 
@@ -589,7 +597,7 @@ mod tests {
         };
         let item = |path: &str, kind: &str, line: u64| {
             json!({
-                "kind": kind, "path": path, "resolved": true, "line": line, "col": 1,
+                "kind": kind, "path": path, "resolved": true, "line": line, "col": 1_i32,
                 "message": "m", "cursor": "x@0"
             })
         };
@@ -666,8 +674,8 @@ mod tests {
         assert_eq!(
             found,
             [
-                (json!("Sources/A.swift"), json!(false), json!(3)),
-                (json!("Sources/A.swift"), json!(false), json!(9))
+                (json!("Sources/A.swift"), json!(false), json!(3_i32)),
+                (json!("Sources/A.swift"), json!(false), json!(9_i32))
             ],
             "a repeat is one; the same message on another line isn't"
         );
@@ -779,12 +787,12 @@ mod tests {
         };
         let mut log = LogFile::open(&d.log_path("failed")).unwrap();
         for (_, r) in &signing {
-            log.append(r);
+            _ = log.append(r);
         }
         d.lock().procs.push(my_app("failed", vec![], &Lease::default(), false));
         save_problems(&d, "failed", &t, true, true).await;
         let problems = d.lock().procs[0].problems.clone();
-        assert_eq!(problems, Some(json!({"error": 1, "warning": 1, "lint": 0})));
+        assert_eq!(problems, Some(json!({"error": 1_i32, "warning": 1_i32, "lint": 0_i32})));
     }
 
     #[test]
@@ -837,7 +845,7 @@ mod tests {
         let hit = todo_item("a.rs:3:    // TODO(jan): fix: this */").unwrap();
         assert_eq!(
             (&hit["tag"], &hit["col"], &hit["message"]),
-            (&json!("TODO"), &json!(8), &json!("(jan): fix: this"))
+            (&json!("TODO"), &json!(8_i32), &json!("(jan): fix: this"))
         );
         assert!(todo_item("a.rs:1:TODOS and todo").is_none(), "whole words, case-sensitive");
     }

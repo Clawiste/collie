@@ -78,7 +78,7 @@ fn timeout_error(d: &D, id: &str, p: &Proc) -> anyhow::Error {
 }
 
 pub(super) async fn wait(d: &D, id: &str, until: &str, timeout: Option<u64>) -> Result<Value> {
-    let deadline = timeout.map(|ms| Instant::now() + Duration::from_millis(ms));
+    let deadline = timeout.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
     // ponytail: 100ms poll inside the daemon; drive it from the broadcast channel if latency
     // matters
     loop {
@@ -170,8 +170,8 @@ mod tests {
             wake: tokio::sync::Notify::default(),
         });
         for (id, state, code, signal) in [
-            ("e", St::Exited, Some(0), None),
-            ("k", St::Crashed, None, Some(9)),
+            ("e", St::Exited, Some(0_i32), None),
+            ("k", St::Crashed, None, Some(9_i32)),
             ("t", St::TimedOut, None, None),
         ] {
             let mut p = my_app(id, vec![], &Lease::default(), true);

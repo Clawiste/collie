@@ -1,4 +1,5 @@
 use super::{Ctx, Target, Xcode};
+use crate::daemon::At as _;
 use anyhow::{Result, bail};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -17,9 +18,9 @@ impl Xcode {
                 "-project"
             };
             let mut cmd = Command::new("xcodebuild");
-            cmd.envs(&ctx.env);
+            _ = cmd.envs(&ctx.env);
             if let Some(dev) = developer_dir(&t.dir, apps)? {
-                cmd.env("DEVELOPER_DIR", dev);
+                _ = cmd.env("DEVELOPER_DIR", dev);
             }
             // An app scheme's tests are the target `<scheme> (test)`; detection refuses a scheme of
             // that name next to the app.
@@ -30,14 +31,14 @@ impl Xcode {
             } else {
                 &t.name
             };
-            cmd.args([flag, container, "-scheme", scheme]).current_dir(&t.dir);
+            _ = cmd.args([flag, container, "-scheme", scheme]).current_dir(&t.dir);
             Ok(cmd)
         };
         let mut cmd = base()?;
         if let Some(udid) = ctx.device.as_deref().or(ctx.simulator.as_deref()) {
-            cmd.args(["-destination", &format!("id={udid}")]);
+            _ = cmd.args(["-destination", &format!("id={udid}")]);
         } else if let Some(d) = generic_destination(base()?) {
-            cmd.args(["-destination", d]);
+            _ = cmd.args(["-destination", d]);
         }
         Ok(cmd)
     }
@@ -69,7 +70,7 @@ fn generic_destination(mut xb: Command) -> Option<&'static str> {
         let platforms: Vec<&str> = all
             .as_array()?
             .iter()
-            .filter_map(|e| e["buildSettings"]["SUPPORTED_PLATFORMS"].as_str())
+            .filter_map(|e| e.at("buildSettings").at("SUPPORTED_PLATFORMS").as_str())
             .flat_map(|s| s.split(' '))
             .collect();
         generic_for(&platforms)

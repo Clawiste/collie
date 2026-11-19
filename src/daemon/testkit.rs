@@ -29,7 +29,7 @@ pub(super) fn ci_dib(id: u64, pid: u32, started: &str, acquired_at: u64) -> Leas
         pid: Some(pid),
         pid_started: at,
         acquired_at,
-        expires_at: acquired_at + TTL_MS,
+        expires_at: acquired_at.saturating_add(TTL_MS),
         ..Default::default()
     }
 }

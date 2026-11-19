@@ -1,7 +1,7 @@
 use super::fmt::{ago, level_style, text};
 use super::sidebar::{badge, heads, quiet_text, remote_slots};
 use super::{Act, App, Focus, Input, Item, MSG_FOR, NARROW, Prompt, WIDE};
-use crate::daemon::{now_ms, who};
+use crate::daemon::{At as _, now_ms, who};
 use crate::eco::{Level, Source};
 use ratatui_core::layout::{Constraint, Layout, Rect};
 use ratatui_core::style::{Style, Stylize as _};
@@ -35,7 +35,7 @@ impl App {
             if let Some(a) = act {
                 self.hits.push((r, a));
             }
-            x += w;
+            x = x.saturating_add(w);
         }
     }
 
@@ -49,7 +49,9 @@ impl App {
         let running_rows = u16::try_from(if secs.is_empty() {
             0
         } else {
-            secs.len() + (0..secs.len()).filter(|&i| heads(&secs, i)).count() + 2
+            secs.len()
+                .saturating_add((0..secs.len()).filter(|&i| heads(&secs, i)).count())
+                .saturating_add(2)
         })
         .unwrap_or(u16::MAX);
         let (running_area, tabs_area, right) = if !self.sidebar {
@@ -59,7 +61,7 @@ impl App {
                 Layout::horizontal([Constraint::Length(36), Constraint::Min(1)]).areas(main);
             let [t, r] = Layout::vertical([
                 Constraint::Min(1),
-                Constraint::Length(running_rows.min(left.height * 2 / 5)),
+                Constraint::Length(running_rows.min(left.height.saturating_mul(2).div_euclid(5))),
             ])
             .areas(left);
             (r, t, right)
@@ -67,11 +69,16 @@ impl App {
             let tab_rows = u16::try_from(match self.tab {
                 Focus::Targets => self.items.len(),
                 Focus::History => self.runs.len(),
-                Focus::Dibs => self.leases() + self.status["queue"].as_array().map_or(0, Vec::len),
-                _ => 1,
+                Focus::Dibs => self
+                    .leases()
+                    .saturating_add(self.status.at("queue").as_array().map_or(0, Vec::len)),
+                Focus::Running | Focus::Tests | Focus::Problems | Focus::Logs => 1,
             })
             .unwrap_or(u16::MAX);
-            let band = running_rows.max(tab_rows + 2).max(5).min(main.height * 2 / 5);
+            let band = running_rows
+                .max(tab_rows.saturating_add(2))
+                .max(5)
+                .min(main.height.saturating_mul(2).div_euclid(5));
             let [top, right] =
                 Layout::vertical([Constraint::Length(band), Constraint::Min(1)]).areas(main);
             let [t, r] = match running_rows {
@@ -133,14 +140,20 @@ impl App {
         self.pick = self.pick.min(n.saturating_sub(1));
         let title = match input {
             Input::Device => {
-                format!(" {}▏ {}/{n} ", self.device, if n == 0 { 0 } else { self.pick + 1 })
+                format!(
+                    " {}▏ {}/{n} ",
+                    self.device,
+                    if n == 0 { 0 } else { self.pick.saturating_add(1) }
+                )
             }
-            _ => String::new(),
+            Input::Filter | Input::Search | Input::Runtime | Input::Meta | Input::Help => {
+                String::new()
+            }
         };
         let screen = f.area();
         let inner_w = labels
             .iter()
-            .map(|l| l.chars().count() + 4)
+            .map(|l| l.chars().count().saturating_add(4))
             .max()
             .unwrap_or(0)
             .max(title.chars().count())
@@ -149,7 +162,7 @@ impl App {
         // No anchor: the pane is too short to draw the selector line at all.
         let anchor = anchor.unwrap_or_else(|| Rect { y: bottom_y, ..Rect::default() });
         let left = anchor.x.min(screen.right().saturating_sub(w));
-        let top = anchor.y + 1;
+        let top = anchor.y.saturating_add(1);
         let room = bottom_y.saturating_sub(top);
         if room < 3 {
             self.input = None;
@@ -158,10 +171,10 @@ impl App {
         }
         let h = u16::try_from(n.max(1)).unwrap_or(u16::MAX).saturating_add(2).min(room);
         let area = Rect::new(left, top, w, h);
-        let shown = usize::from(h - 2);
+        let shown = usize::from(h.saturating_sub(2));
         // The window follows the highlight, centred where possible, so the wheel needs no scroll
         // offset of its own.
-        let start = self.pick.saturating_sub(shown / 2).min(n.saturating_sub(shown));
+        let start = self.pick.saturating_sub(shown.div_euclid(2)).min(n.saturating_sub(shown));
         f.render_widget(ratatui_widgets::clear::Clear, area);
         let block = Block::bordered().title(title);
         let inner = block.inner(area);
@@ -170,13 +183,12 @@ impl App {
         if n == 0 {
             f.render_widget(Line::from(" no match").dim(), Rect { height: 1, ..inner });
         }
-        for (k, i) in (start..n).take(shown).enumerate() {
-            let row =
-                Rect::new(inner.x, inner.y + u16::try_from(k).unwrap_or(u16::MAX), inner.width, 1);
+        for (k, (i, name)) in labels.iter().enumerate().skip(start).take(shown).enumerate() {
+            let row_y = inner.y.saturating_add(u16::try_from(k).unwrap_or(u16::MAX));
+            let row = Rect::new(inner.x, row_y, inner.width, 1);
             let label = format!(
-                " {} {:<width$}",
+                " {} {name:<width$}",
                 if now == Some(i) { "•" } else { " " },
-                labels[i],
                 width = usize::from(inner.width)
             );
             let mut line = Line::from(label);
@@ -216,35 +228,37 @@ impl App {
         match &p {
             Some(p) => {
                 info.push(badge(p));
-                if let Some(s) = progress_text(&p["progress"], narrow) {
+                if let Some(s) = progress_text(p.at("progress"), narrow) {
                     info.push(format!(" {s}").dim());
                 }
-                if p["scope"] == "build-only" {
+                if p.at("scope") == "build-only" {
                     info.push(" (build only)".dim());
                 }
                 if let Some(q) = quiet_text(p, now_ms()) {
                     info.push(format!(" {q}").yellow());
                 }
-                info.push(format!("  {}", who(text(&p["holder"]), p["agent"].as_str())).into());
-                let since = p["since"].as_u64().unwrap_or_default();
-                info.push(p["ended_at"].as_u64().map_or_else(
+                info.push(
+                    format!("  {}", who(text(p.at("holder")), p.at("agent").as_str())).into(),
+                );
+                let since = p.at("since").as_u64().unwrap_or_default();
+                info.push(p.at("ended_at").as_u64().map_or_else(
                     || format!("  up {}", ago(now_ms().saturating_sub(since))).dim(),
                     |end| format!("  took {}", ago(end.saturating_sub(since))).dim(),
                 ));
                 // A run sent there as it starts doesn't await a slot here, but is moving while its
                 // copy syncs.
                 if let (Some(h), true) = (
-                    p["remote"]["name"].as_str(),
-                    p["awaits_slot"] == true || p["remote"]["id"].is_null(),
+                    p.at("remote").at("name").as_str(),
+                    p.at("awaits_slot") == true || p.at("remote").at("id").is_null(),
                 ) {
-                    let doing = if p["remote"]["id"].is_null() {
+                    let doing = if p.at("remote").at("id").is_null() {
                         "moving to"
                     } else {
                         "queued for a build slot on"
                     };
                     info.push(format!("  {doing} {h}").yellow());
-                } else if p["awaits_slot"] == true {
-                    let b = &self.status["builds"];
+                } else if p.at("awaits_slot") == true {
+                    let b = self.status.at("builds");
                     let busy = b["running"].as_array().map_or(0, Vec::len);
                     let there =
                         remote_slots(&b["remote"]).map_or(String::new(), |r| format!("; {r}"));
@@ -252,18 +266,21 @@ impl App {
                         format!("  queued for a build slot ({busy} of {} busy{there})", b["cap"])
                             .yellow(),
                     );
-                } else if p["state"] == "queued" {
-                    let udid = &p["device"]["udid"];
-                    let lease = self.status["leases"]
+                } else if p.at("state") == "queued" {
+                    let udid = p.at("device").at("udid");
+                    let lease = self
+                        .status
+                        .at("leases")
                         .as_array()
                         .into_iter()
                         .flatten()
-                        .find(|l| &l["device"]["udid"] == udid);
+                        .find(|l| l.at("device").at("udid") == udid);
                     let behind = lease.map_or(String::new(), |l| {
-                        format!(" behind {}", who(text(&l["holder"]), l["agent"].as_str()))
+                        format!(" behind {}", who(text(l.at("holder")), l.at("agent").as_str()))
                     });
                     info.push(
-                        format!("  queued for {}{behind}", text(&p["device"]["name"])).yellow(),
+                        format!("  queued for {}{behind}", text(p.at("device").at("name")))
+                            .yellow(),
                     );
                 }
             }
@@ -276,9 +293,10 @@ impl App {
         self.strip(f, Rect { height: 1, ..area }, first);
 
         let buttons = self.header_buttons(&it, p.as_ref(), narrow);
-        self.strip(f, Rect { y: area.y + 1, height: 1, ..area }, buttons);
+        let (y1, y2) = (area.y.saturating_add(1), area.y.saturating_add(2));
+        self.strip(f, Rect { y: y1, height: 1, ..area }, buttons);
         if let Some((_, cur)) = self.sim_choice().filter(|_| area.height > 2) {
-            self.draw_sim(f, Rect { y: area.y + 2, height: 1, ..area }, narrow, &cur, p.as_ref());
+            self.draw_sim(f, Rect { y: y2, height: 1, ..area }, narrow, &cur, p.as_ref());
         }
     }
 
@@ -457,12 +475,12 @@ impl App {
                 Some(Act::Edit(Input::Search)),
             ),
         ];
-        let (mut errors, mut warnings) = (0, 0);
+        let (mut errors, mut warnings) = (0_usize, 0_usize);
         for r in self.view.iter().flatten() {
             match r.level {
-                Level::Error => errors += 1,
-                Level::Warn => warnings += 1,
-                _ => {}
+                Level::Error => errors = errors.saturating_add(1),
+                Level::Warn => warnings = warnings.saturating_add(1),
+                Level::Info | Level::Debug => {}
             }
         }
         let chips = |numbers: bool| -> Vec<(Span<'static>, Option<Act>)> {
@@ -501,16 +519,24 @@ impl App {
             chips
         };
         let width = |c: &[(Span<'_>, Option<Act>)]| c.iter().map(|(s, _)| s.width()).sum::<usize>();
-        let lead = if narrow { 0 } else { width(&spans) + 2 };
+        let lead = if narrow { 0 } else { width(&spans).saturating_add(2) };
         let full = chips(true);
-        let chips = if lead + width(&full) <= usize::from(area.width) {
+        let chips = if lead.saturating_add(width(&full)) <= usize::from(area.width) {
             full
         } else {
             chips(false)
         };
         if narrow {
             self.strip(f, Rect { height: 1, ..area }, spans);
-            self.strip(f, Rect { y: area.y + 1, height: 1, ..area }, chips);
+            self.strip(
+                f,
+                Rect {
+                    y: area.y.saturating_add(1),
+                    height: 1,
+                    ..area
+                },
+                chips,
+            );
         } else {
             spans.push(("  ".into(), None));
             spans.extend(chips);
@@ -566,7 +592,7 @@ impl App {
         if self.prompt.is_none() && self.input.is_none() {
             let keys: Span<'static> = "  ? keys".dim();
             let w = u16::try_from(keys.width()).unwrap_or(u16::MAX).min(area.width);
-            line.width -= w;
+            line.width = line.width.saturating_sub(w);
             let at = Rect { x: line.right(), width: w, ..area };
             self.strip(f, at, vec![(keys, Some(Act::Edit(Input::Help)))]);
         }
@@ -626,7 +652,7 @@ impl App {
             }
             _ => {
                 let sim = match self.sim_choice() {
-                    Some((_, c)) if c["physical"].is_object() => "i destination  tab next",
+                    Some((_, c)) if c.at("physical").is_object() => "i destination  tab next",
                     Some(_) => "d device  i runtime",
                     None => "o open  tab next",
                 };
@@ -645,16 +671,18 @@ pub(super) fn chip(label: &str, on: bool, a: Act) -> (Span<'static>, Option<Act>
 /// build's count), `target 2/4 · 57 steps` with no total, or past an estimated one; `narrow`, the
 /// count alone. None without progress.
 pub(crate) fn progress_text(pr: &Value, narrow: bool) -> Option<String> {
-    let (done, unit) = (pr["done"].as_u64()?, pr["unit"].as_str()?);
-    let est = if pr["estimated"] == true { "~" } else { "" };
-    let total = pr["total"].as_u64().filter(|&t| est.is_empty() || done <= t);
+    let (done, unit) = (pr.at("done").as_u64()?, pr.at("unit").as_str()?);
+    let est = if pr.at("estimated") == true { "~" } else { "" };
+    let total = pr.at("total").as_u64().filter(|&t| est.is_empty() || done <= t);
     let count =
         total.map_or_else(|| format!("{done} {unit}"), |t| format!("{est}{done}/{t} {unit}"));
-    let lead = match (narrow, pr["targets"].as_object(), total) {
-        (false, Some(t), _) => format!("target {}/{} · ", t["started"], t["total"]),
-        (false, None, Some(t)) if est.is_empty() => {
-            let n = usize::try_from((done * 8 / t.max(1)).min(8)).unwrap_or(8);
-            format!("{}{} ", "▓".repeat(n), "░".repeat(8 - n))
+    let targets = pr.at("targets");
+    let lead = match (narrow, targets.is_object(), total) {
+        (false, true, _) => format!("target {}/{} · ", targets.at("started"), targets.at("total")),
+        (false, false, Some(t)) if est.is_empty() => {
+            let n =
+                usize::try_from(done.saturating_mul(8).div_euclid(t.max(1)).min(8)).unwrap_or(8);
+            format!("{}{} ", "▓".repeat(n), "░".repeat(8_usize.saturating_sub(n)))
         }
         _ => String::new(),
     };
@@ -673,7 +701,7 @@ mod tests {
         let mut app = App::new(mpsc::channel().0, "/w".into());
         let mut term = Terminal::new(TestBackend::new(80, 1)).unwrap();
         let mut bottom = |pane: &mut App| {
-            term.draw(|f| pane.draw_bottom(f, f.area())).unwrap();
+            _ = term.draw(|f| pane.draw_bottom(f, f.area())).unwrap();
         };
         app.msg = "stopped dev".into();
         bottom(&mut app);
@@ -691,7 +719,7 @@ mod tests {
         let mut app = App::new(mpsc::channel().0, "/w".into());
         let mut term = Terminal::new(TestBackend::new(80, 1)).unwrap();
         let mut bottom = |pane: &mut App| {
-            term.draw(|f| pane.draw_bottom(f, f.area())).unwrap();
+            _ = term.draw(|f| pane.draw_bottom(f, f.area())).unwrap();
         };
         app.msg = "no further match".into();
         bottom(&mut app);
@@ -711,7 +739,7 @@ mod tests {
         let mut app = App::new(mpsc::channel().0, "/w".into());
         let mut term = Terminal::new(TestBackend::new(100, 1)).unwrap();
         let mut bottom = |pane: &mut App| {
-            term.draw(|f| pane.draw_bottom(f, f.area())).unwrap();
+            _ = term.draw(|f| pane.draw_bottom(f, f.area())).unwrap();
             (0..100).map(|x| term.backend().buffer()[(x, 0)].symbol()).collect::<String>()
         };
         app.on_event(&serde_json::json!({"event": "gone"}));
@@ -728,7 +756,7 @@ mod tests {
         app.no_targets = "Project.swift found, run `tuist generate`".into();
         let mut term = Terminal::new(TestBackend::new(100, 2)).unwrap();
         let mut header = |pane: &mut App| {
-            term.draw(|f| pane.draw_header(f, f.area(), false)).unwrap();
+            _ = term.draw(|f| pane.draw_header(f, f.area(), false)).unwrap();
             (0..100).map(|x| term.backend().buffer()[(x, 0)].symbol()).collect::<String>()
         };
         assert!(!header(&mut app).contains("Project.swift"), "the targets tab says it");
@@ -749,7 +777,7 @@ mod tests {
         }]});
         app.run = Some("1".into());
         let mut term = Terminal::new(TestBackend::new(100, 2)).unwrap();
-        term.draw(|f| app.draw_header(f, f.area(), false)).unwrap();
+        _ = term.draw(|f| app.draw_header(f, f.area(), false)).unwrap();
         let line: String = (0..100).map(|x| term.backend().buffer()[(x, 0)].symbol()).collect();
         assert!(line.starts_with("app [building] (build only) quiet 12m  "), "{line}");
     }

@@ -116,7 +116,7 @@ fn tap_tests(recs: &[(String, Record)]) -> Vec<Value> {
         .collect();
     let (mut path, mut tests): (Vec<(usize, String)>, Vec<Value>) = (vec![], vec![]);
     for (k, (cursor, l)) in lines.iter().enumerate() {
-        let (indent, t) = (l.len() - l.trim_start().len(), l.trim());
+        let (indent, t) = (l.len().saturating_sub(l.trim_start().len()), l.trim());
         if let Some(name) = t.strip_prefix("# Subtest: ") {
             path.push((indent, name.into()));
             continue;
@@ -134,9 +134,10 @@ fn tap_tests(recs: &[(String, Record)]) -> Vec<Value> {
                 .unwrap_or_default()
                 .into()
         });
-        let opened = lines.get(k + 1).is_some_and(|(_, next)| next.trim() == "---");
-        let block: Vec<&str> = lines[k + 1..]
+        let opened = lines.get(k.saturating_add(1)).is_some_and(|(_, next)| next.trim() == "---");
+        let block: Vec<&str> = lines
             .iter()
+            .skip(k.saturating_add(1))
             .map(|(_, below)| below.trim())
             .take_while(|below| opened && *below != "...")
             .collect();
@@ -238,7 +239,7 @@ impl Ecosystem for Task {
             Err(e) => return failing(&e),
         };
         let mut cmd = Command::new("sh");
-        cmd.args(["-c", &format!("{line} \"$@\""), "sh"]).current_dir(&t.dir);
+        _ = cmd.args(["-c", &format!("{line} \"$@\""), "sh"]).current_dir(&t.dir);
         boot_first(ctx, cmd)
     }
 
@@ -457,9 +458,9 @@ mod tests {
                 &xc["failure"]["message"]
             ),
             (
-                &json!(1194),
+                &json!(1_194_i32),
                 &json!("/tmp/xfail/Tests/SumTests/SumTests.swift"),
-                &json!(10),
+                &json!(10_i32),
                 &json!("")
             ),
             "`XCTFail()`: no message"
@@ -472,9 +473,9 @@ mod tests {
                 &st["failure"]["message"]
             ),
             (
-                &json!(17),
+                &json!(17_i32),
                 &json!("SumTests.swift"),
-                &json!(6),
+                &json!(6_i32),
                 &json!("Expectation failed: Sum.add(1, 2) == 4")
             )
         );
@@ -513,7 +514,7 @@ mod tests {
         let f = &v["tests"][1]["failure"];
         assert_eq!(
             (&f["file"], &f["line"], &f["message"]),
-            (&json!("src/lib.rs"), &json!(15), &json!("assertion `left == right` failed")),
+            (&json!("src/lib.rs"), &json!(15_i32), &json!("assertion `left == right` failed")),
             "from the joined record"
         );
 
@@ -543,9 +544,9 @@ mod tests {
             ),
             (
                 &json!("/w/x.test.js"),
-                &json!(5),
+                &json!(5_i32),
                 &json!("Expected values to be strictly equal:"),
-                &json!(1)
+                &json!(1_i32)
             )
         );
         let swift = include_str!("../../tests/fixtures/exec-swift-testing.txt");

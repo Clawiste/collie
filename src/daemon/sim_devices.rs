@@ -34,7 +34,7 @@ pub(super) async fn new_sim(
     // repeat across daemons, so `collie <id>` alone could name another daemon's device.
     let (id, temp) = {
         let mut st = d.lock();
-        st.leases.creating += 1;
+        st.leases.creating = st.leases.creating.saturating_add(1);
         let id = st.leases.reserve();
         let temp = format!("collie {id} creating {}-{}", std::process::id(), now_ms());
         st.leases.pending.push(temp.clone());
@@ -86,7 +86,7 @@ pub(super) async fn new_sim(
     let (note, slimmed);
     let mut l = {
         let mut st = d.lock();
-        st.leases.creating -= 1;
+        st.leases.creating = st.leases.creating.saturating_sub(1);
         st.leases.pending.retain(|n| *n != temp);
         let mut sim = match sim.map_err(anyhow::Error::from).and_then(|r| r) {
             Ok((sim, got_note, got_slimmed)) => {
@@ -159,8 +159,8 @@ pub(super) async fn retire_sims(d: D, mut rx: mpsc::UnboundedReceiver<String>) {
 /// before a graceful exit, so stopping doesn't leave devices until the next start.
 /// Capped at 15 s: a retirement takes 1–5 s, and launchd kills a job 20 s after SIGTERM by default.
 pub(super) async fn drain_retirements(d: &D) {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while d.lock().leases.retiring() && Instant::now() < deadline {
+    let deadline = Instant::now().checked_add(Duration::from_secs(15));
+    while d.lock().leases.retiring() && deadline.is_some_and(|at| Instant::now() < at) {
         sleep(Duration::from_millis(100)).await;
     }
 }
@@ -292,7 +292,7 @@ mod tests {
         );
         assert_eq!(d.lock().leases.devices, ["toy:FAKE1"], "recorded under its platform");
         // Released, it is retired on its own platform.
-        d.lock().leases.release(l.id, 0);
+        drop(d.lock().leases.release(l.id, 0));
         let key = rx.try_recv().unwrap();
         eco::retire_device(&[&eco::Ios, &ToyPlatform], &key).unwrap();
         assert_eq!(

@@ -224,13 +224,13 @@ async fn start_offloaded(
         return Err(e);
     }
     d.changed();
-    stop_where(d, |other| s.same(other) && other.id != id).await;
+    drop(stop_where(d, |other| s.same(other) && other.id != id).await);
     let why = if p["offload"] == "always" {
         "--remote"
     } else {
         "local build slots full"
     };
-    log.append(&Record {
+    _ = log.append(&Record {
         ts: now_ms(),
         source: Source::Build,
         level: Level::Info,
@@ -239,7 +239,7 @@ async fn start_offloaded(
     match start_remote(d, id).await {
         Ok(rid) => {
             let v = d.lock().procs.iter().find(|pr| pr.id == id).map(|pr| json!(pr));
-            tokio::spawn(mirror(Arc::clone(d), id.to_owned(), Some(rid), Mutex::new(log)));
+            drop(tokio::spawn(mirror(Arc::clone(d), id.to_owned(), Some(rid), Mutex::new(log))));
             v.map(Ok)
                 .ok_or_else(|| coded("stopped", format!("{name} was stopped while starting")))
         }
@@ -314,7 +314,7 @@ async fn check_udid_and_slim(
     args: &[String],
 ) -> Result<Option<Vec<String>>> {
     if kind.is_none() && phone.is_none() {
-        with_udid(args.to_vec(), None)?;
+        drop(with_udid(args.to_vec(), None)?);
     }
     let p = s.p;
     let slim = slim_for(&p["slim"], &choice["slim"], phone.is_some())?;
@@ -389,7 +389,7 @@ async fn new_run_sim(
     let started = now_ms();
     let (l, note, slimmed) = new_sim(d, pf, s.holder, s.agent.clone(), spec, true).await?;
     if let Some((level, line)) = note {
-        log.append(&Record {
+        _ = log.append(&Record {
             ts: now_ms(),
             source: Source::Build,
             level,
@@ -404,9 +404,9 @@ async fn new_run_sim(
         };
         let line = format!(
             "collie: simulator created and slimmed{but} in {}",
-            crate::tui::ago(now_ms() - started)
+            crate::tui::ago(now_ms().saturating_sub(started))
         );
-        log.append(&Record {
+        _ = log.append(&Record {
             ts: now_ms(),
             source: Source::Build,
             level: Level::Info,
@@ -414,14 +414,14 @@ async fn new_run_sim(
         });
     }
     if let Err(e) = slimmed {
-        log.append(&Record {
+        _ = log.append(&Record {
             ts: now_ms(),
             source: Source::Build,
             level: Level::Error,
             line: format!("collie: {e:#}"),
         });
         // Possibly half slimmed: retired now, never carried as stock.
-        d.lock().leases.release(l.id, now_ms());
+        drop(d.lock().leases.release(l.id, now_ms()));
         d.changed();
         return Err(e);
     }
@@ -473,7 +473,7 @@ fn settle(
         // Stopped, taken over or restarted while leasing: release what this run took, except a
         // carried lease a newer run of the same holder has carried on.
         let held: Vec<u64> = st.procs.iter().flat_map(|p| p.leases.clone()).collect();
-        st.leases.remove(|l| ids.contains(&l.id) && !held.contains(&l.id), now_ms());
+        drop(st.leases.remove(|l| ids.contains(&l.id) && !held.contains(&l.id), now_ms()));
         drop(st);
         d.changed();
         return Err(got.err().unwrap_or_else(|| {
@@ -558,7 +558,7 @@ pub(super) async fn run_target(
     let slim = check_udid_and_slim(&start, kind.as_ref(), phone.as_ref(), &choice, &args).await?;
     let mut log = LogFile::open(&d.log_path(&id))?;
     if let Some(line) = warn {
-        log.append(&Record {
+        _ = log.append(&Record {
             ts: now_ms(),
             source: Source::Build,
             level: Level::Warn,
@@ -575,7 +575,7 @@ pub(super) async fn run_target(
         }
     };
     d.changed();
-    stop_where(d, |other| start.same(other) && other.id != id).await;
+    drop(stop_where(d, |other| start.same(other) && other.id != id).await);
 
     let kept_id = kept.as_ref().map(|l| l.id);
     let mut granted: Vec<Lease> = kept.into_iter().collect();
@@ -595,7 +595,7 @@ pub(super) async fn run_target(
 
     let (started, port, simulator, device) =
         settle(&start, &granted, kept_id, queued.as_ref().and(phone), got)?;
-    tokio::spawn(lifecycle(
+    drop(tokio::spawn(lifecycle(
         Arc::clone(d),
         e,
         Launch {
@@ -611,7 +611,7 @@ pub(super) async fn run_target(
             limit,
             log: Mutex::new(log),
         },
-    ));
+    )));
     Ok(started)
 }
 

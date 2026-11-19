@@ -9,7 +9,7 @@ pub(super) fn plain(line: &str) -> String {
         plain.push_str(before);
         rest = code
             .find(|c: char| ('@'..='~').contains(&c))
-            .and_then(|end| code.get(end + 1..))
+            .and_then(|end| code.get(end.saturating_add(1)..))
             .unwrap_or_default();
     }
     plain.push_str(rest);
@@ -325,11 +325,12 @@ fn error_word(line: &str) -> bool {
     line.split_whitespace().filter(|t| !t.contains('/')).any(|tok| {
         let tok = tok.to_lowercase();
         let mut at = 0;
-        while let Some(start) = tok.get(at..).and_then(|t| t.find(in_word)).map(|i| at + i)
+        while let Some(start) =
+            tok.get(at..).and_then(|t| t.find(in_word)).map(|i| at.saturating_add(i))
             && let Some((before, rest)) = tok.split_at_checked(start)
         {
             let len = rest.find(|c| !in_word(c)).unwrap_or(rest.len());
-            let end = start + len;
+            let end = start.saturating_add(len);
             let Some((word, after)) = rest.split_at_checked(len) else {
                 break;
             };

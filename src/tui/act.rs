@@ -1,6 +1,6 @@
 use super::fmt::text;
 use super::{Act, App, Col, Expanded, Focus, Input, Item, Prompt, save_ui};
-use crate::daemon::{Coded, state_dir, who};
+use crate::daemon::{At as _, Coded, state_dir, who};
 use crate::eco::Level;
 use crate::request;
 use serde_json::json;
@@ -88,7 +88,7 @@ impl App {
                 if let Expanded::Rows(rows) = &mut self.expanded
                     && !rows.remove(&i)
                 {
-                    rows.insert(i);
+                    _ = rows.insert(i);
                 }
             }
             (
@@ -133,7 +133,7 @@ impl App {
                 self.marks.retain(|m| m.starts_with(&target));
                 let key = format!("{target}{id}");
                 if !self.marks.remove(&key) {
-                    self.marks.insert(key);
+                    _ = self.marks.insert(key);
                 }
             }
             Act::View(on) => (self.report, self.logs_for) = (Some(on), None),
@@ -153,13 +153,16 @@ impl App {
                 let source = rows
                     .get(i)
                     .and_then(|r| r.item.as_ref())
-                    .map(|p| p["sources"][0].clone())
+                    .map(|p| p.at("sources").at(0).clone())
                     .filter(serde_json::Value::is_object);
                 if let Some(s) = source {
                     // Its record, also from a failing test run, which would show its report
                     // instead.
-                    self.logs_for = Some(text(&s["process"]).into());
-                    if self.show_record(text(&s["process"]).into(), s["cursor"].as_str()).is_err() {
+                    self.logs_for = Some(text(s.at("process")).into());
+                    if self
+                        .show_record(text(s.at("process")).into(), s.at("cursor").as_str())
+                        .is_err()
+                    {
                         self.msg = "log no longer kept".into();
                     }
                 }
@@ -169,7 +172,30 @@ impl App {
                 (self.problems_kind, self.problems_sel) =
                     (if self.problems_kind == Some(k) { None } else { Some(k) }, 0);
             }
-            _ => {}
+            Act::Select(_)
+            | Act::Run(_)
+            | Act::Take(_)
+            | Act::Stop
+            | Act::Mark
+            | Act::Open
+            | Act::Level(_)
+            | Act::Source(_)
+            | Act::Lease(_)
+            | Act::Release(_)
+            | Act::Renew(_)
+            | Act::Cancel
+            | Act::Toggle(_)
+            | Act::Edit(_)
+            | Act::Runtime(_)
+            | Act::Pick(_)
+            | Act::Head(_)
+            | Act::Slim(_)
+            | Act::Meta(_)
+            | Act::Cursor(_)
+            | Act::Past(_)
+            | Act::Live(_)
+            | Act::Tab(_)
+            | Act::Sidebar => {}
         }
     }
 
@@ -210,13 +236,13 @@ impl App {
     /// Opens `it`'s port in the browser, or its running simulator in `DeviceHub`.
     fn open_target(&mut self, it: &Item) {
         let p = self.proc_of(it);
-        let port = p.and_then(|p| p["port"].as_u64());
+        let port = p.and_then(|p| p.at("port").as_u64());
         let live =
-            p.is_some_and(|p| matches!(text(&p["state"]), "running" | "building" | "queued"));
+            p.is_some_and(|p| matches!(text(p.at("state")), "running" | "building" | "queued"));
         let sim = p.filter(|_| live).and_then(|p| {
             Some((
-                p["simulator"]["udid"].as_str()?.to_owned(),
-                text(&p["simulator"]["name"]).to_owned(),
+                p.at("simulator").at("udid").as_str()?.to_owned(),
+                text(p.at("simulator").at("name")).to_owned(),
             ))
         });
         self.msg = match (port, sim) {
@@ -251,7 +277,9 @@ impl App {
     fn act_dibs(&mut self, a: &Act) {
         match *a {
             Act::Lease(id) => {
-                if let Some(i) = self.status["leases"]
+                if let Some(i) = self
+                    .status
+                    .at("leases")
                     .as_array()
                     .into_iter()
                     .flatten()
@@ -275,7 +303,34 @@ impl App {
                     Err(e) => format!("{e:#}"),
                 }
             }
-            _ => {}
+            Act::Select(_)
+            | Act::Run(_)
+            | Act::Take(_)
+            | Act::Stop
+            | Act::Mark
+            | Act::Open
+            | Act::Level(_)
+            | Act::Source(_)
+            | Act::Cancel
+            | Act::Toggle(_)
+            | Act::Edit(_)
+            | Act::Runtime(_)
+            | Act::Pick(_)
+            | Act::Head(_)
+            | Act::Slim(_)
+            | Act::Meta(_)
+            | Act::Cursor(_)
+            | Act::Past(_)
+            | Act::Live(_)
+            | Act::Tab(_)
+            | Act::Sidebar
+            | Act::Test(_)
+            | Act::Check(_)
+            | Act::Problem(_)
+            | Act::ProblemsNew(_)
+            | Act::ProblemsKind(_)
+            | Act::View(_)
+            | Act::Failure(..) => {}
         }
     }
 
@@ -308,28 +363,28 @@ impl App {
                 else {
                     return;
                 };
-                let devices = rt["devices"].as_array().cloned().unwrap_or_default();
-                if devices.iter().any(|d| d["id"] == cur["device"]) {
+                let devices = rt.at("devices").as_array().cloned().unwrap_or_default();
+                if devices.iter().any(|d| d.at("id") == cur.at("device")) {
                     return self.set_sim(
                         &it,
-                        &json!({"device": cur["device"], "runtime": rt["id"]}),
+                        &json!({"device": cur.at("device"), "runtime": rt.at("id")}),
                         "",
                     );
                 }
                 // The runtime's first iPhone stands in for a device it doesn't support.
                 let Some(dev) = devices
                     .iter()
-                    .find(|d| text(&d["name"]).starts_with("iPhone"))
+                    .find(|d| text(d.at("name")).starts_with("iPhone"))
                     .or_else(|| devices.first())
                 else {
                     return;
                 };
                 let note = format!(
                     "{} isn't on {} — using ",
-                    text(&cur["device_name"]),
-                    text(&rt["name"])
+                    text(cur.at("device_name")),
+                    text(rt.at("name"))
                 );
-                self.set_sim(&it, &json!({"device": dev["id"], "runtime": rt["id"]}), &note);
+                self.set_sim(&it, &json!({"device": dev.at("id"), "runtime": rt.at("id")}), &note);
             }
             Act::Head(on) => {
                 if let Some((it, _)) = self.sim_choice() {
@@ -348,13 +403,37 @@ impl App {
                 if let Some(&col) = Col::ALL.get(i)
                     && !self.meta.shown.remove(&col)
                 {
-                    self.meta.shown.insert(col);
+                    _ = self.meta.shown.insert(col);
                 }
                 if let Err(e) = save_ui(&state_dir().join("tui.json"), &self.meta, self.sidebar) {
                     self.msg = format!("couldn't save the metadata choice: {e}");
                 }
             }
-            _ => {}
+            Act::Select(_)
+            | Act::Run(_)
+            | Act::Take(_)
+            | Act::Stop
+            | Act::Mark
+            | Act::Open
+            | Act::Level(_)
+            | Act::Source(_)
+            | Act::Lease(_)
+            | Act::Release(_)
+            | Act::Renew(_)
+            | Act::Cancel
+            | Act::Toggle(_)
+            | Act::Cursor(_)
+            | Act::Past(_)
+            | Act::Live(_)
+            | Act::Tab(_)
+            | Act::Sidebar
+            | Act::Test(_)
+            | Act::Check(_)
+            | Act::Problem(_)
+            | Act::ProblemsNew(_)
+            | Act::ProblemsKind(_)
+            | Act::View(_)
+            | Act::Failure(..) => {}
         }
     }
 
@@ -364,16 +443,16 @@ impl App {
             (Some(Input::Runtime), Some((it, _)))
                 if let Some(d) = self.physical_row(i).cloned() =>
             {
-                if d["state"] == "unavailable" {
+                if d.at("state") == "unavailable" {
                     self.msg = format!(
                         "{} is unavailable: unlock it and bring it onto this Mac's network, or \
                         connect it by cable",
-                        text(&d["name"])
+                        text(d.at("name"))
                     );
                     return;
                 }
                 self.input = None;
-                self.set_sim(&it, &json!({"physical": d["udid"]}), "");
+                self.set_sim(&it, &json!({"physical": d.at("udid")}), "");
             }
             (Some(Input::Runtime), Some(_)) => {
                 let Some(id) =
@@ -387,13 +466,17 @@ impl App {
             (Some(Input::Device), Some((it, cur))) => match self.matches().get(i) {
                 Some(d) => {
                     self.input = None;
-                    self.set_sim(&it, &json!({"device": d["id"], "runtime": cur["runtime"]}), "");
+                    self.set_sim(
+                        &it,
+                        &json!({"device": d.at("id"), "runtime": cur.at("runtime")}),
+                        "",
+                    );
                 }
                 None => {
                     self.msg = format!(
                         "no device matching \"{}\" on {}",
                         self.device,
-                        text(&cur["runtime_name"])
+                        text(cur.at("runtime_name"))
                     );
                 }
             },
