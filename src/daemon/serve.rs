@@ -1,6 +1,7 @@
+use super::dibs::expire_leases;
 use super::herdr::watch_herdr;
 use super::history::prune_soon;
-use super::leases::{Leases, expire_leases};
+use super::leases::Leases;
 use super::methods::conn;
 use super::remote_watch::{end_forward, watch_remote};
 use super::services::{docker, orphans, remove_containers};

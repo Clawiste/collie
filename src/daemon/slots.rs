@@ -1,5 +1,6 @@
+use super::dibs::drop_leases;
 use super::herdr::agent_name;
-use super::leases::{Lease, Leases, TTL_MS, Waiter, drop_leases};
+use super::leases::{Lease, Leases, TTL_MS, Waiter};
 use super::serve::background;
 use super::stop::{started, survivors};
 use super::{Shared, St, State, coded, now_ms};

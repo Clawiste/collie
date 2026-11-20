@@ -14,6 +14,7 @@ use std::sync::PoisonError;
 mod cargo;
 mod classify;
 mod config;
+mod diagnostics;
 mod ios;
 mod node;
 mod platform;
@@ -29,8 +30,9 @@ mod xcode_output;
 use config::config;
 
 pub(crate) use cargo::{Cargo, CargoTool, cargo_progress_env};
-pub(crate) use classify::{diagnostic, failed_banner, waits_for_lock};
+pub(crate) use classify::{failed_banner, waits_for_lock};
 pub(crate) use config::{Prepare, newest_change, prepare_of};
+pub(crate) use diagnostics::diagnostic;
 #[cfg(test)]
 pub(crate) use ios::resolve;
 pub(crate) use ios::{Ios, caller_developer_dir, sims_json};

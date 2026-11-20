@@ -3,10 +3,10 @@
 - Modules are one level deep: `src/<area>.rs` holds the area's shared types, `mod` list and
   re-exports; `src/<area>/<topic>.rs` holds one responsibility. No `mod.rs`, no deeper nesting.
 - Ecosystems: one per file in `src/eco/` (its `…Tool`/`…Device` beside it), registered in
-  `ECOSYSTEMS`; line heuristics used by several go in `eco/classify.rs`; device platforms one per
-  file beside `eco/platform.rs`.
+  `ECOSYSTEMS`; line heuristics used by several go in `eco/classify.rs`, diagnostic parsing in
+  `eco/diagnostics.rs`; device platforms one per file beside `eco/platform.rs`.
 - Daemon: a new socket method is one arm in `daemon/methods.rs` `call`, calling a fn in its domain
-  file (`leases`, `run`, `sims`, `problems`, `results`, `remote`, …); `Proc`/`State`/`Daemon` and
+  file (`dibs`, `run`, `sims`, `problems`, `results`, `remote`, …); `Proc`/`State`/`Daemon` and
   their fields stay in `src/daemon.rs`.
 - TUI: a view (sidebar tab, pane) is one file in `src/tui/` holding its `draw_*` and the `impl App`
   methods that build its rows; key and mouse handling stay in `tui/input.rs`, `act` and its

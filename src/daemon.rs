@@ -27,6 +27,7 @@ macro_rules! elog {
 }
 pub(crate) use elog;
 
+mod dibs;
 mod exec;
 mod herdr;
 mod history;

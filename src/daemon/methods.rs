@@ -1,5 +1,5 @@
+use super::dibs::{acquire, release};
 use super::history::{follow, history, read_logs};
-use super::leases::{acquire, release};
 use super::problems::problems;
 use super::remote_copy::prune_dir;
 use super::results::tests;

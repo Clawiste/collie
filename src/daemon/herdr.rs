@@ -1,4 +1,4 @@
-use super::leases::drop_leases;
+use super::dibs::drop_leases;
 use super::methods::send;
 use super::stop::stop_where;
 use super::{At as _, Shared, home, now_ms};
