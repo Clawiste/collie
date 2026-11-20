@@ -1,3 +1,4 @@
+use super::fmt::SEP;
 use super::input::KEYS;
 use super::{Act, App, Input};
 use ratatui_core::layout::Rect;
@@ -51,9 +52,9 @@ impl App {
         );
         frame.render_widget(Clear, area);
         let title = if tallest > rows {
-            " keys \u{b7} \u{2191}/\u{2193} for more "
+            format!(" keys{SEP}\u{2191}/\u{2193} for more ")
         } else {
-            " keys "
+            " keys ".to_owned()
         };
         let block = Block::bordered().title(title);
         let inner = block.inner(area);

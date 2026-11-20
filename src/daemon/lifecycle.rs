@@ -29,11 +29,11 @@ fn set_steps(daemon: &Shared, id: &str, ran: Option<(ExitStatus, Option<u64>)>) 
     }
 }
 
-/// What `lifecycle` builds and runs: process `id` of `target`, on simulator `udid` or `device`,
+/// What `lifecycle` builds and runs: process `id` of `spec`, on simulator `udid` or `device`,
 /// once `queued` hands it its lease.
 pub(super) struct Launch {
     pub(super) id: String,
-    pub(super) target: Target,
+    pub(super) spec: Target,
     pub(super) env: HashMap<String, String>,
     pub(super) port: Option<u16>,
     pub(super) udid: Option<String>,
@@ -50,11 +50,11 @@ pub(super) struct Launch {
 async fn build_phases(
     daemon: &Shared,
     launch: &Launch,
-    eco: &'static dyn Ecosystem,
+    ecosystem: &'static dyn Ecosystem,
 ) -> Option<bool> {
     let Launch {
         id,
-        target,
+        spec: target,
         env,
         port,
         udid,
@@ -67,7 +67,7 @@ async fn build_phases(
     // Before build(), which may read the generated project (xcodebuild -showBuildSettings). Not for
     // exec: the agent's command is its own.
     if target.kind != "exec"
-        && let Err(status) = prepare(daemon, id, log, eco, &target.dir, env).await
+        && let Err(status) = prepare(daemon, id, log, ecosystem, &target.dir, env).await
     {
         // Moved to the remote while its prepare waited for a slot: the mirror ends it.
         if moved(daemon, id) {
@@ -82,7 +82,7 @@ async fn build_phases(
     let (be, build_args) = (env.clone(), args.clone());
     let bl = daemon.log_path(id);
     let Ok(build) = task::spawn_blocking(move || {
-        eco.build(
+        ecosystem.build(
             &bt,
             &Ctx {
                 simulator: bu,
@@ -112,7 +112,7 @@ async fn build_phases(
         return None;
     }
     if let Some(cmd) = build {
-        let ran = exec(Sink { daemon, id, log, eco }, cmd, env, *port, St::Building).await;
+        let ran = exec(Sink { daemon, id, log, ecosystem }, cmd, env, *port, St::Building).await;
         let status = ran.map(|(exit, _)| exit);
         if status.is_none() && moved(daemon, id) {
             return None;
@@ -172,12 +172,12 @@ async fn await_device(
 }
 
 /// Whose classifier reads a run phase's output: the tool `command` runs (xcodebuild, cargo), the
-/// device log of an app on a physical device, or else the target's own ecosystem `eco`.
+/// device log of an app on a physical device, or else the target's own `ecosystem`.
 fn output_reader(
     target: &Target,
     command: &[String],
     on_device: bool,
-    eco: &'static dyn Ecosystem,
+    ecosystem: &'static dyn Ecosystem,
 ) -> &'static dyn Ecosystem {
     match (
         eco::runs_xcode(command),
@@ -186,7 +186,7 @@ fn output_reader(
         (true, _) => &eco::XcodeTool,
         (false, true) => &eco::XcodeDevice,
         (false, false) if eco::runs_cargo(command) => &eco::CargoTool,
-        (false, false) => eco,
+        (false, false) => ecosystem,
     }
 }
 
@@ -236,13 +236,13 @@ fn close_run(daemon: &Shared, id: &str, log: &Mutex<LogFile>, limit: Option<Dura
     }
 }
 
-pub(super) async fn lifecycle(daemon: Shared, eco: &'static dyn Ecosystem, launch: Launch) {
-    let Some(builds) = build_phases(&daemon, &launch, eco).await else {
+pub(super) async fn lifecycle(daemon: Shared, ecosystem: &'static dyn Ecosystem, launch: Launch) {
+    let Some(builds) = build_phases(&daemon, &launch, ecosystem).await else {
         return;
     };
     let Launch {
         id,
-        target,
+        spec: target,
         env,
         port,
         udid,
@@ -272,7 +272,7 @@ pub(super) async fn lifecycle(daemon: Shared, eco: &'static dyn Ecosystem, launc
     };
     let (rt, re, rl, on_device) = (target.clone(), env.clone(), log_path.clone(), device.is_some());
     let Ok(mut cmd) = task::spawn_blocking(move || {
-        eco.run(
+        ecosystem.run(
             &rt,
             &Ctx {
                 simulator: udid,
@@ -290,7 +290,7 @@ pub(super) async fn lifecycle(daemon: Shared, eco: &'static dyn Ecosystem, launc
         return finish(&daemon, &id, None);
     };
     let command = eco::command_of(&target, &run_args);
-    let reader = output_reader(&target, &command, on_device, eco);
+    let reader = output_reader(&target, &command, on_device, ecosystem);
     add_run_args(&mut cmd, &target, &command, &env, run_args, to);
     // Started with the run phase only: a cold build may legitimately take long.
     let (ended, ended_rx) = oneshot::channel();
@@ -301,7 +301,7 @@ pub(super) async fn lifecycle(daemon: Shared, eco: &'static dyn Ecosystem, launc
             daemon: &daemon,
             id: &id,
             log: &log,
-            eco: reader,
+            ecosystem: reader,
         },
         cmd,
         &env,
@@ -330,7 +330,7 @@ pub(super) async fn lifecycle(daemon: Shared, eco: &'static dyn Ecosystem, launc
         save_results(
             &daemon,
             &id,
-            eco,
+            ecosystem,
             target,
             Ctx { env, log: log_path, ..Default::default() },
             partial,

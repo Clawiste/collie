@@ -1,4 +1,4 @@
-use super::fmt::{ago, secs, text, text_form};
+use super::fmt::{SEP, ago, secs, text, text_form};
 use super::sidebar::badge;
 use super::{Act, App, Focus, TreeRow};
 use crate::daemon::{At as _, now_ms};
@@ -249,7 +249,7 @@ impl App {
                 *dim = live || stale;
                 match (live, row.total, row.failed) {
                     (true, ..) => "\u{27f3}".yellow(),
-                    (false, 0, _) if newest.is_none() => "not run \u{b7} r to run all".dim(),
+                    (false, 0, _) if newest.is_none() => format!("not run{SEP}r to run all").dim(),
                     (false, 0, _) => current.map_or_else(|| "".into(), badge),
                     (false, n, 0) => {
                         format!("\u{2713} {n}{}", if stale { " (stale)" } else { "" }).green()
@@ -283,7 +283,7 @@ impl App {
         rows.push(match proc.at("ended_at").as_u64() {
             None => (
                 format!(
-                    "\u{27f3} {} done \u{b7} {} failed so far \u{b7} {}",
+                    "\u{27f3} {} done{SEP}{} failed so far{SEP}{}",
                     n("passed").saturating_add(n("failed")),
                     n("failed"),
                     ago(now.saturating_sub(since))
@@ -302,8 +302,8 @@ impl App {
             Some(end) => {
                 let took = tests["duration_ms"]
                     .as_u64()
-                    .map_or(String::new(), |ms| format!(" \u{b7} {}", secs(ms)));
-                let ended = format!("{took} \u{b7} ended {} ago", ago(now.saturating_sub(end)));
+                    .map_or(String::new(), |ms| format!("{SEP}{}", secs(ms)));
+                let ended = format!("{took}{SEP}ended {} ago", ago(now.saturating_sub(end)));
                 (
                     Line::from(vec![
                         format!("\u{2717} {}  ", n("failed")).red(),

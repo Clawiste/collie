@@ -6,6 +6,8 @@ use std::mem;
 use std::process::Command;
 use std::time::Duration;
 
+pub(crate) const SEP: &str = " \u{b7} ";
+
 pub(super) fn text(value: &Value) -> &str {
     value.as_str().unwrap_or_default()
 }

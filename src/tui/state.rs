@@ -1,4 +1,4 @@
-use super::fmt::text;
+use super::fmt::{SEP, text};
 use super::sidebar::no_targets;
 use super::{App, Focus, Input, Item, SECTIONS, VIEW_CAP};
 use crate::daemon::At as _;
@@ -124,7 +124,7 @@ impl App {
                 let mut rows: (Vec<_>, Vec<_>) = self.runtimes.iter().flatten().map(row).unzip();
                 for device in &self.physical {
                     rows.0.push(format!(
-                        "{} \u{b7} {} \u{b7} {}",
+                        "{}{SEP}{}{SEP}{}",
                         text(&device["name"]),
                         text(&device["os"]),
                         text(&device["state"])
@@ -173,24 +173,20 @@ impl App {
                     ""
                 };
                 let head = match (params["head"].as_bool(), params["slim"].as_str()) {
-                    (Some(on), _) => format!(" \u{b7} head {}", if on { "on" } else { "off" }),
-                    (_, Some(categories)) => format!(" \u{b7} slim {categories}"),
+                    (Some(on), _) => format!("{SEP}head {}", if on { "on" } else { "off" }),
+                    (_, Some(categories)) => format!("{SEP}slim {categories}"),
                     _ => String::new(),
                 };
                 let ph = sim.at("physical");
                 let to = if ph.is_object() {
                     format!(
-                        "{} \u{b7} {} \u{b7} {}",
+                        "{}{SEP}{}{SEP}{}",
                         text(&ph["name"]),
                         text(&ph["model"]),
                         text(&ph["os"])
                     )
                 } else {
-                    format!(
-                        "{} \u{b7} {}",
-                        text(sim.at("device_name")),
-                        text(sim.at("runtime_name"))
-                    )
+                    format!("{}{SEP}{}", text(sim.at("device_name")), text(sim.at("runtime_name")))
                 };
                 self.msg = format!("{note}{to}{head}{later}");
                 drop(self.sim.insert(it.name.clone(), sim));

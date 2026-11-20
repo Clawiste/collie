@@ -1,4 +1,4 @@
-use super::fmt::{ago, level_style, text};
+use super::fmt::{SEP, ago, level_style, text};
 use super::sidebar::{badge, heads, quiet_text, remote_slots};
 use super::{Act, App, Focus, Input, Item, MSG_FOR, NARROW, Prompt, WIDE};
 use crate::daemon::{At as _, now_ms, who};
@@ -391,7 +391,7 @@ impl App {
                     Some(Act::Edit(Input::Runtime)),
                 ));
                 spans.push((
-                    format!("  {} \u{b7} {}", text(&ph["model"]), text(&ph["state"])).into(),
+                    format!("  {}{SEP}{}", text(&ph["model"]), text(&ph["state"])).into(),
                     None,
                 ));
             }
@@ -427,7 +427,7 @@ impl App {
             spans.push((" default".dim(), None));
         }
         if cur["template"] == true && !ph.is_object() {
-            spans.push((" \u{b7} template".dim(), None));
+            spans.push((format!("{SEP}template").dim(), None));
         }
         let live = current
             .filter(|proc| matches!(text(&proc["state"]), "running" | "building" | "queued"));
@@ -435,7 +435,7 @@ impl App {
         if let Some(device) =
             dev.filter(|device| device.is_object() && device["udid"] != ph["udid"])
         {
-            spans.push((format!(" \u{b7} running: {}", text(&device["name"])).dim(), None));
+            spans.push((format!("{SEP}running: {}", text(&device["name"])).dim(), None));
         } else if let Some(sim) = live_sim.filter(|sim| {
             sim.is_object()
                 && (ph.is_object()
@@ -444,7 +444,7 @@ impl App {
         }) {
             spans.push((
                 format!(
-                    " \u{b7} running: {} \u{b7} {}",
+                    "{SEP}running: {}{SEP}{}",
                     text(&sim["device"]),
                     text(&sim["runtime"]).trim_start_matches("iOS ")
                 )
@@ -454,7 +454,7 @@ impl App {
         }
         // What runs, apart from the stored setting below: its device's verified state.
         if live_sim.is_some_and(|sim| sim["slim"].is_array()) {
-            spans.push((" \u{b7} running slim".dim(), None));
+            spans.push((format!("{SEP}running slim").dim(), None));
         }
         if !cur.is_null() && !ph.is_object() {
             let on = cur["head"] == true;
@@ -703,7 +703,7 @@ pub(crate) fn progress_text(pr: &Value, narrow: bool) -> Option<String> {
     let targets = pr.at("targets");
     let lead = match (narrow, targets.is_object(), total) {
         (false, true, _) => {
-            format!("target {}/{} \u{b7} ", targets.at("started"), targets.at("total"))
+            format!("target {}/{}{SEP}", targets.at("started"), targets.at("total"))
         }
         (false, false, Some(goal)) if est.is_empty() => {
             let n =

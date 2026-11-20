@@ -1,5 +1,6 @@
 use super::print;
 use crate::daemon::{self, At as _, Coded};
+use crate::tui::SEP;
 use crate::{Cmd, request, tui};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
@@ -143,7 +144,7 @@ fn cmd_verdict(json: bool, started: &Value, deadline: Option<Instant>) -> Result
             Some(coded) if matches!(coded.0.as_str(), "stopped" | "not_found") && !json => {
                 let since = started.at("since").as_u64().unwrap_or_default();
                 println!(
-                    "{name}: stopped \u{b7} {}",
+                    "{name}: stopped{SEP}{}",
                     tui::ago(daemon::now_ms().saturating_sub(since))
                 );
                 return Ok(1);
@@ -194,7 +195,7 @@ fn cmd_verdict(json: bool, started: &Value, deadline: Option<Instant>) -> Result
     }
     let tests =
         match (proc.at("tests").at("passed").as_u64(), proc.at("tests").at("failed").as_u64()) {
-            (Some(passed), Some(failed)) => format!(" \u{b7} {passed} passed, {failed} failed"),
+            (Some(passed), Some(failed)) => format!("{SEP}{passed} passed, {failed} failed"),
             _ => String::new(),
         };
     let errors = if matches!(state, "crashed" | "timed-out") {
@@ -205,12 +206,12 @@ fn cmd_verdict(json: bool, started: &Value, deadline: Option<Instant>) -> Result
     };
     let count = match errors.len() {
         0 => String::new(),
-        1 => " \u{b7} 1 error".to_owned(),
-        n => format!(" \u{b7} {n} errors"),
+        1 => format!("{SEP}1 error"),
+        n => format!("{SEP}{n} errors"),
     };
     let since = proc.at("since").as_u64().unwrap_or_default();
     let end = proc.at("ended_at").as_u64().unwrap_or_else(daemon::now_ms);
-    println!("{name}: {head}{tests}{count} \u{b7} {}", tui::ago(end.saturating_sub(since)));
+    println!("{name}: {head}{tests}{count}{SEP}{}", tui::ago(end.saturating_sub(since)));
     for error in errors.iter().take(5) {
         let line = error.at("line").as_str().unwrap_or_default().lines().next().unwrap_or_default();
         println!("  {}", line.chars().take(200).collect::<String>());

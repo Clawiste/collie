@@ -1,4 +1,4 @@
-use super::fmt::{clock, level_style, line_text, text_form, wrap};
+use super::fmt::{SEP, clock, level_style, line_text, text_form, wrap};
 use super::{Act, App, Col, Expanded, Focus, Input};
 use crate::eco::{Level, Source};
 use crate::logs::{Filter, Record};
@@ -118,7 +118,7 @@ impl App {
         let mut spans = vec![Span::raw("  ")];
         for (index, cell) in cols.into_iter().enumerate() {
             if index > 0 {
-                spans.push(" \u{b7} ".into());
+                spans.push(SEP.into());
             }
             spans.push(cell);
         }

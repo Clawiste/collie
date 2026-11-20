@@ -62,7 +62,7 @@ pub(super) async fn prepare(
     daemon: &Shared,
     id: &str,
     log: &Mutex<LogFile>,
-    eco: &dyn Ecosystem,
+    ecosystem: &dyn Ecosystem,
     dir: &Path,
     env: &HashMap<String, String>,
 ) -> Result<(), Option<ExitStatus>> {
@@ -91,7 +91,7 @@ pub(super) async fn prepare(
     say(Level::Info, format!("collie: prepare: {} (in {})", prep.cmd, root.display()));
     let mut cmd = Command::new("sh");
     _ = cmd.args(["-c", &prep.cmd]).current_dir(&root);
-    let status = exec(Sink { daemon, id, log, eco }, cmd, env, None, St::Building)
+    let status = exec(Sink { daemon, id, log, ecosystem }, cmd, env, None, St::Building)
         .await
         .map(|(exit, _)| exit);
     if status.is_none() && moved(daemon, id) {

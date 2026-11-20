@@ -457,7 +457,7 @@ mod tests {
                     daemon: &daemon,
                     id: "TOY-1",
                     log: &log,
-                    eco: &Toy,
+                    ecosystem: &Toy,
                 },
                 Toy.run(&target, &Ctx::default()),
                 &HashMap::new(),

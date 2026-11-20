@@ -1,5 +1,6 @@
 use super::print;
 use crate::daemon::At as _;
+use crate::tui::SEP;
 use crate::{SimsCmd, request};
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -48,12 +49,12 @@ pub(crate) fn cmd_sims(json: bool, cmd: Option<&SimsCmd>) -> Result<()> {
             let text = |field: &Value| field.as_str().unwrap_or_default().to_owned();
             for device in reply.at("physical").as_array().into_iter().flatten() {
                 let off = if device["developer_mode"] == false {
-                    " \u{b7} Developer Mode off"
+                    format!("{SEP}Developer Mode off")
                 } else {
-                    ""
+                    String::new()
                 };
                 println!(
-                    "physical: {} \u{b7} {} \u{b7} {} \u{b7} {}{off}  {}",
+                    "physical: {}{SEP}{}{SEP}{}{SEP}{}{off}  {}",
                     text(&device["name"]),
                     text(&device["model"]),
                     text(&device["os"]),
@@ -66,7 +67,7 @@ pub(crate) fn cmd_sims(json: bool, cmd: Option<&SimsCmd>) -> Result<()> {
             }
             for template in reply.at("templates").as_array().into_iter().flatten() {
                 println!(
-                    "template: {} \u{b7} {} \u{b7} {}  {}  ({})",
+                    "template: {}{SEP}{}{SEP}{}  {}  ({})",
                     text(&template["target"]),
                     text(&template["device"]),
                     text(&template["runtime"]),

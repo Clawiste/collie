@@ -251,11 +251,11 @@ pub(super) async fn targets(daemon: &Shared, cwd: &Path, params: &Value) -> Resu
         detected
             .iter()
             .map(|target| {
-                let eco = eco::get(&target.ecosystem)?;
-                let needs = eco.needs(target);
+                let ecosystem = eco::get(&target.ecosystem)?;
+                let needs = ecosystem.needs(target);
                 let mut shown = json!(target);
                 if let (true, true, Some(pf)) =
-                    (sims, needs.contains(&Resource::Simulator), eco.platform())
+                    (sims, needs.contains(&Resource::Simulator), ecosystem.platform())
                 {
                     let choice = stored(&path, target).1;
                     *shown.at_mut("sim") = sim_json(
@@ -328,8 +328,9 @@ pub(super) async fn set_sim(
     let found = detect(cwd).await?.into_iter().find(|candidate| candidate.name == name);
     let target = found
         .ok_or_else(|| coded("not_found", format!("no target {name} in {}", cwd.display())))?;
-    let eco = eco::get(&target.ecosystem)?;
-    let (true, Some(pf)) = (eco.needs(&target).contains(&Resource::Simulator), eco.platform())
+    let ecosystem = eco::get(&target.ecosystem)?;
+    let (true, Some(pf)) =
+        (ecosystem.needs(&target).contains(&Resource::Simulator), ecosystem.platform())
     else {
         bail!(coded("bad_request", format!("{name} does not run on a simulator")));
     };

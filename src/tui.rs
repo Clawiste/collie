@@ -40,7 +40,7 @@ mod test_tree;
 use fmt::utc_offset;
 
 pub(crate) use draw::progress_text;
-pub(crate) use fmt::ago;
+pub(crate) use fmt::{SEP, ago};
 pub(crate) use sidebar::quiet_text;
 
 const VIEW_CAP: usize = 5000;

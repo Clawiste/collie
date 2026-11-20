@@ -1,5 +1,5 @@
 use super::draw::{chip, progress_text};
-use super::fmt::{ago, level_style, text};
+use super::fmt::{SEP, ago, level_style, text};
 use super::state::inside;
 use super::{Act, App, Focus, TABS};
 use crate::daemon::{At as _, now_ms, quiet, who};
@@ -88,7 +88,7 @@ impl App {
             if section.starts_with("other") {
                 spans.push(
                     format!(
-                        " \u{b7} {}",
+                        "{SEP}{}",
                         Path::new(text(&proc["dir"]))
                             .file_name()
                             .unwrap_or_default()
@@ -283,7 +283,7 @@ impl App {
             let here = inside(&self.root, dir);
             if !here {
                 spans.push(
-                    format!(" \u{b7} {}", dir.file_name().unwrap_or_default().to_string_lossy())
+                    format!("{SEP}{}", dir.file_name().unwrap_or_default().to_string_lossy())
                         .into(),
                 );
             }
@@ -331,7 +331,7 @@ impl App {
             let id = lease["id"].as_u64().map(|id| (i, id));
             rows.push((line, id));
             if sim.is_object() {
-                let kind = format!("  {} \u{b7} {}", text(&sim["device"]), text(&sim["runtime"]));
+                let kind = format!("  {}{SEP}{}", text(&sim["device"]), text(&sim["runtime"]));
                 rows.push((Line::from(kind).dim(), id));
             }
         }
@@ -425,7 +425,7 @@ fn run_badge(run: &Value, now: u64) -> [Span<'static>; 2] {
     };
     [
         outcome,
-        format!(" \u{b7} {}", ago(end.saturating_sub(run["since"].as_u64().unwrap_or(end)))).dim(),
+        format!("{SEP}{}", ago(end.saturating_sub(run["since"].as_u64().unwrap_or(end)))).dim(),
     ]
 }
 
@@ -464,9 +464,9 @@ pub(super) fn badge(proc: &Value) -> Span<'static> {
         .or_else(|| proc.at("device").at("name").as_str())
         .map_or(String::new(), |n| format!(" {n}"));
     let lock = if proc.at("blocked") == true {
-        " \u{b7} waiting for a lock"
+        format!("{SEP}waiting for a lock")
     } else {
-        ""
+        String::new()
     };
     let on = match (proc.at("remote").at("name").as_str(), proc.at("remote").at("id").is_null()) {
         (Some(host), true) => format!(" \u{2192} {host}"),

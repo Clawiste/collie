@@ -109,10 +109,10 @@ pub(super) async fn run(
     run_target(daemon, target, holder, params, build_only).await
 }
 
-/// A run of `target` that `run_target` starts as process `id`, for `holder` with `run`'s `params`.
+/// A run of `spec` that `run_target` starts as process `id`, for `holder` with `run`'s `params`.
 struct Start<'run> {
     daemon: &'run Shared,
-    target: &'run Target,
+    spec: &'run Target,
     holder: &'run str,
     params: &'run Value,
     id: &'run str,
@@ -124,8 +124,8 @@ impl Start<'_> {
     /// A run of the same target and dir, a build-only one when this is: a build-only run neither
     /// stops nor is refused by a full one.
     fn same(&self, proc: &Proc) -> bool {
-        proc.spec.dir == self.target.dir
-            && proc.spec.name == self.target.name
+        proc.spec.dir == self.spec.dir
+            && proc.spec.name == self.spec.name
             && (proc.scope == Scope::BuildOnly) == (self.scope == Scope::BuildOnly)
     }
 
@@ -143,7 +143,7 @@ impl Start<'_> {
                 "held",
                 format!(
                     "{} is held by {}; pass --take to take it over",
-                    self.target.name,
+                    self.spec.name,
                     who(&proc.holder, proc.agent.as_deref())
                 )
             ));
@@ -153,10 +153,10 @@ impl Start<'_> {
 
     /// The device platform of the target's ecosystem.
     fn platform(&self) -> Result<&'static dyn Platform> {
-        eco::get(&self.target.ecosystem)?.platform().ok_or_else(|| {
+        eco::get(&self.spec.ecosystem)?.platform().ok_or_else(|| {
             coded(
                 "bad_request",
-                format!("{}: {} targets have no devices", self.target.name, self.target.ecosystem),
+                format!("{}: {} targets have no devices", self.spec.name, self.spec.ecosystem),
             )
         })
     }
@@ -164,7 +164,7 @@ impl Start<'_> {
 
 /// `start`'s process as it starts: building, holding nothing yet.
 async fn base_proc(start: &Start<'_>, since: u64, forward: Option<Value>) -> Proc {
-    let target = start.target;
+    let target = start.spec;
     let bdir = target.dir.clone();
     let (branch, worktree) =
         task::spawn_blocking(move || (git(&bdir, &["branch", "--show-current"]), worktree(&bdir)))
@@ -214,7 +214,7 @@ async fn start_offloaded(
     base: &mut Proc,
     rname: &str,
 ) -> Result<result::Result<Value, String>> {
-    let (daemon, id, params, name) = (start.daemon, start.id, start.params, &start.target.name);
+    let (daemon, id, params, name) = (start.daemon, start.id, start.params, &start.spec.name);
     let mut log = LogFile::open(&daemon.log_path(id))?;
     let claimed = {
         let mut st = daemon.lock();
@@ -294,7 +294,7 @@ async fn run_destination(
             params["physical"].as_str(),
         ) {
             (true, ..) => {
-                destination(start.daemon, start.platform()?, start.target, device, runtime, dev)
+                destination(start.daemon, start.platform()?, start.spec, device, runtime, dev)
                     .await?
             }
             (false, true, _) => {
@@ -364,7 +364,7 @@ fn claim_run(
     start.refuse(&st)?;
     let kept = match (kind, phone) {
         (Some(wanted), _) => Ok((
-            carry(&mut st, sim_source(start.target, start.holder), sim_fits(wanted, slim)),
+            carry(&mut st, sim_source(start.spec, start.holder), sim_fits(wanted, slim)),
             None,
         )),
         (None, Some(dev)) => claim_device(
@@ -375,7 +375,7 @@ fn claim_run(
                 agent: start.agent.clone(),
                 take: start.params["take"] == true,
                 dev,
-                name: &start.target.name,
+                name: &start.spec.name,
             },
             (start.params["queue"] == true).then_some(start.id),
         ),
@@ -487,7 +487,7 @@ fn settle(
     waits_for: Option<Sim>,
     got: Result<()>,
 ) -> Result<Settled> {
-    let (daemon, id, name) = (start.daemon, start.id, &start.target.name);
+    let (daemon, id, name) = (start.daemon, start.id, &start.spec.name);
     let ids: Vec<u64> = granted.iter().map(|lease| lease.id).collect();
     let mut st = daemon.lock();
     let Some(proc) = st.procs.iter_mut().find(|proc| proc.id == id) else {
@@ -552,13 +552,13 @@ pub(super) async fn run_target(
         serde_json::from_value(params["env"].clone()).unwrap_or_default();
     let args: Vec<String> = serde_json::from_value(params["args"].clone()).unwrap_or_default();
     let limit = run_limit(&target.kind, params["timeout_ms"].as_u64());
-    let eco = eco::get(&target.ecosystem)?;
-    eco.check_args(&target, &args)?;
+    let ecosystem = eco::get(&target.ecosystem)?;
+    ecosystem.check_args(&target, &args)?;
     let only: Vec<String> = serde_json::from_value(params["only"].clone()).unwrap_or_default();
-    let run_args = only_args(eco, &target, &only, args)?;
+    let run_args = only_args(ecosystem, &target, &only, args)?;
     check_dest(&target, params)?;
     let scope = run_scope(build_only, &only);
-    let needs = if build_only { vec![] } else { eco.needs(&target) };
+    let needs = if build_only { vec![] } else { ecosystem.needs(&target) };
     // Before any lease is taken, so a kind that isn't installed fails without side effects.
     let dev = eco::caller_developer_dir(&target.dir, &env);
     // Stored only for a target that runs on a simulator; an exec's or task's `--sim` has the run's
@@ -576,7 +576,7 @@ pub(super) async fn run_target(
     let agent = agent_name(holder).await;
     let start = Start {
         daemon,
-        target: &target,
+        spec: &target,
         holder,
         params,
         id: &id,
@@ -634,10 +634,10 @@ pub(super) async fn run_target(
         settle(&start, &granted, kept_id, queued.as_ref().and(phone), got)?;
     drop(tokio::spawn(lifecycle(
         Arc::clone(daemon),
-        eco,
+        ecosystem,
         Launch {
             id,
-            target,
+            spec: target,
             env,
             port,
             udid: simulator.map(|sim| sim.udid),

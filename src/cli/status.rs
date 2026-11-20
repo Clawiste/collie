@@ -1,5 +1,6 @@
 use super::print;
 use crate::daemon::At as _;
+use crate::tui::SEP;
 use crate::{daemon, holder, request, tui};
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -74,9 +75,13 @@ pub(crate) fn cmd_status(json: bool, all: bool) -> Result<()> {
     let queued_text = if queued.is_empty() {
         String::new()
     } else {
-        format!(" \u{b7} {} queued", queued.len())
+        format!("{SEP}{} queued", queued.len())
     };
-    let slowed = if builds["slowed"] == true { " \u{b7} slowed" } else { "" };
+    let slowed = if builds["slowed"] == true {
+        format!("{SEP}slowed")
+    } else {
+        String::new()
+    };
     println!(
         "builds: {}/{} busy{names_text}{queued_text}{slowed}",
         running.len(),
@@ -127,7 +132,7 @@ fn dibs_line(status: &Value, me: &str, all: bool) -> Option<String> {
     match (dibs.is_empty(), more.is_empty()) {
         (true, true) => None,
         (true, false) => Some(format!("dibs: none of yours{more}")),
-        (false, _) => Some(format!("dibs: {}{more}", dibs.join(" \u{b7} "))),
+        (false, _) => Some(format!("dibs: {}{more}", dibs.join(SEP))),
     }
 }
 
@@ -146,7 +151,7 @@ fn status_line(status: &Value, proc: &Value, wt: &Path, me: &str, now: u64) -> S
     let head = proc.at("ended_at").as_u64().map_or_else(
         || {
             format!(
-                "{}{rel} \u{b7} {} {}",
+                "{}{rel}{SEP}{} {}",
                 get("target"),
                 get("state"),
                 tui::ago(now.saturating_sub(since))
@@ -158,7 +163,7 @@ fn status_line(status: &Value, proc: &Value, wt: &Path, me: &str, now: u64) -> S
                 code.or_else(|| proc.at("signal").as_i64().map(|sig| format!(" (sig {sig})")));
             let state = format!("{}{}", get("state"), ending.unwrap_or_default());
             let ago = tui::ago(now.saturating_sub(end));
-            format!("{}{rel} \u{b7} {state} \u{b7} ended {ago} ago", get("target"))
+            format!("{}{rel}{SEP}{state}{SEP}ended {ago} ago", get("target"))
         },
     );
     let mut parts = vec![head];
@@ -208,7 +213,7 @@ fn status_line(status: &Value, proc: &Value, wt: &Path, me: &str, now: u64) -> S
     if get("holder") != me {
         parts.push(format!("held by {}", daemon::who(get("holder"), proc.at("agent").as_str())));
     }
-    parts.join(" \u{b7} ")
+    parts.join(SEP)
 }
 
 /// `collie history` with the request's `params`; `all` adds each run's dir.

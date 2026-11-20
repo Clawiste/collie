@@ -55,7 +55,7 @@ pub(super) struct Sink<'run> {
     pub(super) daemon: &'run Shared,
     pub(super) id: &'run str,
     pub(super) log: &'run Mutex<LogFile>,
-    pub(super) eco: &'run dyn Ecosystem,
+    pub(super) ecosystem: &'run dyn Ecosystem,
 }
 
 /// A finished record: when its first line came, that line, and the lines that continue it.
@@ -123,11 +123,11 @@ fn emit_block(
     daemon: &Shared,
     id: &str,
     log: &Mutex<LogFile>,
-    eco: &dyn Ecosystem,
+    ecosystem: &dyn Ecosystem,
     src: Source,
     (ts, head, rest): Finished,
 ) {
-    let (level, mut line) = eco.classify(src, &head);
+    let (level, mut line) = ecosystem.classify(src, &head);
     for extra in rest {
         line.push('\n');
         line.push_str(&extra);
@@ -161,7 +161,7 @@ pub(super) async fn pump(
     mut watch: bool,
     cut: impl Future<Output = ()>,
 ) -> Option<eco::Progress> {
-    let Sink { daemon, id, log, eco } = sink;
+    let Sink { daemon, id, log, ecosystem } = sink;
     let mut reader = BufReader::new(input);
     // `read_until` keeps a line cut short in `buf`; once `cut`, `left` holds the rest `reader` had
     // read.
@@ -184,7 +184,7 @@ pub(super) async fn pump(
                 }
                 () = time::sleep(Duration::from_millis(200)), if block.head.is_some() => {
                     if let Some(finished) = block.take() {
-                        emit_block(daemon, id, log, eco, src, finished);
+                        emit_block(daemon, id, log, ecosystem, src, finished);
                     }
                     continue;
                 }
@@ -195,8 +195,8 @@ pub(super) async fn pump(
         let raw = String::from_utf8_lossy(&bytes);
         let trimmed = raw.trim_end_matches(['\r', '\n']);
         let kept_line = if tracks {
-            let kept = eco.progress(trimmed, &mut progress);
-            let tests_started = eco.outcome(trimmed).is_some();
+            let kept = ecosystem.progress(trimmed, &mut progress);
+            let tests_started = ecosystem.outcome(trimmed).is_some();
             if tests_started {
                 progress = None;
             }
@@ -225,22 +225,22 @@ pub(super) async fn pump(
             continue;
         };
         let line = owned_line.as_ref();
-        let joins = block.head.as_ref().is_some_and(|(_, open)| eco.continues(open, line));
+        let joins = block.head.as_ref().is_some_and(|(_, open)| ecosystem.continues(open, line));
         let (starts, done) = block.push(now_ms(), line, joins);
         if let Some(finished) = done {
-            emit_block(daemon, id, log, eco, src, finished);
+            emit_block(daemon, id, log, ecosystem, src, finished);
         }
         if !starts {
             continue;
         }
-        if watch && eco.launched(src, line) {
+        if watch && ecosystem.launched(src, line) {
             watch = false;
             if let Some(proc) = daemon.lock().procs.iter_mut().find(|proc| proc.id == id) {
                 proc.stage = Stage::Launched;
             }
             daemon.changed();
         }
-        if let Some(outcome) = eco.outcome(line).filter(|_| src != Source::Build) {
+        if let Some(outcome) = ecosystem.outcome(line).filter(|_| src != Source::Build) {
             let counted = daemon
                 .lock()
                 .procs
@@ -259,7 +259,7 @@ pub(super) async fn pump(
         }
     }
     if let Some(finished) = block.take() {
-        emit_block(daemon, id, log, eco, src, finished);
+        emit_block(daemon, id, log, ecosystem, src, finished);
     }
     progress
 }
@@ -401,7 +401,7 @@ mod tests {
             daemon: &daemon,
             id: "APP-1",
             log: &log,
-            eco: &eco::Task,
+            ecosystem: &eco::Task,
         };
         let cut = time::sleep(Duration::from_millis(100));
         drop(pump(sink, rd, Source::Stdout, false, cut).await);

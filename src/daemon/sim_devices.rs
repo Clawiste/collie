@@ -1,6 +1,7 @@
 use super::leases::Lease;
 use super::{Shared, now_ms};
 use crate::eco::{self, Level, Platform, Sim, SimKind};
+use crate::tui::SEP;
 use anyhow::Result;
 use std::process;
 use std::time::{Duration, Instant};
@@ -69,11 +70,11 @@ pub(super) async fn new_sim(
             }
         } else {
             let warn = template.map(|sim| {
-                let want = format!("{} \u{b7} {}", kind_owned.device_name, kind_owned.runtime_name);
+                let want = format!("{}{SEP}{}", kind_owned.device_name, kind_owned.runtime_name);
                 (
                     Level::Warn,
                     format!(
-                        "collie: the template is {} \u{b7} {}, this run wants {want}, so this \
+                        "collie: the template is {}{SEP}{}, this run wants {want}, so this \
                         simulator starts empty",
                         sim.device, sim.runtime
                     ),

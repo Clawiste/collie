@@ -1,5 +1,5 @@
 use super::draw::chip;
-use super::fmt::{ago, elide, text, text_form, wrap};
+use super::fmt::{SEP, ago, elide, text, text_form, wrap};
 use super::state::inside;
 use super::{Act, App, Focus, TreeRow};
 use crate::daemon::{At as _, now_ms};
@@ -119,11 +119,11 @@ impl App {
                         .as_object()
                         .is_some_and(serde_json::Map::is_empty);
             let say = if never {
-                "no builds in this worktree yet \u{b7} u to scan TODOs"
+                format!("no builds in this worktree yet{SEP}u to scan TODOs")
             } else if self.problems_new {
-                "nothing new on this branch"
+                "nothing new on this branch".to_owned()
             } else {
-                "no problems"
+                "no problems".to_owned()
             };
             notes.push(Line::from(say).dim());
         }
@@ -259,7 +259,7 @@ fn base_notes(problems: &Value, base: &str, notes: &mut Vec<Line<'static>>) {
         let ago = ago(now_ms().saturating_sub(at));
         notes.push(
             Line::from(format!(
-                "vs {base}: {} \u{b7} {base} built {ago} ago",
+                "vs {base}: {}{SEP}{base} built {ago} ago",
                 if parts.is_empty() {
                     "same".into()
                 } else {
