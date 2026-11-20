@@ -1,5 +1,5 @@
 use super::herdr::agent_name;
-use super::leases::{Ask, Lease, Leases};
+use super::leases::{Ask, Lease, Leases, PORTS};
 use super::serve::background;
 use super::services::new_service;
 use super::sim_devices::{SimSpec, new_sim};
@@ -129,6 +129,10 @@ pub(super) async fn acquire(daemon: &Shared, params: &Value, holder: &str) -> Re
         other => bail!(coded("bad_request", format!("unknown resource {other}"))),
     };
     let preferred = params["preferred"].as_u64().and_then(|n| u16::try_from(n).ok());
+    ensure!(
+        preferred.is_some_and(|port| port != 0) || params["preferred"].is_null(),
+        coded("bad_request", format!("--preferred {} is not a port", params["preferred"]))
+    );
     let wait = params["wait"] == true;
     let agent = agent_name(holder).await;
     let (granted, queued, by) = {
@@ -165,22 +169,22 @@ pub(super) async fn acquire(daemon: &Shared, params: &Value, holder: &str) -> Re
                 by.unwrap_or_default()
             )
         )),
-        _ => bail!(coded("unavailable", "no free port in 3000-3999")),
+        _ => bail!(coded(
+            "unavailable",
+            format!("no free port in {}-{}", PORTS.start(), PORTS.end())
+        )),
     };
     let got = match params["timeout_ms"].as_u64() {
-        Some(ms) => time::timeout(Duration::from_millis(ms), &mut rx).await.map_or_else(
-            // granted in the same instant the timeout fired
-            |_| rx.try_recv().ok(),
-            result::Result::ok,
-        ),
-        None => rx.await.ok(),
+        Some(ms) => time::timeout(Duration::from_millis(ms), &mut rx).await.ok(),
+        None => Some((&mut rx).await),
     };
-    if let Some(lease) = got {
-        return Ok(json!(lease));
-    }
-    daemon.lock().leases.queue.retain(|w| w.id != wid);
-    daemon.changed();
-    bail!(coded("timeout", "dibs not granted before timeout"))
+    let lease = got.and_then(result::Result::ok).or_else(|| {
+        daemon.lock().leases.queue.retain(|w| w.id != wid);
+        daemon.changed();
+        // After dequeuing: a lease handed over meanwhile is still in rx.
+        rx.try_recv().ok()
+    });
+    Ok(json!(lease.ok_or_else(|| coded("timeout", "dibs not granted before timeout"))?))
 }
 
 pub(super) async fn expire_leases(daemon: Shared) -> ! {
@@ -209,4 +213,73 @@ pub(super) async fn release(daemon: &Shared, params: &Value) -> Result<Value> {
         gone
     };
     Ok(json!({"released": gone}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::testkit::*;
+    use crate::daemon::{Coded, Daemon};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use tokio::sync::{Notify, broadcast};
+
+    fn daemon() -> Shared {
+        Arc::new(Daemon {
+            st: Mutex::new(state(Leases::default())),
+            tx: broadcast::channel(1).0,
+            dir: scratch(),
+            logs: scratch(),
+            built: 0,
+            wake: Notify::default(),
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_port_handed_over_as_the_wait_times_out_is_granted_not_leaked() {
+        let daemon = daemon();
+        let first = daemon
+            .lock()
+            .leases
+            .acquire(Ask { holder: "host:a", ..Default::default() }, false, 0)
+            .unwrap();
+        let mut events = daemon.tx.subscribe();
+        let waiting = tokio::spawn({
+            let shared = Arc::clone(&daemon);
+            let params = json!({"preferred": first.port, "wait": true, "timeout_ms": 300_u64});
+            async move { acquire(&shared, &params, "host:b").await }
+        });
+        drop(events.recv().await);
+        let releasing = Arc::clone(&daemon);
+        task::spawn_blocking(move || {
+            let mut st = releasing.lock();
+            thread::sleep(Duration::from_secs(1));
+            drop(st.leases.release(first.id, now_ms()));
+        })
+        .await
+        .unwrap();
+        let lease = waiting.await.unwrap().unwrap();
+        assert_eq!(lease["holder"], "host:b");
+        assert_eq!(
+            daemon
+                .lock()
+                .leases
+                .held
+                .iter()
+                .map(|held| held.holder.as_str())
+                .collect::<Vec<_>>(),
+            ["host:b"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_preferred_port_of_0_or_past_65535_is_refused() {
+        for port in [0_u32, 70_000] {
+            let err = acquire(&daemon(), &json!({"preferred": port}), "host:a").await.unwrap_err();
+            assert!(
+                err.downcast_ref::<Coded>().is_some_and(|coded| coded.0 == "bad_request"),
+                "{port}: {err:#}"
+            );
+        }
+    }
 }

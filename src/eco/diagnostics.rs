@@ -74,8 +74,8 @@ pub(crate) fn diagnostic(record: &str) -> Option<Value> {
 
 /// tsc's `<path>(<line>,<col>): …`.
 fn tsc_place(text: &str) -> Option<(&str, u64, u64, &str)> {
-    let (path, after_path) = text.split_once('(')?;
-    let (at, rest) = after_path.split_once("): ")?;
+    let (head, rest) = text.split_once("): ")?;
+    let (path, at) = head.rsplit_once('(')?;
     let (line, col) = at.split_once(',')?;
     Some((path, line.parse().ok()?, col.parse().ok()?, rest))
 }
@@ -200,5 +200,16 @@ mod tests {
         for none in NOT_DIAGNOSTICS {
             assert_eq!(diagnostic(none), None, "{none}");
         }
+    }
+
+    #[test]
+    fn a_tsc_path_with_parentheses_is_read_whole() {
+        let route = "app/(auth)/page.tsx(12,5): error TS2322: Type '(a: string) => void' is not \
+                    assignable (x): y.";
+        is(route, "error", "app/(auth)/page.tsx", 12, 5, None);
+        assert_eq!(
+            diagnostic(route).unwrap()["message"],
+            "Type '(a: string) => void' is not assignable (x): y."
+        );
     }
 }
