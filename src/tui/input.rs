@@ -664,6 +664,7 @@ impl App {
             }
             KeyCode::Char('c') => {
                 self.view.clear();
+                self.rows_built = None;
                 self.expanded.fold_rows();
                 self.scroll = 0;
             }

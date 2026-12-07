@@ -1,6 +1,6 @@
 use super::draw::{chip, fit_tabs};
 use super::fmt::{SEP, clock, level_style, line_text, text, text_form, wrap};
-use super::{Act, App, Col, ContainerTab, Expanded, Focus, Input};
+use super::{Act, App, Col, ContainerTab, Expanded, Focus, Input, RowsKey};
 use crate::daemon::At as _;
 use crate::eco::{Level, Source};
 use crate::logs::{Filter, Record};
@@ -11,6 +11,7 @@ use ratatui_core::text::{Line, Span};
 use ratatui_widgets::block::Block;
 use ratatui_widgets::clear::Clear;
 use serde_json::{Value, json};
+use std::mem;
 
 impl App {
     /// The log pane's width inside its border, as `draw_logs` last laid it out.
@@ -25,11 +26,30 @@ impl App {
             && record.line.to_lowercase().contains(needle)
     }
 
-    /// The stream as display rows, each tagged with the view entry it came from.
-    pub(super) fn rows(&self, width: usize) -> Vec<(Line<'static>, usize)> {
+    /// The stream as display rows, each tagged with the view entry it came from. Built again only
+    /// when a `RowsKey` input changes or the view is replaced; entries appended since are added.
+    pub(super) fn rows(&mut self, width: usize) -> &[(Line<'static>, usize)] {
+        let key = RowsKey {
+            width,
+            filter: self.filter.clone(),
+            search: self.search.clone(),
+            level: self.level,
+            source: self.source,
+            meta: self.meta.shown.clone(),
+            pid: self.pid,
+            utc_offset: self.utc_offset,
+            expanded: self.expanded.clone(),
+        };
+        let mut rows = mem::take(&mut self.rows_cache);
+        let from = match &self.rows_built {
+            Some((built, covered)) if *built == key && *covered <= self.view.len() => *covered,
+            _ => {
+                rows.clear();
+                0
+            }
+        };
         let (filter, needle) = self.parsed_filter();
-        let mut rows = vec![];
-        for (i, entry) in self.view.iter().enumerate() {
+        for (i, entry) in self.view.iter().enumerate().skip(from) {
             match entry {
                 None => rows.push((Line::from("\u{2500}".repeat(width)).cyan(), i)),
                 Some(record) if self.keeps(record, &filter, &needle) => {
@@ -40,7 +60,9 @@ impl App {
                 Some(_) => {}
             }
         }
-        rows
+        self.rows_built = Some((key, self.view.len()));
+        self.rows_cache = rows;
+        &self.rows_cache
     }
 
     /// One record's rows, wrapped to `width`. Multi-line records (compiler errors) collapse to
@@ -260,24 +282,24 @@ impl App {
 
     pub(super) fn draw_logs(&mut self, frame: &mut Frame<'_>, inner: Rect) {
         let focused = self.focus == Focus::Logs;
-        let rows = self.rows(usize::from(inner.width));
+        let width = usize::from(inner.width);
+        let len = self.rows(width).len();
         self.page = usize::from(inner.height);
-        self.scroll = self.scroll.min(rows.len().saturating_sub(self.page));
+        self.scroll = self.scroll.min(len.saturating_sub(self.page));
         // The cursor follows the window when g/G or paging move it.
-        let shown = rows.len().min(self.scroll.saturating_add(self.page));
+        let shown = len.min(self.scroll.saturating_add(self.page));
         self.cursor = self.cursor.clamp(self.scroll, shown.saturating_sub(1).max(self.scroll));
-        let end = rows.len().saturating_sub(self.scroll);
+        let end = len.saturating_sub(self.scroll);
         let start = end.saturating_sub(self.page);
-        let cur = rows
-            .len()
+        let rows = &self.rows_cache;
+        let cur = len
             .checked_sub(self.cursor.saturating_add(1))
             .and_then(|j| rows.get(j))
             .map(|(_, i)| *i);
         for (row_index, (line, i)) in rows.get(start..end).unwrap_or_default().iter().enumerate() {
             let row_y = inner.y.saturating_add(u16::try_from(row_index).unwrap_or(u16::MAX));
             let row = Rect::new(inner.x, row_y, inner.width, 1);
-            let from_bottom =
-                rows.len().saturating_sub(1).saturating_sub(start.saturating_add(row_index));
+            let from_bottom = len.saturating_sub(1).saturating_sub(start.saturating_add(row_index));
             let styled = if focused && cur == Some(*i) {
                 line.clone().on_dark_gray()
             } else {
@@ -394,9 +416,10 @@ impl App {
 
     /// Expands or collapses the record under the log cursor, keeping the cursor on it.
     pub(super) fn toggle_at_cursor(&mut self) {
+        let cursor = self.cursor;
         let rows = self.rows(self.logs_width());
         let Some(&(_, i)) =
-            rows.len().checked_sub(self.cursor.saturating_add(1)).and_then(|j| rows.get(j))
+            rows.len().checked_sub(cursor.saturating_add(1)).and_then(|j| rows.get(j))
         else {
             return;
         };
@@ -428,8 +451,9 @@ impl App {
         older: bool,
         pred: impl Fn(&Self, &(Line<'static>, usize)) -> bool,
     ) {
-        let rows = self.rows(self.logs_width());
-        let (len, page) = (rows.len(), self.page.max(1));
+        let len = self.rows(self.logs_width()).len();
+        let rows = &self.rows_cache;
+        let page = self.page.max(1);
         let top = len
             .saturating_sub(self.scroll.min(len.saturating_sub(page)))
             .saturating_sub(page);
@@ -480,6 +504,7 @@ mod tests {
     use ratatui_core::buffer::Cell;
     use ratatui_core::style::{Color, Modifier};
     use ratatui_core::terminal::Terminal;
+    use ratatui_crossterm::crossterm::event::KeyCode;
     use std::collections::BTreeSet;
     use std::fs;
     use std::path::Path;
@@ -566,6 +591,67 @@ mod tests {
         assert_eq!(reveal(4, 2, 5, 3), 4, "its first row already shows: no move");
         assert_eq!(reveal(4, 2, 1, 0), 0, "b, below the window");
         assert_eq!(reveal(0, 2, 1, 0), 0, "in view already");
+    }
+
+    #[test]
+    fn the_log_rows_are_built_once_and_again_when_what_they_show_changes() {
+        let mut app = App::new(mpsc::channel().0, "/w".into());
+        let record = |line: &str| {
+            Some(Record {
+                ts: 0,
+                source: Source::Stdout,
+                level: Level::Info,
+                line: line.into(),
+            })
+        };
+        let marker = Line::from("cached");
+        let mark = |pane: &mut App| pane.rows_cache.push((marker.clone(), usize::MAX));
+        let kept = |pane: &mut App, width| pane.rows(width).iter().any(|(line, _)| *line == marker);
+        app.view = vec![record("alpha"), record("beta\nmore"), None];
+        _ = app.rows(40);
+        mark(&mut app);
+        assert!(kept(&mut app, 40), "nothing changed: kept");
+        assert!(!kept(&mut app, 4), "width");
+        let inputs = [
+            "filter",
+            "search",
+            "level",
+            "source",
+            "meta",
+            "pid",
+            "expanded",
+            "cleared, then as many entries",
+        ];
+        for input in inputs {
+            _ = app.rows(40);
+            mark(&mut app);
+            match input {
+                "filter" => app.filter = "alpha".into(),
+                "search" => app.search = "beta".into(),
+                "level" => app.level = Some(Level::Warn),
+                "source" => app.source = Some(Source::Build),
+                "meta" => _ = app.meta.shown.insert(Col::Pid),
+                "pid" => app.pid = Some(42),
+                "expanded" => app.act(Act::Toggle(1)),
+                _ => {
+                    _ = app.key(KeyCode::Char('c'));
+                    (0..3_u8).for_each(|_| app.act(Act::Mark));
+                }
+            }
+            assert!(!kept(&mut app, 40), "{input}");
+            let after = app.rows(40).to_vec();
+            app.rows_built = None;
+            assert_eq!(after, app.rows(40), "{input}");
+        }
+        assert!(app.view.iter().all(Option::is_none), "c cleared the view");
+        mark(&mut app);
+        app.view.push(record("gamma"));
+        app.act(Act::Mark);
+        let mut grown = app.rows(40).to_vec();
+        let at = grown.iter().position(|(line, _)| *line == marker);
+        drop(grown.remove(at.expect("appended entries extend the rows")));
+        app.rows_built = None;
+        assert_eq!(grown, app.rows(40), "as if built afresh");
     }
 
     #[test]

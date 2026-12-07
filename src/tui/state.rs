@@ -326,6 +326,7 @@ impl App {
         let recs =
             serde_json::from_value::<Vec<Record>>(reply.at("records").clone()).unwrap_or_default();
         self.view = recs.into_iter().take(VIEW_CAP).map(Some).collect();
+        self.rows_built = None;
         self.expanded.fold_rows();
         (self.scroll, self.cursor) = (usize::MAX, usize::MAX);
         Ok(())
@@ -462,6 +463,7 @@ impl App {
         self.proc_id = id;
         self.pid = pid;
         self.view.clear();
+        self.rows_built = None;
         self.expanded.fold_rows();
         self.scroll = 0;
         self.cursor = 0;
@@ -574,6 +576,14 @@ impl App {
                     if excess > 0 {
                         drop(self.view.drain(..excess));
                         self.expanded.fold_rows();
+                        if let Some((_, covered)) = &mut self.rows_built {
+                            let gone = self.rows_cache.partition_point(|(_, i)| *i < excess);
+                            drop(self.rows_cache.drain(..gone));
+                            for (_, i) in &mut self.rows_cache {
+                                *i = i.saturating_sub(excess);
+                            }
+                            *covered = covered.saturating_sub(excess);
+                        }
                     }
                 }
             }
@@ -623,6 +633,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui_core::text::Line;
     use std::os::unix::fs::symlink;
     use std::sync::mpsc;
 
@@ -696,6 +707,29 @@ mod tests {
         assert_eq!(section(&link_root, &via(&tmp.join("repo/sub")), mine.as_ref()), "yours");
         assert_eq!(section(&link_root, &via(&tmp.join("link/sub")), mine.as_ref()), "yours");
         assert_eq!(section(&link_root, &via(&tmp), mine.as_ref()), "elsewhere");
+    }
+
+    #[test]
+    fn a_record_past_the_cap_shifts_the_cached_log_rows() {
+        let mut app = App::new(mpsc::channel().0, "/w".into());
+        app.proc_id = Some("p".into());
+        let log = |n: usize| {
+            json!({"event": "log", "data": {
+                "process": "p", "ts": 0_i32, "source": "stdout", "level": "info",
+                "line": format!("line {n}")
+            }})
+        };
+        (0..VIEW_CAP).for_each(|n| app.on_event(&log(n)));
+        _ = app.rows(40);
+        let marker = Line::from("cached");
+        app.rows_cache.push((marker.clone(), usize::MAX));
+        app.on_event(&log(VIEW_CAP));
+        let mut shifted = app.rows(40).to_vec();
+        assert_eq!(shifted.first().map(|(line, _)| line.to_string()), Some("line 1".into()));
+        let kept = shifted.iter().position(|(line, _)| *line == marker);
+        drop(shifted.remove(kept.expect("shifted, not built again")));
+        app.rows_built = None;
+        assert_eq!(shifted, app.rows(40), "as if built afresh");
     }
 
     #[test]

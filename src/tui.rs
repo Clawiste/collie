@@ -5,9 +5,10 @@ use crate::{request_with, send_with};
 use anyhow::Result;
 use ratatui_core::layout::Rect;
 use ratatui_core::terminal::Terminal;
+use ratatui_core::text::Line;
 use ratatui_crossterm::CrosstermBackend;
 use ratatui_crossterm::crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind,
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind, MouseEventKind,
 };
 use ratatui_crossterm::crossterm::execute;
 use ratatui_crossterm::crossterm::terminal::{
@@ -37,7 +38,7 @@ mod sidebar;
 mod state;
 mod test_tree;
 
-use fmt::utc_offset;
+use fmt::{text, utc_offset};
 
 pub(crate) use draw::progress_text;
 pub(crate) use fmt::{SEP, ago};
@@ -46,6 +47,8 @@ pub(crate) use sidebar::quiet_text;
 const VIEW_CAP: usize = 5000;
 /// How long a message (`msg`) shows before it clears itself.
 const MSG_FOR: Duration = Duration::from_secs(4);
+/// How often an unchanged pane redraws anyway: its ages (`ago`) count seconds, and `msg` clears.
+const IDLE_REDRAW: Duration = Duration::from_secs(1);
 /// Below this width the sidebar moves from a side column to a band on top.
 const WIDE: u16 = 100;
 /// Below this width the filter chips get their own line and buttons drop their words.
@@ -147,6 +150,7 @@ impl Default for Meta {
     }
 }
 
+#[derive(Clone, PartialEq)]
 enum Expanded {
     Rows(HashSet<usize>),
     All,
@@ -158,6 +162,20 @@ impl Expanded {
             rows.clear();
         }
     }
+}
+
+/// What `rows()` reads besides the view, so its cache is rebuilt when one changes.
+#[derive(PartialEq)]
+struct RowsKey {
+    width: usize,
+    filter: String,
+    search: String,
+    level: Option<Level>,
+    source: Option<Source>,
+    meta: BTreeSet<Col>,
+    pid: Option<u64>,
+    utc_offset: i64,
+    expanded: Expanded,
 }
 
 enum Prompt {
@@ -257,6 +275,11 @@ struct App {
     sel: usize,
     /// `None` is a mark rule.
     view: Vec<Option<Record>>,
+    /// `rows()`'s last answer.
+    rows_cache: Vec<(Line<'static>, usize)>,
+    /// What `rows_cache` was built from and how many view entries it covers. Set to None where the
+    /// view is replaced rather than appended to, so it is built again.
+    rows_built: Option<(RowsKey, usize)>,
     expanded: Expanded,
     proc_id: Option<String>,
     filter: String,
@@ -449,29 +472,39 @@ pub(crate) fn run() -> Result<()> {
     let res = (|| -> Result<()> {
         let mut term = enter()?;
         execute!(io::stdout(), EnableMouseCapture)?;
+        let (mut dirty, mut drawn) = (true, Instant::now());
         loop {
             let frames: Vec<Value> = rx.try_iter().collect();
             let redraw = frames.iter().any(|frame| frame.at("event") == "redraw");
+            dirty |= frames.iter().any(|frame| {
+                frame.at("event") != "log"
+                    || app.proc_id.as_deref() == Some(text(frame.at("data").at("process")))
+            });
             on_frames(&mut app, frames);
             if redraw {
                 term.clear()?;
             }
-            _ = term.draw(|frame| app.draw(frame))?;
+            if dirty || drawn.elapsed() >= IDLE_REDRAW {
+                let (msg_before_draw, input_before_draw) = (app.msg.clone(), app.input);
+                _ = term.draw(|frame| app.draw(frame))?;
+                dirty = app.msg != msg_before_draw || app.input != input_before_draw;
+                drawn = Instant::now();
+            }
             if !event::poll(Duration::from_millis(100))? {
                 continue;
             }
             let said = mem::take(&mut app.msg);
-            match event::read()? {
+            dirty |= match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press && !app.key(key.code) => {
                     return Ok(());
                 }
-                Event::Mouse(mouse) => app.mouse(mouse),
-                Event::Key(_)
-                | Event::FocusGained
-                | Event::FocusLost
-                | Event::Paste(_)
-                | Event::Resize(..) => {}
-            }
+                Event::Mouse(mouse) => {
+                    app.mouse(mouse);
+                    !matches!(mouse.kind, MouseEventKind::Moved | MouseEventKind::Drag(_))
+                }
+                Event::Key(_) | Event::Resize(..) => true,
+                Event::FocusGained | Event::FocusLost | Event::Paste(_) => false,
+            };
             app.settle_msg(said);
         }
     })();
@@ -564,6 +597,8 @@ impl App {
             status: json!({}),
             sel: 0,
             view: vec![],
+            rows_cache: vec![],
+            rows_built: None,
             expanded: Expanded::Rows(HashSet::new()),
             proc_id: None,
             filter: String::new(),
