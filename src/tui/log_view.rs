@@ -1,14 +1,16 @@
-use super::fmt::{SEP, clock, level_style, line_text, text_form, wrap};
-use super::{Act, App, Col, Expanded, Focus, Input};
+use super::draw::{chip, fit_tabs};
+use super::fmt::{SEP, clock, level_style, line_text, text, text_form, wrap};
+use super::{Act, App, Col, ContainerTab, Expanded, Focus, Input};
+use crate::daemon::At as _;
 use crate::eco::{Level, Source};
 use crate::logs::{Filter, Record};
-use ratatui_core::layout::Rect;
+use ratatui_core::layout::{Constraint, Layout, Rect};
 use ratatui_core::style::{Style, Stylize as _};
 use ratatui_core::terminal::Frame;
 use ratatui_core::text::{Line, Span};
 use ratatui_widgets::block::Block;
 use ratatui_widgets::clear::Clear;
-use serde_json::json;
+use serde_json::{Value, json};
 
 impl App {
     /// The log pane's width inside its border, as `draw_logs` last laid it out.
@@ -141,25 +143,129 @@ impl App {
         (filter, words.join(" ").to_lowercase())
     }
 
-    pub(super) fn draw_logs(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        let mut title = self.current().map_or_else(|| "logs".into(), |i| i.name);
-        let focused = self.focus == Focus::Logs;
-        let block = Block::bordered().border_style(if focused {
+    /// The box that shows the logs, the report of a test run or this worktree's problems, a tab
+    /// each: the tabs on its top border, the shown one's title right-aligned there (dropped first
+    /// when they don't fit), then that tab inside, the logs under their filter chips.
+    pub(super) fn draw_container(&mut self, frame: &mut Frame<'_>, area: Rect, narrow: bool) {
+        let block = Block::bordered().border_style(if self.focus == Focus::Logs {
             Style::new().cyan()
         } else {
             Style::new()
         });
         let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let label = if self.container == ContainerTab::Problems {
+            self.draw_problems(frame, inner);
+            "this worktree".to_owned()
+        } else if self.report_on() {
+            self.draw_report(frame, inner);
+            format!("{} report", self.shown().map_or("", |proc| text(proc.at("target"))))
+        } else {
+            let chip_rows = if narrow { 2 } else { 1 };
+            let [chips, rows] =
+                Layout::vertical([Constraint::Length(chip_rows), Constraint::Min(0)]).areas(inner);
+            self.draw_chips(frame, chips, narrow);
+            self.draw_logs(frame, rows);
+            let name = self.current().map_or_else(|| "logs".into(), |i| i.name);
+            if self.scroll > 0 {
+                format!("{name} \u{2191}{} (G to follow)", self.scroll)
+            } else {
+                name
+            }
+        };
+        let line = Rect {
+            x: area.x.saturating_add(1),
+            height: 1,
+            width: area.width.saturating_sub(2),
+            ..area
+        };
+        let title = Line::from(format!(" {label} "));
+        let full: usize = self.tab_chips(true, false).iter().map(|(span, _)| span.width()).sum();
+        let chips = fit_tabs(line.width, |counts, short| self.tab_chips(counts, short));
+        self.strip(frame, line, chips);
+        if full.saturating_add(title.width()) <= usize::from(line.width) {
+            frame.render_widget(title.right_aligned(), line);
+        }
+    }
+
+    /// The container's tabs as chips: logs, a test run's report with its failed tests, and the
+    /// problems with this worktree's errors and warnings and how many of them this branch added,
+    /// coloured by the worst new one; `short` labels, and `counts` or not.
+    fn tab_chips(&self, counts: bool, short: bool) -> Vec<(Span<'static>, Option<Act>)> {
+        let test_run =
+            self.shown().filter(|proc| proc["kind"] == "test" || !proc["tests"].is_null());
+        let report_on = self.report_on();
+        let total = |key: &str| self.problems.at("totals").at(key).as_u64().unwrap_or_default();
+        let (errors, warnings) = (total("error"), total("warning"));
+        let added = self.problems.at("new_totals").as_object();
+        let new_else_all = |key: &str| {
+            added.map_or_else(
+                || total(key),
+                |totals| totals.get(key).and_then(Value::as_u64).unwrap_or_default(),
+            )
+        };
+        let new =
+            added.map_or(0, |_| new_else_all("error").saturating_add(new_else_all("warning")));
+        let problems_count: String = [(errors, "\u{2717}"), (warnings, "\u{26a0}")]
+            .iter()
+            .filter(|(count, _)| *count > 0)
+            .map(|(count, glyph)| format!(" {glyph}{count}"))
+            .chain((new > 0).then(|| format!(" (+{new})")))
+            .collect();
+        let problems_style = if new_else_all("error") > 0 {
+            level_style(Level::Error)
+        } else if new_else_all("warning") > 0 {
+            level_style(Level::Warn)
+        } else {
+            Style::new()
+        };
+        let tab = |(label, short_label): (&str, &str), on, act, count: &str, style| {
+            let (span, hit) = chip(
+                &format!(
+                    "{}{}",
+                    if short { short_label } else { label },
+                    if counts { count } else { "" }
+                ),
+                on,
+                act,
+            );
+            (span.patch_style(style), hit)
+        };
+        let logs_act = if test_run.is_some() {
+            Act::View(false)
+        } else {
+            Act::Problems(false)
+        };
+        let problems = self.container == ContainerTab::Problems;
+        let logs_on = !problems && !report_on;
+        let mut chips = vec![tab(("logs", "logs"), logs_on, logs_act, "", Style::new())];
+        if let Some(proc) = test_run {
+            let failed = proc.at("tests").at("failed").as_u64().unwrap_or_default();
+            let (count, style) = if failed > 0 {
+                (format!(" \u{2717}{failed}"), level_style(Level::Error))
+            } else {
+                (String::new(), Style::new())
+            };
+            chips.push(tab(("report", "rep"), report_on, Act::View(true), &count, style));
+        }
+        chips.push(tab(
+            ("problems", "prob"),
+            problems,
+            Act::Problems(true),
+            &problems_count,
+            problems_style,
+        ));
+        chips
+    }
+
+    pub(super) fn draw_logs(&mut self, frame: &mut Frame<'_>, inner: Rect) {
+        let focused = self.focus == Focus::Logs;
         let rows = self.rows(usize::from(inner.width));
         self.page = usize::from(inner.height);
         self.scroll = self.scroll.min(rows.len().saturating_sub(self.page));
         // The cursor follows the window when g/G or paging move it.
         let shown = rows.len().min(self.scroll.saturating_add(self.page));
         self.cursor = self.cursor.clamp(self.scroll, shown.saturating_sub(1).max(self.scroll));
-        if self.scroll > 0 {
-            title = format!("{title} \u{2191}{} (G to follow)", self.scroll);
-        }
-        frame.render_widget(block.title(title), area);
         let end = rows.len().saturating_sub(self.scroll);
         let start = end.saturating_sub(self.page);
         let cur = rows
@@ -370,11 +476,81 @@ mod tests {
     use crate::eco::Ecosystem;
     use crate::eco::Xcode;
     use crate::tui::Meta;
-    use ratatui_core::style::Color;
+    use ratatui_core::backend::TestBackend;
+    use ratatui_core::buffer::Cell;
+    use ratatui_core::style::{Color, Modifier};
+    use ratatui_core::terminal::Terminal;
     use std::collections::BTreeSet;
     use std::fs;
     use std::path::Path;
     use std::sync::mpsc;
+
+    fn failed_run_app() -> App {
+        let mut app = App::new(mpsc::channel().0, "/w".into());
+        app.problems = json!({
+            "totals": {"error": 3_i32, "warning": 12_i32}, "new_totals": {"warning": 2_i32}
+        });
+        app.runs = vec![json!({
+            "id": "t1", "target": "app-tests", "dir": "/w", "kind": "test", "state": "exited",
+            "since": 0_i32, "ended_at": 1_i32, "tests": {"failed": 4_i32, "passed": 118_i32}
+        })];
+        app.run = Some("t1".into());
+        app
+    }
+
+    fn top_border_and_active_tab(app: &mut App, width: u16) -> (String, String) {
+        let mut term = Terminal::new(TestBackend::new(width, 6)).unwrap();
+        _ = term.draw(|frame| app.draw_container(frame, frame.area(), false)).unwrap();
+        let cells: Vec<_> = (0..width).map(|x| term.backend().buffer()[(x, 0)].clone()).collect();
+        let on = cells.iter().filter(|cell| cell.modifier.contains(Modifier::REVERSED));
+        (cells.iter().map(Cell::symbol).collect(), on.map(Cell::symbol).collect())
+    }
+
+    #[test]
+    fn the_container_has_a_tab_per_view_and_the_shown_ones_title() {
+        let mut app = failed_run_app();
+        let top = top_border_and_active_tab;
+        let (run, run_on) = top(&mut app, 80);
+        assert!(
+            run.starts_with(
+                "\u{250c} logs  report \u{2717}4  problems \u{2717}3 \u{26a0}12 (+2) \u{2500}"
+            ) && run.ends_with("\u{2500} app-tests report \u{2510}"),
+            "{run}"
+        );
+        assert_eq!(run_on, " report \u{2717}4 ", "an ended run with failures opens on its report");
+        app.container = ContainerTab::Problems;
+        let (problems, problems_on) = top(&mut app, 80);
+        assert!(problems.ends_with("\u{2500} this worktree \u{2510}"), "{problems}");
+        assert_eq!(problems_on, " problems \u{2717}3 \u{26a0}12 (+2) ");
+        (app.runs, app.run, app.container) = (vec![], None, ContainerTab::Process);
+        let (none, none_on) = top(&mut app, 80);
+        assert!(
+            none.starts_with("\u{250c} logs  problems \u{2717}3")
+                && none.ends_with(" logs \u{2510}"),
+            "no test run, no report tab: {none}"
+        );
+        assert_eq!(none_on, " logs ");
+    }
+
+    #[test]
+    fn a_narrow_container_drops_its_title_then_the_counts_then_the_long_labels() {
+        let mut app = failed_run_app();
+        let mut tabs = |width| {
+            let (row, _) = top_border_and_active_tab(&mut app, width);
+            row.trim_start_matches('\u{250c}')
+                .split('\u{2500}')
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        assert_eq!(
+            tabs(42),
+            " logs  report \u{2717}4  problems \u{2717}3 \u{26a0}12 (+2) ",
+            "no title"
+        );
+        assert_eq!(tabs(30), " logs  report  problems ");
+        assert_eq!(tabs(20), " logs  rep  prob ");
+    }
 
     #[test]
     fn the_log_cursor_moves_and_shows_whole_records() {

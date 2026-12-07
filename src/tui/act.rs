@@ -1,9 +1,9 @@
 use super::fmt::text;
-use super::{Act, App, Col, Expanded, Focus, Input, Item, Prompt, save_ui};
+use super::{Act, App, Col, ContainerTab, Expanded, Focus, Input, Item, Prompt, save_ui};
 use crate::daemon::{At as _, Coded, state_dir, who};
 use crate::eco::Level;
 use crate::request;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::env;
 use std::process::{Command, Stdio};
@@ -18,7 +18,7 @@ impl App {
                 };
                 (self.focus, self.tab) = (Focus::History, Focus::History);
                 self.run = Some(id);
-                self.sync();
+                self.sync_picked();
             }
             (Act::Live(i), _) => {
                 let Some(id) = self.running.get(i).map(|(_, proc)| text(&proc["id"]).to_owned())
@@ -27,22 +27,19 @@ impl App {
                 };
                 self.focus = Focus::Running;
                 self.run = Some(id);
-                self.sync();
+                self.sync_picked();
             }
             (Act::Select(i), _) => {
                 (self.focus, self.tab) = (Focus::Targets, Focus::Targets);
                 self.run = None;
                 self.sel = i;
-                self.sync();
+                self.sync_picked();
             }
             (Act::Tab(tab), _) => {
                 if !self.sidebar {
                     self.act(Act::Sidebar);
                 }
                 (self.focus, self.tab) = (tab, tab);
-                if tab == Focus::Problems && self.problems.is_null() {
-                    self.fetch_problems(false);
-                }
             }
             (Act::Sidebar, _) => {
                 self.sidebar = !self.sidebar;
@@ -53,16 +50,16 @@ impl App {
                     self.msg = format!("couldn't save the sidebar choice: {err}");
                 }
             }
+            (tree_act @ (Act::Test(_) | Act::Check(_) | Act::View(_) | Act::Failure(..)), _) => {
+                self.act_tree(tree_act);
+            }
             (
-                tree_act @ (Act::Test(_)
-                | Act::Check(_)
-                | Act::View(_)
-                | Act::Failure(..)
+                problems_act @ (Act::Problems(_)
                 | Act::Problem(_)
                 | Act::ProblemsNew(_)
                 | Act::ProblemsKind(_)),
                 _,
-            ) => self.act_tree(tree_act),
+            ) => self.act_problems(&problems_act),
             (Act::Run(_) | Act::Take(_), Some(it)) if self.shown_exec() => {
                 self.msg =
                     format!("{} is a `collie exec` command: rerun it with collie exec", it.name);
@@ -105,7 +102,19 @@ impl App {
         }
     }
 
-    /// `act` for the tests and problems tabs and a test run's report.
+    /// `sync` after the user picked a process in the running block, the history or the targets;
+    /// when `leaves_problems`, the problems tab is left for what `report_on` shows, the problem
+    /// preview's hold on its logs (`logs_for`) let go.
+    fn sync_picked(&mut self) {
+        let before = self.proc_id.clone();
+        self.sync();
+        let open = self.container == ContainerTab::Problems;
+        if leaves_problems(open, before.as_deref(), self.shown()) {
+            (self.container, self.logs_for) = (ContainerTab::Process, None);
+        }
+    }
+
+    /// `act` for the tests tab and a test run's report.
     fn act_tree(&mut self, act: Act) {
         match act {
             Act::Test(i) => {
@@ -134,9 +143,12 @@ impl App {
                     _ = self.marks.insert(key);
                 }
             }
-            Act::View(on) => (self.report, self.logs_for) = (Some(on), None),
+            Act::View(on) => {
+                (self.report, self.logs_for, self.container) =
+                    (Some(on), None, ContainerTab::Process);
+            }
             Act::Failure(id, cursor) => {
-                self.logs_for = Some(id.clone());
+                (self.logs_for, self.container) = (Some(id.clone()), ContainerTab::Process);
                 if let Err(err) = self.show_record(id, cursor.as_deref()) {
                     self.msg = format!("{err:#}");
                 }
@@ -145,14 +157,62 @@ impl App {
                     self.level = Some(Level::Error);
                 }
             }
+            Act::Select(_)
+            | Act::Run(_)
+            | Act::Take(_)
+            | Act::Stop
+            | Act::Mark
+            | Act::Open
+            | Act::Level(_)
+            | Act::Source(_)
+            | Act::Lease(_)
+            | Act::Release(_)
+            | Act::Renew(_)
+            | Act::Cancel
+            | Act::Toggle(_)
+            | Act::Edit(_)
+            | Act::Runtime(_)
+            | Act::Pick(_)
+            | Act::Head(_)
+            | Act::Slim(_)
+            | Act::Meta(_)
+            | Act::Cursor(_)
+            | Act::Past(_)
+            | Act::Live(_)
+            | Act::Tab(_)
+            | Act::Sidebar
+            | Act::Problems(_)
+            | Act::Problem(_)
+            | Act::ProblemsNew(_)
+            | Act::ProblemsKind(_) => {}
+        }
+    }
+
+    /// `act` for the container's problems tab.
+    fn act_problems(&mut self, act: &Act) {
+        match *act {
+            Act::Problems(open) => {
+                self.container = if open {
+                    ContainerTab::Problems
+                } else {
+                    ContainerTab::Process
+                };
+                if open && self.focus != Focus::Logs {
+                    self.focus_on(Focus::Logs);
+                }
+                if open && self.problems.is_null() {
+                    self.fetch_problems(false);
+                }
+            }
             Act::Problem(i) => {
-                (self.problems_sel, self.focus, self.tab) = (i, Focus::Problems, Focus::Problems);
+                (self.problems_sel, self.focus, self.container) =
+                    (i, Focus::Logs, ContainerTab::Problems);
                 let rows = self.problem_rows();
                 let source = rows
                     .get(i)
                     .and_then(|row| row.item.as_ref())
                     .map(|problem| problem.at("sources").at(0).clone())
-                    .filter(serde_json::Value::is_object);
+                    .filter(Value::is_object);
                 if let Some(chosen) = source {
                     // Its record, also from a failing test run, which would show its report
                     // instead.
@@ -202,7 +262,11 @@ impl App {
             | Act::Past(_)
             | Act::Live(_)
             | Act::Tab(_)
-            | Act::Sidebar => {}
+            | Act::Sidebar
+            | Act::Test(_)
+            | Act::Check(_)
+            | Act::View(_)
+            | Act::Failure(..) => {}
         }
     }
 
@@ -343,6 +407,7 @@ impl App {
             | Act::ProblemsNew(_)
             | Act::ProblemsKind(_)
             | Act::View(_)
+            | Act::Problems(_)
             | Act::Failure(..) => {}
         }
     }
@@ -447,6 +512,7 @@ impl App {
             | Act::ProblemsNew(_)
             | Act::ProblemsKind(_)
             | Act::View(_)
+            | Act::Problems(_)
             | Act::Failure(..) => {}
         }
     }
@@ -500,5 +566,65 @@ impl App {
             },
             _ => self.input = None,
         }
+    }
+}
+
+/// Whether picking `picked`, while `before` was the loaded process, leaves an `open` problems tab:
+/// only for another process that is an ended test run with failures.
+fn leaves_problems(open: bool, before: Option<&str>, picked: Option<&Value>) -> bool {
+    picked.is_some_and(|proc| {
+        open && proc.at("id").as_str() != before
+            && !proc.at("ended_at").is_null()
+            && proc.at("tests").at("failed").as_u64().unwrap_or_default() > 0
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui_crossterm::crossterm::event::KeyCode;
+    use std::sync::mpsc;
+
+    #[test]
+    fn only_a_newly_picked_ended_test_run_with_failures_leaves_the_problems() {
+        let run = |ended: Value, failed: i32| {
+            let tests = json!({"failed": failed});
+            json!({"id": "t1", "kind": "test", "ended_at": ended, "tests": tests})
+        };
+        let (failing, passing) = (run(json!(1_i32), 4_i32), run(json!(1_i32), 0_i32));
+        let running = run(Value::Null, 2_i32);
+        assert!(leaves_problems(true, Some("x"), Some(&failing)), "newly picked");
+        assert!(leaves_problems(true, None, Some(&failing)), "nothing loaded before");
+        assert!(!leaves_problems(true, Some("t1"), Some(&failing)), "re-picked");
+        assert!(!leaves_problems(true, Some("x"), Some(&passing)), "passed");
+        assert!(!leaves_problems(true, Some("x"), Some(&running)), "still running");
+        assert!(!leaves_problems(false, Some("x"), Some(&failing)), "problems not open");
+        assert!(!leaves_problems(true, Some("x"), None), "nothing picked");
+    }
+
+    #[test]
+    fn the_problems_stay_open_through_the_preview_a_re_pick_and_a_pick_without_failures() {
+        let mut app = App::new(mpsc::channel().0, "/w".into());
+        app.runs = vec![json!({
+            "id": "t1", "target": "app-tests", "dir": "/w", "kind": "test", "state": "exited",
+            "since": 0_i32, "ended_at": 1_i32, "tests": {"failed": 4_i32}
+        })];
+        app.problems = json!({"items": [{
+            "path": "a.swift", "kind": "error", "line": 3_i32, "message": "m",
+            "sources": [{"process": "t1", "target": "app-tests"}]
+        }]});
+        app.act(Act::Problems(true));
+        app.proc_id = Some("x".into());
+        app.act(Act::Select(0));
+        assert!(app.container == ContainerTab::Problems, "another process, no failed run: open");
+        // t1 already loaded, as the preview leaves it, so no pin below asks a daemon for its log.
+        (app.run, app.proc_id) = (Some("t1".into()), Some("t1".into()));
+        (app.report_data, app.tab) = (Some(("t1".into(), json!({}))), Focus::History);
+        app.act(Act::Problem(1));
+        assert!(app.container == ContainerTab::Problems, "the preview stays");
+        assert_eq!(app.logs_for.as_deref(), Some("t1"));
+        _ = app.key(KeyCode::Tab);
+        assert!(app.focus == Focus::History, "tab re-picks t1 in the history");
+        assert!(app.container == ContainerTab::Problems, "the same run: still open");
     }
 }

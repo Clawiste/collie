@@ -1,6 +1,6 @@
 use super::fmt::{SEP, ago, level_style, text};
 use super::sidebar::{badge, heads, quiet_text, remote_slots};
-use super::{Act, App, Focus, Input, Item, MSG_FOR, NARROW, Prompt, WIDE};
+use super::{Act, App, ContainerTab, Focus, Input, Item, MSG_FOR, NARROW, Prompt, WIDE};
 use crate::daemon::{At as _, now_ms, who};
 use crate::eco::{Level, Source};
 use ratatui_core::layout::{Constraint, Layout, Rect};
@@ -74,7 +74,7 @@ impl App {
                 Focus::Dibs => self
                     .leases()
                     .saturating_add(self.status.at("queue").as_array().map_or(0, Vec::len)),
-                Focus::Running | Focus::Tests | Focus::Problems | Focus::Logs => 1,
+                Focus::Running | Focus::Tests | Focus::Logs => 1,
             })
             .unwrap_or(u16::MAX);
             let band = running_rows
@@ -90,14 +90,9 @@ impl App {
             };
             (running, tabs, right)
         };
-        let chip_rows = if narrow { 2 } else { 1 };
         let header_rows = if self.sim_choice().is_some() { 3 } else { 2 };
-        let [header, chips, logs_area] = Layout::vertical([
-            Constraint::Length(header_rows),
-            Constraint::Length(chip_rows),
-            Constraint::Min(1),
-        ])
-        .areas(right);
+        let [header, logs_area] =
+            Layout::vertical([Constraint::Length(header_rows), Constraint::Min(1)]).areas(right);
         self.logs_area = logs_area;
 
         self.running_area = running_area;
@@ -109,12 +104,7 @@ impl App {
             self.draw_tabs(frame, tabs_area);
         }
         self.draw_header(frame, header, narrow);
-        self.draw_chips(frame, chips, narrow);
-        if self.report_on() {
-            self.draw_report(frame, logs_area);
-        } else {
-            self.draw_logs(frame, logs_area);
-        }
+        self.draw_container(frame, logs_area, narrow);
         self.draw_bottom(frame, bottom);
         self.draw_list(frame, bottom.y);
         self.draw_meta(frame, bottom.y);
@@ -358,15 +348,6 @@ impl App {
             buttons.push((" ".into(), None));
         }
         buttons.push((button("\u{2691}", "mark", "m"), Some(Act::Mark)));
-        if current.is_some_and(|proc| proc["kind"] == "test" || !proc["tests"].is_null()) {
-            let on = self.report_on();
-            buttons.push(("  ".into(), None));
-            buttons.push(chip("logs", !on, Act::View(false)));
-            buttons.push(chip("report", on, Act::View(true)));
-            if !narrow {
-                buttons.push((" (t)".dim(), None));
-            }
-        }
         buttons
     }
 
@@ -476,7 +457,7 @@ impl App {
         self.strip(frame, area, spans);
     }
 
-    fn draw_chips(&mut self, frame: &mut Frame<'_>, area: Rect, narrow: bool) {
+    pub(super) fn draw_chips(&mut self, frame: &mut Frame<'_>, area: Rect, narrow: bool) {
         let caret = |i| if self.input == Some(i) { "\u{258f}" } else { "" };
         let mut spans: Vec<(Span<'static>, Option<Act>)> = vec![
             ("filter ".dim(), Some(Act::Edit(Input::Filter))),
@@ -639,6 +620,9 @@ impl App {
             }
             Some(Input::Meta) => "\u{2191}/\u{2193} move  space toggle  esc close".into(),
             Some(Input::Help) => "\u{2191}/\u{2193} scroll  ? / esc close".into(),
+            _ if self.focus == Focus::Logs && self.container == ContainerTab::Problems => {
+                "\u{2191}/\u{2193} move  enter edit  b all/new  u rescan  p back".into()
+            }
             _ if self.focus == Focus::Logs && self.report_on() => {
                 let rerun = if self.report_failures().is_empty() {
                     run
@@ -659,10 +643,6 @@ impl App {
             }
             _ if self.focus == Focus::Dibs => {
                 "\u{2191}/\u{2193} select  enter release/renew  tab next".into()
-            }
-            _ if self.focus == Focus::Problems => {
-                "\u{2191}/\u{2193} move  \u{2190}/\u{2192} fold  enter edit  b all/new  u rescan"
-                    .into()
             }
             _ if self.focus == Focus::Tests => {
                 let rerun = if self.marked().is_empty() {
@@ -689,6 +669,22 @@ impl App {
 pub(super) fn chip(label: &str, on: bool, act: Act) -> (Span<'static>, Option<Act>) {
     let padded = format!(" {label} ");
     (if on { padded.reversed() } else { padded.into() }, Some(act))
+}
+
+/// The chips `tabs(counts, short)` that fit `width`: counts go first, then the long labels, so
+/// every tab stays clickable.
+pub(super) fn fit_tabs(
+    width: u16,
+    tabs: impl Fn(bool, bool) -> Vec<(Span<'static>, Option<Act>)>,
+) -> Vec<(Span<'static>, Option<Act>)> {
+    let fits = |chips: &Vec<(Span<'static>, Option<Act>)>| {
+        chips.iter().map(|(span, _)| span.width()).sum::<usize>() <= usize::from(width)
+    };
+    [(true, false), (false, false), (true, true)]
+        .into_iter()
+        .map(|(counts, short)| tabs(counts, short))
+        .find(fits)
+        .unwrap_or_else(|| tabs(false, true))
 }
 
 /// A build's `progress`: `▓▓░░░░░░ 31/126 crates`, `target 2/4 · ~210/323 steps` (`~`: the last
@@ -820,12 +816,14 @@ mod tests {
             Focus::Tests,
             Focus::History,
             Focus::Dibs,
-            Focus::Problems,
             Focus::Logs,
         ] {
             app.focus = focus;
             let hint = app.hint();
             assert!(hint.split("  ").count() <= 5, "{hint}");
         }
+        app.container = ContainerTab::Problems;
+        let problems = app.hint();
+        assert!(problems.split("  ").count() <= 5 && problems.ends_with("p back"), "{problems}");
     }
 }

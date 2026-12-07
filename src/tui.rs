@@ -56,14 +56,13 @@ const NARROW: u16 = 70;
 /// `elsewhere` for the last two; `place` splits it.
 const SECTIONS: [&str; 4] = ["yours", "agents", "other worktrees", "other projects"];
 
-/// The sidebar's tabs, in strip order (keys `1`–`5`), with a label and a short one for a narrow
+/// The sidebar's tabs, in strip order (keys `1`–`4`), with a label and a short one for a narrow
 /// strip.
-const TABS: [(Focus, &str, &str); 5] = [
+const TABS: [(Focus, &str, &str); 4] = [
     (Focus::Targets, "targets", "tgt"),
     (Focus::Tests, "tests", "test"),
     (Focus::History, "history", "hist"),
     (Focus::Dibs, "dibs", "dibs"),
-    (Focus::Problems, "problems", "prob"),
 ];
 
 /// A row in the targets tab, a target detected in this worktree; or, as `current` gives it, a
@@ -89,7 +88,7 @@ enum Input {
     Help,
 }
 
-/// The running block, one of the `TABS`, or the logs.
+/// The running block, one of the `TABS`, or the container (its logs, report or problems tab).
 #[derive(Clone, Copy, PartialEq)]
 enum Focus {
     Running,
@@ -97,8 +96,15 @@ enum Focus {
     Tests,
     History,
     Dibs,
-    Problems,
     Logs,
+}
+
+/// The container's tab: the shown process's (its logs, or its report by `report_on`), or this
+/// worktree's problems.
+#[derive(Clone, Copy, PartialEq)]
+enum ContainerTab {
+    Process,
+    Problems,
 }
 
 #[derive(
@@ -207,8 +213,10 @@ enum Act {
     ProblemsNew(bool),
     /// Show only problems of this kind; again, all.
     ProblemsKind(&'static str),
-    /// Show the report (true) or the logs of a test run.
+    /// Show the report (true) or the logs of a test run, leaving the problems tab.
     View(bool),
+    /// Open the problems tab (true), or leave it for the logs or the report.
+    Problems(bool),
     /// Open a test failure of this process in its logs at this cursor; without one, its error
     /// records.
     Failure(String, Option<String>),
@@ -302,9 +310,12 @@ struct App {
     /// Marked tests and groups as `<target>\t<test or group id>` (`row_id`), all of one target.
     marks: HashSet<String>,
     test_sel: usize,
-    /// `t`'s choice between the report and the logs of a test run, for the session; None:
-    /// `report_on`'s default.
+    /// The choice between the report and the logs of a test run (`t`, or a click on their tab),
+    /// for the session; None: `report_on`'s default.
     report: Option<bool>,
+    /// The container's tab; the problems stay open as other processes are picked, until one is an
+    /// ended test run with failures (`sync_picked`).
+    container: ContainerTab,
     /// The shown process's results (`tests`' process form, null for none), by its id.
     report_data: Option<(String, Value)>,
     /// The selected failure in the report.
@@ -587,6 +598,7 @@ impl App {
             marks: HashSet::new(),
             test_sel: 0,
             report: None,
+            container: ContainerTab::Process,
             report_data: None,
             report_sel: 0,
             logs_for: None,

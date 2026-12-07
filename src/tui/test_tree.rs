@@ -1,26 +1,25 @@
 use super::fmt::{SEP, ago, secs, text, text_form};
 use super::sidebar::badge;
-use super::{Act, App, Focus, TreeRow};
+use super::{Act, App, ContainerTab, Focus, TreeRow};
 use crate::daemon::{At as _, now_ms};
 use crate::request;
 use ratatui_core::layout::Rect;
-use ratatui_core::style::{Style, Stylize as _};
+use ratatui_core::style::Stylize as _;
 use ratatui_core::terminal::Frame;
 use ratatui_core::text::{Line, Span};
-use ratatui_widgets::block::Block;
 use serde_json::{Value, json};
 use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::path::Path;
 
 impl App {
-    /// Whether the log area shows the report: for a test run, `t`'s choice, else whether it ended
-    /// with failures.
+    /// Whether the container shows the report: never on the problems tab; for a test run, `t`'s
+    /// choice, else whether it ended with failures.
     pub(super) fn report_on(&self) -> bool {
-        let Some(proc) = self
-            .shown()
-            .filter(|proc| proc.at("kind") == "test" || !proc.at("tests").is_null())
-        else {
+        let Some(proc) = self.shown().filter(|proc| {
+            self.container == ContainerTab::Process
+                && (proc.at("kind") == "test" || !proc.at("tests").is_null())
+        }) else {
             return false;
         };
         if self.logs_for.as_deref() == proc.at("id").as_str() {
@@ -262,19 +261,14 @@ impl App {
         }
     }
 
-    /// The shown test run's report in the log area: its totals (live while it runs), its failures
-    /// (each opens its logs), and its slowest tests when it has durations. The window follows the
-    /// selected failure.
-    pub(super) fn draw_report(&mut self, frame: &mut Frame<'_>, area: Rect) {
+    /// The shown test run's report inside the container: its totals (live while it runs), its
+    /// failures (each opens its logs), and its slowest tests when it has durations. The window
+    /// follows the selected failure.
+    pub(super) fn draw_report(&mut self, frame: &mut Frame<'_>, inner: Rect) {
         let Some(proc) = self.shown().cloned() else {
             return;
         };
         let focused = self.focus == Focus::Logs;
-        let block = Block::bordered()
-            .title(format!("{} report", text(proc.at("target"))))
-            .border_style(if focused { Style::new().cyan() } else { Style::new() });
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
         self.page = usize::from(inner.height);
         let (id, tests, now) = (text(proc.at("id")).to_owned(), proc.at("tests"), now_ms());
         let n = |key: &str| tests[key].as_u64().unwrap_or_default();

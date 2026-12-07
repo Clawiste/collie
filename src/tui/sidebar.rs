@@ -1,4 +1,4 @@
-use super::draw::{chip, progress_text};
+use super::draw::{chip, fit_tabs, progress_text};
 use super::fmt::{SEP, ago, level_style, text};
 use super::state::inside;
 use super::{Act, App, Focus, TABS};
@@ -129,38 +129,12 @@ impl App {
             .flat_map(|(_, results)| results["tests"].as_array().into_iter().flatten())
             .filter(|test| test["status"] == "failed")
             .count();
-        let total = |key: &str| self.problems.at("totals").at(key).as_u64().unwrap_or_default();
-        let (errors, warnings) = (total("error"), total("warning"));
-        let added = self.problems.at("new_totals").as_object();
-        let new_else_all = |key: &str| {
-            added.map_or_else(
-                || total(key),
-                |totals| totals.get(key).and_then(Value::as_u64).unwrap_or_default(),
-            )
-        };
-        let new =
-            added.map_or(0, |_| new_else_all("error").saturating_add(new_else_all("warning")));
         let chips_for = |counts: bool, short: bool| -> Vec<(Span<'static>, Option<Act>)> {
             let n = |tab| match tab {
                 Focus::Dibs if self.leases() > 0 => (format!(" {}", self.leases()), Style::new()),
                 Focus::Tests if failed > 0 => {
                     (format!(" \u{2717}{failed}"), level_style(Level::Error))
                 }
-                Focus::Problems => (
-                    [(errors, "\u{2717}"), (warnings, "\u{26a0}")]
-                        .iter()
-                        .filter(|(count, _)| *count > 0)
-                        .map(|(count, glyph)| format!(" {glyph}{count}"))
-                        .chain((new > 0).then(|| format!(" (+{new})")))
-                        .collect(),
-                    if new_else_all("error") > 0 {
-                        level_style(Level::Error)
-                    } else if new_else_all("warning") > 0 {
-                        level_style(Level::Warn)
-                    } else {
-                        Style::new()
-                    },
-                ),
                 Focus::Dibs
                 | Focus::Tests
                 | Focus::Running
@@ -184,22 +158,12 @@ impl App {
                 })
                 .collect()
         };
-        // Counts go first, then the long labels, so every tab stays clickable.
-        let width = |chips: &[(Span<'_>, Option<Act>)]| {
-            chips.iter().map(|(span, _)| span.width()).sum::<usize>()
-        };
-        let tiers = [(true, false), (false, false), (true, true)];
-        let (counts, short) = tiers
-            .into_iter()
-            .find(|&(counts, short)| width(&chips_for(counts, short)) <= usize::from(line.width))
-            .unwrap_or((false, true));
-        let chips = chips_for(counts, short);
+        let chips = fit_tabs(line.width, chips_for);
         self.strip(frame, line, chips);
         match self.tab {
             Focus::History => self.draw_history(frame, inner),
             Focus::Dibs => self.draw_leases(frame, inner),
             Focus::Tests => self.draw_tests(frame, inner),
-            Focus::Problems => self.draw_problems(frame, inner),
             Focus::Running | Focus::Targets | Focus::Logs => self.draw_targets(frame, inner),
         }
     }

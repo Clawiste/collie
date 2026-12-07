@@ -66,7 +66,7 @@ impl App {
             return;
         }
         let problems = self.problems.clone();
-        let (narrow, focused) = (inner.width < 40, self.focus == Focus::Problems);
+        let (narrow, focused) = (inner.width < 40, self.focus == Focus::Logs);
         let total = |key: &str| problems.at("totals").at(key).as_u64().unwrap_or_default();
         let base = problems
             .at("base")
