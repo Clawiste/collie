@@ -6,5 +6,5 @@
       "tables": false
     }
   },
-  "globs": ["README.md", "CLAUDE.md", "src/skill.md"]
+  "globs": ["README.md", "AGENTS.md", "ai-rules/*.md", "src/skill.md"]
 }

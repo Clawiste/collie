@@ -413,6 +413,8 @@ dir, a git checkout or a dir without its `.collie-copy` marker.
 
 ## Development
 
+How to work on collie (where code goes, lints, tests, commits) is in [AGENTS.md](AGENTS.md).
+
 Once per clone: the linters and formatters are pinned in `.mise.toml`, and the pre-commit hook
 runs them.
 
