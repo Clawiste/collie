@@ -299,6 +299,7 @@ mod tests {
             port: None,
             cargo_target_dir: None,
             offload: None,
+            profile: None,
         };
         let settings = json!({
             "TARGET_BUILD_DIR": "/b",

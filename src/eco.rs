@@ -31,7 +31,7 @@ use config::config;
 
 pub(crate) use cargo::{Cargo, CargoTool, cargo_progress_env};
 pub(crate) use classify::{failed_banner, waits_for_lock};
-pub(crate) use config::{Prepare, newest_change, prepare_of};
+pub(crate) use config::{Prepare, Profile, newest_change, prepare_of, profiles_of};
 pub(crate) use diagnostics::diagnostic;
 #[cfg(test)]
 pub(crate) use ios::resolve;
@@ -61,6 +61,9 @@ pub(crate) struct Target {
     /// `[remote]` whatever its name. None: by its kind and name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offload: Option<bool>,
+    /// `collie.toml`'s `profile`: the `[profiles.*]` a run uses when it names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -104,6 +107,8 @@ pub(crate) struct Ctx {
     pub args: Vec<String>,
     /// The process's log file; a test run's result files go beside it (`<id>.xcresult`).
     pub log: PathBuf,
+    /// What of the run's profile to apply: only keys its ecosystem's `profile_keys` allowed.
+    pub profile: Profile,
 }
 
 /// How far a build has got (`Proc.progress`): `done` of `total` `unit`s (`crates`, `steps`).
@@ -137,7 +142,8 @@ pub(crate) struct Targets {
 ///   tests), `select` (`run --only`), `check_args` (refusing run args its run phase would drop),
 ///   `outcome` (live test counts), `progress` (live build progress), `continues` (lines that belong
 ///   to the record before them, as a diagnostic's source excerpt does) and `platform` (where its
-///   devices come from: an existing `Platform`, or a new one registered in `PLATFORMS`);
+///   devices come from: an existing `Platform`, or a new one registered in `PLATFORMS`) and
+///   `profile_keys` (the `[profiles.*]` keys it applies, read from `Ctx.profile`);
 /// - register it in `ECOSYSTEMS` (the daemon finds a target's ecosystem by `id` there);
 /// - add a project under `tests/fixtures/` and a test of `detect` and `run` on it in the test
 ///   module of its own file in `src/eco/`, as the existing adapters have.
@@ -195,6 +201,11 @@ pub(crate) trait Ecosystem: Sync {
     fn platform(&self) -> Option<&'static dyn Platform> {
         None
     }
+    /// The profile keys a run of `target` applies, on a physical device when `physical`; the
+    /// daemon refuses a profile that sets any other.
+    fn profile_keys(&self, _target: &Target, _physical: bool) -> &'static [&'static str] {
+        &[]
+    }
 }
 
 fn only_refused(target: &Target) -> String {
@@ -242,10 +253,26 @@ pub(crate) fn detect_all(dir: &Path) -> Result<Vec<Target>> {
         return Err(x);
     }
     for target in &mut all {
-        if let Some(overrides) = config(&target.dir)?.targets.get(&target.name) {
+        let parsed = config(&target.dir)?;
+        if let Some(overrides) = parsed.targets.get(&target.name) {
             target.port = overrides.port.or(target.port);
             target.needs_port = overrides.needs_port.unwrap_or(target.needs_port);
             target.offload = overrides.offload.or(target.offload);
+            target.profile.clone_from(&overrides.profile);
+        }
+        if let Some(name) =
+            target.profile.as_ref().filter(|name| !parsed.profiles.contains_key(*name))
+        {
+            let path = target.dir.join("collie.toml");
+            bail!(coded(
+                "bad_config",
+                format!(
+                    "{}: target \"{}\" uses profile \"{name}\", which no [profiles.*] there \
+                    defines",
+                    path.display(),
+                    target.name
+                )
+            ));
         }
     }
     // `run` resolves by name, so a task shadowing a detected target would make it pick one of the
@@ -352,6 +379,7 @@ mod tests {
             port: None,
             cargo_target_dir: None,
             offload: None,
+            profile: None,
         };
         assert_eq!(command_of(&exec, &argv("tuist test")), argv("tuist test"));
     }

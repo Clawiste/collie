@@ -734,6 +734,7 @@ mod tests {
             port: None,
             cargo_target_dir: None,
             offload: None,
+            profile: None,
         };
         save_problems(&daemon, "gone", &target, true, false).await;
         assert!(!logs.join("gone.problems.json").exists());
@@ -814,6 +815,7 @@ mod tests {
             port: None,
             cargo_target_dir: None,
             offload: None,
+            profile: None,
         };
         let mut log = LogFile::open(&daemon.log_path("failed")).unwrap();
         for (_, record) in &signing {

@@ -9,9 +9,9 @@ use std::sync::Mutex;
 use std::sync::PoisonError;
 
 impl Xcode {
-    /// `xcodebuild` with the container, scheme and destination that build and showBuildSettings
-    /// must share, and the caller's env with `.xcode-version`'s `DEVELOPER_DIR` (an Xcode in
-    /// `apps`) over it.
+    /// `xcodebuild` with the container, scheme, configuration and destination that build and
+    /// showBuildSettings must share, and the caller's env with `.xcode-version`'s `DEVELOPER_DIR`
+    /// (an Xcode in `apps`) over it.
     pub(super) fn xcodebuild(target: &Target, ctx: &Ctx, apps: &Path) -> Result<Command> {
         let base = || -> Result<Command> {
             let container = target.package.as_deref().unwrap_or_default();
@@ -38,6 +38,9 @@ impl Xcode {
             Ok(cmd)
         };
         let mut cmd = base()?;
+        if let Some(configuration) = &ctx.profile.configuration {
+            _ = cmd.args(["-configuration", configuration]);
+        }
         if let Some(udid) = ctx.device.as_deref().or(ctx.simulator.as_deref()) {
             _ = cmd.args(["-destination", &format!("id={udid}")]);
         } else if let Some(dest) = generic_destination(base()?) {
@@ -140,8 +143,28 @@ pub(super) fn developer_dir(dir: &Path, apps: &Path) -> Result<Option<PathBuf>> 
 mod tests {
     use super::*;
     use crate::eco::testkit::*;
-    use crate::eco::{Ecosystem as _, caller_developer_dir};
+    use crate::eco::{Ecosystem as _, Profile, caller_developer_dir};
     use std::collections::HashMap;
+
+    #[test]
+    fn a_profiles_configuration_reaches_every_xcodebuild() {
+        let app = &Xcode.detect(&fixture("xcode-ws")).unwrap()[0];
+        let ctx = Ctx {
+            simulator: Some("U".into()),
+            profile: Profile {
+                configuration: Some("Release".into()),
+                ..Profile::default()
+            },
+            ..Default::default()
+        };
+        let xb = Xcode::xcodebuild(app, &ctx, Path::new("/Applications")).unwrap();
+        let args: Vec<String> =
+            xb.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert!(
+            args.windows(2).any(|pair| pair == ["-configuration", "Release"]),
+            "build, the launch's showBuildSettings and test-without-building: {args:?}"
+        );
+    }
 
     #[test]
     fn xcode_version_picks_the_matching_xcode() {

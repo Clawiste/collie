@@ -1,5 +1,4 @@
 #!/bin/sh
-xcrun simctl bootstatus "$1" -b || exit 1
 [ "$5" = 1 ] && open "devices://device/open?id=$1"
 for d in "$HOME"/Library/Caches/collie.*.*; do
   p=${d##*/collie.}
@@ -21,15 +20,19 @@ export SIMCTL_CHILD_NSUnbufferedIO="${SIMCTL_CHILD_NSUnbufferedIO:-YES}"
 # relaunch that terminates that app. Asking again without terminating gets the running app's pid (or
 # launches it, if it really didn't start).
 udid=$1 bundle=$3
+shift 5
 launch() {
-  xcrun simctl launch "$@" --stdout="$out/stdout" --stderr="$out/stderr" "$udid" "$bundle"
+  terminate=$1
+  shift
+  xcrun simctl launch ${terminate:+"$terminate"} --stdout="$out/stdout" --stderr="$out/stderr" \
+    "$udid" "$bundle" "$@"
 }
-if ! launched=$(launch --terminate-running-process 2>"$out/launch"); then
+if ! launched=$(launch --terminate-running-process "$@" 2>"$out/launch"); then
   cat "$out/launch" >&2
   grep -q "did not return a process handle" "$out/launch" || exit 1
   echo "collie: launch failed, retrying"
   sleep 1
-  launched=$(launch) || exit 1
+  launched=$(launch "" "$@") || exit 1
 fi
 echo "$launched"
 tail -F -n +1 "$out/stdout" 2>/dev/null &

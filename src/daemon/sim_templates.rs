@@ -276,6 +276,7 @@ mod tests {
             port: None,
             cargo_target_dir: None,
             offload: None,
+            profile: None,
         };
         let (repo, _) = stored(&path, &target);
         store(

@@ -16,7 +16,8 @@ check() {
 tool() {
   check mise exec -- "$@"
 }
-shells=(scripts/*.sh .githooks/pre-commit src/eco/xcode_launch.sh src/eco/xcode_launch_device.sh)
+shells=(scripts/*.sh .githooks/pre-commit src/eco/xcode_launch.sh src/eco/xcode_launch_device.sh
+  src/eco/xcode_sim_wide.sh)
 
 case "${1:-}" in
   fmt)

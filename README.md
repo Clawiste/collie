@@ -210,7 +210,22 @@ cmd = "cargo clippy --all-targets -- -D warnings"
 [prepare]
 cmd = "tuist generate --no-open"
 watch = ["Project.swift", "Tuist", "Package.swift", "Package.resolved"]
+
+# Named run settings: `collie run MyApp --profile german`, or a target's default
+[profiles.german]
+language = "de"
+region = "de_DE"
+location = "Berlin"       # a built-in city or "52.52,13.40"
+appearance = "dark"       # or "light"
+configuration = "Release"
+
+[targets.MyApp]
+profile = "german"
 ```
+
+Profiles are read from the `collie.toml` in the target's own directory. iOS applies them as the
+app's launch arguments, `simctl` settings on the simulator and `xcodebuild -configuration`; a key a
+run can't apply (a location on a physical iPhone, any key on a cargo or npm target) fails the run.
 
 Machine-wide limits live in `~/.config/collie/config.toml`, read again every 5 seconds, so an edit
 applies without restarting the daemon:

@@ -1,5 +1,6 @@
 use super::methods::send;
 use super::remote_copy::{safe_dir, sync};
+use super::sims::on_stored_physical;
 use super::{At as _, Coded, Proc, Shared, VERSION, coded, home, now_ms, worktree};
 use crate::builds;
 use crate::eco::Target;
@@ -51,8 +52,7 @@ fn offloadable(target: &Target, params: &Value, choice: &Value) -> bool {
         || target.port.is_some()
         || params["simulator"] == true
         || params["physical"].is_string();
-    let physical =
-        choice["physical"].is_string() && params["device"].is_null() && params["runtime"].is_null();
+    let physical = on_stored_physical(params, choice);
     let fits = match target.kind.as_str() {
         "test" | "build" => true,
         "task" => always || target.offload == Some(true) || action(&target.name),
@@ -471,6 +471,7 @@ mod tests {
             port: None,
             cargo_target_dir: None,
             offload: None,
+            profile: None,
         }
     }
 
@@ -660,7 +661,7 @@ mod tests {
         });
         let test_req = forward_request(
             &target("test", "ListTests", "xcode"),
-            &json!({"target": "x", "runtime": "26.5"}),
+            &json!({"target": "x", "runtime": "26.5", "profile": "german"}),
             "t:p1",
             &choice,
             Path::new("/Users/jan"),
@@ -673,6 +674,7 @@ mod tests {
             (&json!("com.apple.D"), &json!("26.5"), &json!(["icloud"])),
             "the run's own runtime over the stored one"
         );
+        assert_eq!(test_q["profile"], "german", "read there from its copy of collie.toml");
         assert!(
             test_q["head"].is_null() && test_q["template"].is_null(),
             "headless, from an empty simulator: {test_req}"

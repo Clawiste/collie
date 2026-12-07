@@ -225,6 +225,7 @@ impl Ecosystem for Task {
                 port: None,
                 cargo_target_dir: None,
                 offload: def.offload,
+                profile: None,
             })
             .collect())
     }
@@ -437,6 +438,7 @@ mod tests {
             port: None,
             cargo_target_dir: None,
             offload: None,
+            profile: None,
         }
     }
 

@@ -191,6 +191,7 @@ mod tests {
             port: None,
             cargo_target_dir: None,
             offload: None,
+            profile: None,
         };
         let strings = |words: &[&str]| words.iter().map(ToString::to_string).collect::<Vec<_>>();
         let map = |subject: &Target, only: &[&str], args: &[&str]| {
@@ -265,6 +266,7 @@ mod tests {
             port: None,
             cargo_target_dir: None,
             offload: None,
+            profile: None,
         };
         save_results(
             &daemon,
@@ -344,6 +346,7 @@ mod tests {
                 port: None,
                 cargo_target_dir: None,
                 offload: None,
+                profile: None,
             }])
         }
         fn needs(&self, _: &Target) -> Vec<Resource> {

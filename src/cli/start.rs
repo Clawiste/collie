@@ -27,6 +27,7 @@ pub(crate) fn cmd_start(json: bool, cmd: &Cmd, started: Instant) -> Result<i32> 
             stock,
             local,
             remote,
+            profile,
             build_only,
             wait,
             args,
@@ -35,7 +36,7 @@ pub(crate) fn cmd_start(json: bool, cmd: &Cmd, started: Instant) -> Result<i32> 
                 "runtime": runtime, "args": args, "timeout_ms": timeout, "only": only,
                 "simulator": sim, "physical": physical, "queue": !no_queue,
                 "slim": slim_param(slim.as_deref(), *stock),
-                "offload": offload_param(*local, *remote)});
+                "offload": offload_param(*local, *remote), "profile": profile});
             (if *build_only { "build" } else { "run" }, params, wait)
         }
         Cmd::Exec {

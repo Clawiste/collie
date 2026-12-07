@@ -105,6 +105,10 @@ enum Cmd {
         /// Run on the `[remote]` Mac even when a slot here is free; fails when it can't.
         #[arg(long)]
         remote: bool,
+        /// Run with this `[profiles.<name>]` of the target's `collie.toml` (language, region,
+        /// location, appearance, configuration), over the target's own `profile`.
+        #[arg(long)]
+        profile: Option<String>,
         /// Only build it, for no device (an Xcode scheme for the generic simulator, so no signing):
         /// no dibs, no run phase; ends `exited` once built, `crashed` when it has no build step.
         #[arg(

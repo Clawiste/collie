@@ -199,6 +199,7 @@ fn status_line(status: &Value, proc: &Value, wt: &Path, me: &str, now: u64) -> S
         .as_str()
         .or_else(|| dev["name"].as_str().filter(|_| !queued));
     parts.extend(on.map(String::from));
+    parts.extend(proc.at("profile").as_str().map(|name| format!("profile {name}")));
     parts.extend(proc.at("remote").at("name").as_str().map(|host| format!("@{host}")));
     parts.extend(tui::progress_text(proc.at("progress"), true));
     if let (Some(passed), Some(failed)) =

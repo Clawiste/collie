@@ -9,7 +9,7 @@ use super::run::with_udid;
 use super::run_leases::adopt;
 use super::stop::kill_group;
 use super::{Scope, Shared, St, Stage};
-use crate::eco::{self, Ctx, Ecosystem, Level, Target};
+use crate::eco::{self, Ctx, Ecosystem, Level, Profile, Target};
 use crate::logs::LogFile;
 use std::collections::HashMap;
 use std::process::{Command, ExitStatus};
@@ -43,6 +43,7 @@ pub(super) struct Launch {
     pub(super) args: Vec<String>,
     pub(super) limit: Option<Duration>,
     pub(super) log: Mutex<LogFile>,
+    pub(super) profile: Profile,
 }
 
 /// The prepare and build phases of `launch`: whether it built anything, or None once it ended
@@ -62,6 +63,7 @@ async fn build_phases(
         head,
         args,
         log,
+        profile,
         ..
     } = launch;
     // Before build(), which may read the generated project (xcodebuild -showBuildSettings). Not for
@@ -79,7 +81,7 @@ async fn build_phases(
     }
     // build() and run() may shell out (xcodebuild -showBuildSettings takes seconds).
     let (bt, bu, bd, bh) = (target.clone(), udid.clone(), device.clone(), *head);
-    let (be, build_args) = (env.clone(), args.clone());
+    let (be, build_args, bp) = (env.clone(), args.clone(), profile.clone());
     let bl = daemon.log_path(id);
     let Ok(build) = task::spawn_blocking(move || {
         ecosystem.build(
@@ -91,6 +93,7 @@ async fn build_phases(
                 env: be,
                 args: build_args,
                 log: bl,
+                profile: bp,
             },
         )
     })
@@ -252,6 +255,7 @@ pub(super) async fn lifecycle(daemon: Shared, ecosystem: &'static dyn Ecosystem,
         args,
         limit,
         log,
+        profile,
     } = launch;
     let log_path = daemon.log_path(&id);
     // Built (if it builds) while it waits for its device: before the run phase, and before the kill
@@ -281,6 +285,7 @@ pub(super) async fn lifecycle(daemon: Shared, ecosystem: &'static dyn Ecosystem,
                 env: re,
                 args: vec![],
                 log: rl,
+                profile,
             },
         )
     })

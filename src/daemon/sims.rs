@@ -3,6 +3,7 @@ use crate::eco::{self, Platform, Resource, Sim, SimKind, Target};
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
@@ -20,6 +21,12 @@ pub(super) fn stored(path: &Path, target: &Target) -> (String, Value) {
         .unwrap_or_default();
     let choice = all.at(&repo).at(&target.name).clone();
     (repo, choice)
+}
+
+/// Whether a run with `run`'s `params` goes to the physical device stored in `choice`: one is
+/// stored and the run doesn't trade it for a simulator (`--device`/`--runtime`).
+pub(super) fn on_stored_physical(params: &Value, choice: &Value) -> bool {
+    choice["physical"].is_string() && params["device"].is_null() && params["runtime"].is_null()
 }
 
 /// Held across `sim.set`'s read of a choice and its write back, so concurrent sets don't lose each
@@ -239,8 +246,8 @@ pub(super) async fn destination(
     .await?
 }
 
-/// `targets`: the targets in `cwd`, each with what it needs and, unless `params["sims"]` is false,
-/// its simulator choice.
+/// `targets`: the targets in `cwd`, each with what it needs, the profiles its `collie.toml` defines
+/// and, unless `params["sims"]` is false, its simulator choice.
 pub(super) async fn targets(daemon: &Shared, cwd: &Path, params: &Value) -> Result<Value> {
     let detected = detect(cwd).await?;
     let path = daemon.dir.join("sims.json");
@@ -248,6 +255,8 @@ pub(super) async fn targets(daemon: &Shared, cwd: &Path, params: &Value) -> Resu
     let ts = task::spawn_blocking(move || {
         // Each platform's lists, read once.
         let (mut rts, mut phys) = (HashMap::new(), HashMap::new());
+        // Each collie.toml's profile names, read once.
+        let mut profiles = HashMap::new();
         detected
             .iter()
             .map(|target| {
@@ -272,6 +281,15 @@ pub(super) async fn targets(daemon: &Shared, cwd: &Path, params: &Value) -> Resu
                     }
                 }
                 *shown.at_mut("needs") = json!(needs);
+                let names = match profiles.entry(target.dir.clone()) {
+                    Entry::Occupied(known) => known.into_mut(),
+                    Entry::Vacant(slot) => slot.insert(
+                        eco::profiles_of(&target.dir)?.into_keys().collect::<Vec<String>>(),
+                    ),
+                };
+                if !names.is_empty() {
+                    *shown.at_mut("profiles") = json!(names);
+                }
                 Ok(shown)
             })
             .collect::<Result<Vec<_>>>()

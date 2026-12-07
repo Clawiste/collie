@@ -360,9 +360,47 @@ no build step (a task, an npm script). Its process shows `"scope": "build-only"`
 is refused by a full run of the target, and replaces only your earlier build-only run of it (another
 holder's live one is `held`). It refuses the flags of a destination or a run phase (`--device`,
 `--runtime`, `--sim`, `--physical`, `--slim`, `--stock`, `--only`, `--timeout`, `--no-queue`, args).
+It accepts `--profile`, and applies only the profile's `configuration` (see "Profiles").
 Two builds of one target in one worktree share its build dir: a cargo build waits on the other's
 lock (`blocked`); a second xcodebuild fails with `database is locked`, so wait for the first.
 `collie run --build-only --wait <target>` builds and gives the verdict.
+
+### Profiles
+
+A repo can name sets of run settings in `collie.toml`: the file in the target's directory, the one
+its `[targets.<name>]` come from (not one above it, as tasks and `[prepare]` may be).
+
+```toml
+[profiles.german]
+language = "de"            # the app's language
+region = "de_DE"           # a locale id
+location = "Berlin"        # a city below, or "52.52,13.40"
+appearance = "dark"        # "dark" or "light"
+configuration = "Release"  # the Xcode build configuration
+
+[profiles.plain]           # sets nothing: a run without the target's default
+
+[targets.MyApp]
+profile = "german"         # what its runs use when they name none
+```
+
+- `collie run <target> --profile <name>` runs with that profile. Without `--profile` a run uses the
+  target's `profile`, else none. Only pick one the user asked for, or that the task needs (a German
+  screenshot, a Release check).
+- Each ecosystem applies a key in its own way; for iOS see "Profiles on iOS". Cargo, npm and task
+  targets apply no keys yet.
+- A name the file doesn't define fails with `not_found`, listing the profiles it does. A key the
+  run can't apply (a location on a physical device, any key on a cargo, npm or task target) fails
+  with `bad_request` naming the key, before any dibs; that holds for the target's default profile
+  too. An unknown key or a bad value in the file, or a `[targets.*]` `profile` naming no profile,
+  is `bad_config`.
+- The run's log starts with `collie: profile <name>: <key> <value>, …`. The process shows
+  `"profile": "<name>"` in `run`/`status --json` (null for none), and `collie status` adds
+  `profile <name>`. `targets --json` shows each target's default `profile` and the `profiles` its
+  file defines (each left out when there are none).
+- A `--build-only` run applies only `configuration`, since the others act in the run phase. Its log
+  record names the keys it skipped. A `kind: "build"` target refuses the other keys.
+- The cities `location` knows (any case): Berlin, London, New York, Prague, San Francisco, Tokyo.
 
 ## Problems
 
@@ -612,6 +650,28 @@ collie run --wait "MyApp DEV"
   `warn`/`error` records.
 - On a simulator a crash isn't reported as `crashed`: `simctl launch` exits 0 when the app dies.
   Read the logs.
+
+### Profiles on iOS
+
+What each key of the run's profile (see "Profiles") does for an Xcode scheme:
+
+- `language`, `region`: the launch args `-AppleLanguages (<language>) -AppleLocale <region>`,
+  for this app only: system alerts (permissions, the keyboard) stay in the simulator's own
+  language. A test run gets `-testLanguage <language> -testRegion <code>` instead, the code being
+  what follows the last `_` of `region` (`DE` for `de_DE`).
+- `location`: the simulator's simulated location (`xcrun simctl location <udid> set <lat>,<lon>`).
+- `appearance`: the simulator's light or dark mode (`xcrun simctl ui <udid> appearance`).
+- `configuration`: `xcodebuild -configuration` for the build, the launch and the tests; a
+  `Release` app installs from `Release-iphonesimulator`. A Release test build usually fails at
+  `@testable import`; the build log shows it.
+- Location and appearance belong to the whole simulator, and a rerun keeps its device. So every
+  simulator run, app or test, sets both before the app starts: the profile's, else light and no
+  simulated location. That overrides a template's own dark mode too. If the profile's setting
+  fails, the run ends `crashed` with a `collie: error:` record naming the key; a failed reset to
+  the defaults only leaves a `collie: warning:` record and the run goes on.
+- A physical device applies only `language`, `region` and `configuration`; a profile setting
+  `location` or `appearance` is refused there (`bad_request`).
+- Untested: `-testLanguage`/`-testRegion`, and `language` on a physical device. Check the result.
 
 ### Driving the app
 

@@ -81,6 +81,7 @@ pub(super) fn my_app(id: &str, leases: Vec<u64>, sim: &Lease, launched: bool) ->
         port: None,
         cargo_target_dir: None,
         offload: None,
+        profile: None,
     };
     Proc {
         id: id.into(),
@@ -103,6 +104,7 @@ pub(super) fn my_app(id: &str, leases: Vec<u64>, sim: &Lease, launched: bool) ->
         blocked: false,
         tests: None,
         scope: Scope::Full,
+        profile: None,
         progress: None,
         steps: None,
         branch: None,

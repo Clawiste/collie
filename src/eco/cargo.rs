@@ -99,6 +99,7 @@ impl Ecosystem for Cargo {
                         port: None,
                         cargo_target_dir: target_dir.clone(),
                         offload: None,
+                        profile: None,
                     });
                 }
             }
@@ -114,6 +115,7 @@ impl Ecosystem for Cargo {
             port: None,
             cargo_target_dir: target_dir,
             offload: None,
+            profile: None,
         });
         Ok(targets)
     }

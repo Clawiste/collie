@@ -37,6 +37,7 @@ mod methods;
 mod output;
 mod prepare;
 mod problems;
+mod profiles;
 mod remote;
 mod remote_copy;
 mod remote_mirror;
@@ -313,6 +314,8 @@ struct Proc {
     /// count.
     tests: Option<Value>,
     scope: Scope,
+    /// The `[profiles.*]` it runs with; null for none.
+    profile: Option<String>,
     /// While it builds, how far, as `eco::Progress`: sent at most every 500 ms. Absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     progress: Option<Value>,

@@ -41,6 +41,7 @@ impl Ecosystem for Node {
                 port: None,
                 cargo_target_dir: None,
                 offload: None,
+                profile: None,
             })
             .collect())
     }

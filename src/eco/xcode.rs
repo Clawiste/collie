@@ -1,4 +1,5 @@
 use super::classify::{heuristic, swift_continues, xctest_outcome};
+use super::config::Appearance;
 use super::xcode_build::developer_dir;
 use super::xcode_output::{xcode_level, xcode_progress, xcresult_tests};
 use super::{
@@ -78,25 +79,51 @@ pub(super) fn boot_first(ctx: &Ctx, cmd: Command) -> Command {
     let Some(udid) = ctx.simulator.as_deref().filter(|_| ctx.device.is_none()) else {
         return cmd;
     };
-    let mut boot = Command::new("sh");
-    _ = boot
-        .args([
-            "-c",
-            r#"xcrun simctl bootstatus "$1" -b || exit 1; shift; exec "$@""#,
-            "sh",
-            udid,
-        ])
+    wrapped(r#"xcrun simctl bootstatus "$1" -b || exit 1; shift; exec "$@""#, &[udid], &cmd)
+}
+
+/// Boots the simulator, sets its appearance and simulated location, then execs the rest. Args:
+/// udid, appearance, location (empty: cleared), which of the two the profile set (comma-separated),
+/// then the command. Failing to set a profile's key fails the run; failing the default reset only
+/// warns, since it runs on every run and must not break one on a runtime that refuses it.
+const SIM_WIDE: &str = include_str!("xcode_sim_wide.sh");
+
+/// `cmd`, as `boot_first` runs it, after setting the profile's simulator-wide keys on the device:
+/// its appearance (light without one) and simulated location (cleared without one), so a carried
+/// device never keeps an earlier run's.
+pub(super) fn on_simulator(ctx: &Ctx, cmd: Command) -> Command {
+    let Some(udid) = ctx.simulator.as_deref().filter(|_| ctx.device.is_none()) else {
+        return cmd;
+    };
+    let appearance = ctx.profile.appearance.unwrap_or(Appearance::Light).as_str();
+    let location = ctx.profile.location.as_deref().unwrap_or_default();
+    let set: Vec<&str> = [
+        ("appearance", ctx.profile.appearance.is_some()),
+        ("location", ctx.profile.location.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(key, from_profile)| from_profile.then_some(key))
+    .collect();
+    wrapped(SIM_WIDE, &[udid, appearance, location, &set.join(",")], &cmd)
+}
+
+/// `cmd` exec'd by shell `script` after its positionals `pre`, with `cmd`'s dir and env.
+fn wrapped(script: &str, pre: &[&str], cmd: &Command) -> Command {
+    let mut outer = Command::new("sh");
+    _ = outer
+        .args(["-c", script, "sh"])
+        .args(pre)
         .arg(cmd.get_program())
         .args(cmd.get_args());
     if let Some(dir) = cmd.get_current_dir() {
-        _ = boot.current_dir(dir);
+        _ = outer.current_dir(dir);
     }
     for (key, set) in cmd.get_envs() {
         if let Some(value) = set {
-            _ = boot.env(key, value);
+            _ = outer.env(key, value);
         }
     }
-    boot
+    outer
 }
 
 /// A command that prints `err` as a build error and fails; lets `build()/run()` report errors
@@ -236,6 +263,7 @@ impl Ecosystem for Xcode {
                     port: None,
                     cargo_target_dir: None,
                     offload: None,
+                    profile: None,
                 };
                 if app {
                     targets.push(target(name.clone(), "app"));
@@ -319,7 +347,15 @@ impl Ecosystem for Xcode {
                 .args(diagnostics)
                 .arg("-resultBundlePath")
                 .arg(ctx.log.with_extension("xcresult"));
-            return boot_first(ctx, xb);
+            if let Some(language) = &ctx.profile.language {
+                _ = xb.args(["-testLanguage", language]);
+            }
+            // `-testRegion` takes the region code (`DE`), not a locale id (`de_DE`).
+            if let Some(region) = &ctx.profile.region {
+                let code = region.rsplit_once('_').map_or(region.as_str(), |(_, code)| code);
+                _ = xb.args(["-testRegion", code]);
+            }
+            return on_simulator(ctx, xb);
         }
         Self::launch(target, ctx).unwrap_or_else(|err| failing(&err))
     }
@@ -416,6 +452,20 @@ impl Ecosystem for Xcode {
         Some(&Ios)
     }
 
+    fn profile_keys(&self, target: &Target, physical: bool) -> &'static [&'static str] {
+        match (target.kind.as_str(), physical) {
+            ("build", _) => &["configuration"],
+            (_, true) => &["language", "region", "configuration"],
+            (_, false) => &[
+                "language",
+                "region",
+                "location",
+                "appearance",
+                "configuration",
+            ],
+        }
+    }
+
     fn launched(&self, src: Source, line: &str) -> bool {
         // `simctl launch` prints `<bundle id>: <pid>` once the app process exists; the launch
         // script prints nothing of the app's before it. On a device, devicectl prints its line
@@ -470,6 +520,7 @@ impl Ecosystem for Xcode {
 mod tests {
     use super::*;
     use crate::daemon::Coded;
+    use crate::eco::Profile;
     use crate::eco::testkit::*;
     use crate::eco::xcode_build::generic_for;
 
@@ -590,7 +641,7 @@ mod tests {
                     -collect-test-diagnostics never -resultBundlePath /logs/p1.xcresult";
         assert!(run.ends_with(want), "{run}");
         assert!(
-            run.contains("bootstatus") && run.contains(" sh U xcodebuild -workspace "),
+            run.contains("bootstatus") && run.contains(" sh U light   xcodebuild -workspace "),
             "the simulator is booted first: {run}"
         );
         let phone = Ctx {
@@ -613,6 +664,51 @@ mod tests {
             ),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_profile_reaches_the_build_and_the_test_run() {
+        let ts = Xcode.detect(&fixture("xcode-ws")).unwrap();
+        let (app, tests) = (&ts[0], &ts[1]);
+        let sim = Ctx {
+            simulator: Some("U".into()),
+            log: "/logs/p1.log".into(),
+            profile: Profile {
+                language: Some("de".into()),
+                region: Some("de_DE".into()),
+                location: Some("52.5200,13.4050".into()),
+                appearance: Some(Appearance::Dark),
+                configuration: Some("Release".into()),
+            },
+            ..Default::default()
+        };
+        let args = |cmd: &Command| {
+            cmd.get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let build = args(&Xcode.build(app, &sim).unwrap());
+        assert!(
+            build.ends_with("-scheme My App -configuration Release -destination id=U build"),
+            "{build}"
+        );
+        let run = args(&Xcode.run(tests, &sim));
+        assert!(
+            run.contains(" sh U dark 52.5200,13.4050 appearance,location xcodebuild "),
+            "{run}"
+        );
+        assert!(run.ends_with(" -testLanguage de -testRegion DE"), "{run}");
+        let plain = Ctx {
+            simulator: Some("U".into()),
+            ..Default::default()
+        };
+        let plain_run = args(&Xcode.run(tests, &plain));
+        assert!(
+            plain_run.contains(" sh U light   xcodebuild "),
+            "no profile: light, and the location cleared: {plain_run}"
+        );
+        assert_eq!(Xcode.profile_keys(app, true), ["language", "region", "configuration"]);
     }
 
     #[test]

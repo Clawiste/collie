@@ -4,6 +4,7 @@ use super::leases::Lease;
 use super::leases::PORTS;
 use super::lifecycle::{Launch, lifecycle, run_limit};
 use super::prepare::prepare_up_front;
+use super::profiles::run_profile;
 use super::remote::{offload_plan, start_remote};
 use super::remote_mirror::mirror;
 use super::results::only_args;
@@ -118,6 +119,7 @@ struct Start<'run> {
     id: &'run str,
     agent: Option<String>,
     scope: Scope,
+    profile: Option<&'run str>,
 }
 
 impl Start<'_> {
@@ -191,6 +193,7 @@ async fn base_proc(start: &Start<'_>, since: u64, forward: Option<Value>) -> Pro
         blocked: false,
         tests: None,
         scope: start.scope,
+        profile: start.profile.map(String::from),
         progress: None,
         steps: None,
         branch,
@@ -529,6 +532,26 @@ fn settle(
     Ok((proc_json, port, simulator, device))
 }
 
+/// Process `id`'s new log, starting with its profile's record and the offload `warn`.
+fn open_log(
+    daemon: &Shared,
+    id: &str,
+    profile: Option<String>,
+    warn: Option<String>,
+) -> Result<LogFile> {
+    let mut log = LogFile::open(&daemon.log_path(id))?;
+    let head = profile.map(|line| (Level::Info, line)).into_iter();
+    for (level, line) in head.chain(warn.map(|line| (Level::Warn, line))) {
+        _ = log.append(&Record {
+            ts: now_ms(),
+            source: Source::Build,
+            level,
+            line,
+        });
+    }
+    Ok(log)
+}
+
 /// What a run builds and runs: its build alone with `build_only`, else only the tests `only` names
 /// when it names any.
 const fn run_scope(build_only: bool, only: &[String]) -> Scope {
@@ -539,8 +562,8 @@ const fn run_scope(build_only: bool, only: &[String]) -> Scope {
     }
 }
 
-/// Starts a process for `target` with `run`'s params: `take`, `env`, `device`, `runtime`, and
-/// `args` and `timeout_ms` for the run phase; with `build_only`, its build alone.
+/// Starts a process for `target` with `run`'s params: `take`, `env`, `device`, `runtime`,
+/// `profile`, and `args` and `timeout_ms` for the run phase; with `build_only`, its build alone.
 pub(super) async fn run_target(
     daemon: &Shared,
     target: Target,
@@ -569,6 +592,7 @@ pub(super) async fn run_target(
     } else {
         Value::Null
     };
+    let profile = run_profile(&target, params, &choice, build_only)?;
     let (forward, offload, mut warn) =
         offload_plan(daemon, &target, holder, params, &choice, build_only)?;
     let now = now_ms();
@@ -582,6 +606,7 @@ pub(super) async fn run_target(
         id: &id,
         agent,
         scope,
+        profile: profile.as_ref().map(|(name, ..)| name.as_str()),
     };
     let mut base = base_proc(&start, now, forward).await;
     if let Some(rname) = offload {
@@ -593,15 +618,8 @@ pub(super) async fn run_target(
     let (kind, phone, head, template) = run_destination(&start, &needs, dev.clone()).await?;
     let slim =
         check_udid_and_slim(&start, kind.as_ref(), phone.as_ref(), &choice, &run_args).await?;
-    let mut log = LogFile::open(&daemon.log_path(&id))?;
-    if let Some(line) = warn {
-        _ = log.append(&Record {
-            ts: now_ms(),
-            source: Source::Build,
-            level: Level::Warn,
-            line,
-        });
-    }
+    let profile_line = profile.as_ref().map(|(_, _, line)| line.clone());
+    let mut log = open_log(daemon, &id, profile_line, warn)?;
     let claim = claim_run(&start, &base, kind.as_ref(), phone.as_ref(), slim.as_deref());
     let (kept, queued) = match claim {
         Ok(claimed) => claimed,
@@ -647,6 +665,7 @@ pub(super) async fn run_target(
             args: run_args,
             limit,
             log: Mutex::new(log),
+            profile: profile.map(|(_, applied, _)| applied).unwrap_or_default(),
         },
     )));
     Ok(started)
@@ -680,6 +699,7 @@ pub(super) async fn run_exec(
         port: None,
         cargo_target_dir: None,
         offload: None,
+        profile: None,
     };
     run_target(daemon, target, holder, params, false).await
 }
@@ -716,6 +736,7 @@ mod tests {
             port: None,
             cargo_target_dir: None,
             offload: None,
+            profile: None,
         };
         let code = |target: &Target, params: Value| {
             check_dest(target, &params)

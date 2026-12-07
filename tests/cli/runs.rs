@@ -1,4 +1,4 @@
-use crate::harness::{Daemon, lines};
+use crate::harness::{Daemon, lines, work_repo};
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
@@ -71,6 +71,43 @@ fn prepare_runs_before_a_build_only_when_a_watched_path_changed() {
         "logged with the build: {}",
         String::from_utf8_lossy(&out.stdout)
     );
+}
+
+#[test]
+fn a_profile_runs_only_where_its_keys_apply() {
+    let daemon = Daemon::new("profiles");
+    let repo = work_repo(&daemon, "profiles", Some("node-app"));
+    fs::write(
+        repo.join("collie.toml"),
+        "[profiles.german]\nlanguage = \"de\"\n[profiles.plain]\n",
+    )
+    .unwrap();
+    let (targets_ok, targets) = daemon.collie_in(&repo, &["targets"]);
+    assert!(targets_ok, "{targets}");
+    let dev = targets["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|target| target["name"] == "dev");
+    assert_eq!(dev.unwrap()["profiles"], serde_json::json!(["german", "plain"]), "{targets}");
+    let logs = || fs::read_dir(daemon.0.join("logs")).map_or(0, Iterator::count);
+    let before = logs();
+    let (german_ok, german) = daemon.collie_in(&repo, &["run", "dev", "--profile", "german"]);
+    assert_eq!(
+        (german_ok, &german["error"]["code"]),
+        (false, &"bad_request".into()),
+        "{german}"
+    );
+    let msg = german["error"]["message"].as_str().unwrap_or_default();
+    assert!(msg.contains("language") && msg.contains("node"), "{german}");
+    assert_eq!(logs(), before, "a refused run leaves no log file");
+    let (nope_ok, nope) = daemon.collie_in(&repo, &["run", "dev", "--profile", "nope"]);
+    assert_eq!((nope_ok, &nope["error"]["code"]), (false, &"not_found".into()), "{nope}");
+    let (plain_ok, plain) = daemon.collie_in(&repo, &["run", "dev", "--profile", "plain"]);
+    assert!(plain_ok, "an empty profile sets nothing a node target can't apply: {plain}");
+    let (_, status) = daemon.collie_in(&repo, &["status"]);
+    drop(daemon);
+    assert_eq!(status["processes"][0]["profile"], "plain", "{status}");
 }
 
 #[test]
