@@ -1,0 +1,9 @@
+
+Unable to parse HTML; parse5 error code missing-whitespace-between-attributes
+ at /Users/dev/vite-root/index.html:4:21
+2  |  <html>
+3  |    <body>
+4  |      <p id="greeting"class="big">hi</p>
+   |                      ^
+5  |      <script type="module" src="./main.ts"></script>
+6  |    </body>

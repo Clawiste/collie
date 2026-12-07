@@ -294,7 +294,8 @@ impl Ecosystem for Task {
 
     /// As `outcome`, any runner's: `swift build` and `swift test` (not xcodebuild, so not
     /// `XcodeTool`) print swiftc's grouped diagnostics, `cargo build` rustc's human-readable ones,
-    /// and a Rust panic its message: to a blank line, its `note: …`, or what libtest prints next.
+    /// any compiler or bundler its code frame, and a Rust panic its message: to a blank line, its
+    /// `note: …`, or what libtest prints next.
     // ponytail: a blank line inside a record is held back until the line after it, which is what
     // this sees; a binary's output after its second panic (which prints no `note:`) joins it until
     // 200 ms pass without a line.

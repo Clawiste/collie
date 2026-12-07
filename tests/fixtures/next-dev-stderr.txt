@@ -1,0 +1,9 @@
+ ⨯ ./src/instrumentation.ts:1:1
+Module not found: Can't resolve '@vercel/otel'
+> 1 | import { registerOTel } from '@vercel/otel'
+    | ^
+  2 | import type { LogRecordProcessor } from '@opentelemetry/sdk-logs'
+  3 | import type { MetricReader } from '@opentelemetry/sdk-metrics'
+  4 | import { serverEnv } from './lib/env.server'
+
+https://nextjs.org/docs/messages/module-not-found

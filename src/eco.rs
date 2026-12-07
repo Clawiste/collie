@@ -141,7 +141,7 @@ pub(crate) struct Targets {
 /// - override what it supports: `launched` (an app's launch line), `results` (an ended test run's
 ///   tests), `select` (`run --only`), `check_args` (refusing run args its run phase would drop),
 ///   `outcome` (live test counts), `progress` (live build progress), `continues` (lines that belong
-///   to the record before them, as a diagnostic's source excerpt does) and `platform` (where its
+///   to the record before them, beyond the default's code frames) and `platform` (where its
 ///   devices come from: an existing `Platform`, or a new one registered in `PLATFORMS`) and
 ///   `profile_keys` (the `[profiles.*]` keys it applies, read from `Ctx.profile`);
 /// - register it in `ECOSYSTEMS` (the daemon finds a target's ecosystem by `id` there);
@@ -193,9 +193,9 @@ pub(crate) trait Ecosystem: Sync {
     }
     /// Whether raw `line` continues the open record (whose first line is `open`) rather than
     /// starting one: the daemon joins such lines to that record, and classifies the record by its
-    /// first line alone.
-    fn continues(&self, _open: &str, _line: &str) -> bool {
-        false
+    /// first line alone. By default, a code frame does (`code_frame`: `> 1 | …`, `    | ^`).
+    fn continues(&self, _open: &str, line: &str) -> bool {
+        classify::code_frame(line)
     }
     /// The platform its simulator and physical-device runs use; None when it has none.
     fn platform(&self) -> Option<&'static dyn Platform> {

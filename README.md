@@ -142,8 +142,12 @@ collie history api                   # ended runs; read one with `collie logs <i
 
 A stopped target's `logs` read its last run, with a note saying so.
 
-A Swift compiler diagnostic is a single record with its source excerpt and notes. Failed-test lines
-from cargo, node:test, pytest and go test are `error` records.
+A Swift compiler diagnostic is a single record with its source excerpt and notes. In the output of
+node scripts, tasks, `exec`, and Xcode builds and simulator runs (not cargo targets or physical
+devices), a code frame (numbered source lines like `> 1 | …` and `5| …`, an indented `| ^` gutter, a
+caret line) joins the record of the line above it, as under a Next.js, Vite (rolldown) or Vitest
+error.
+Failed-test lines from cargo, node:test, pytest and go test are `error` records.
 
 ### Waiting
 

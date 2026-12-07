@@ -127,7 +127,10 @@ collie logs --run <id> --level error
 ```
 
 A Swift compiler diagnostic is one record with its source excerpt and notes, so `logs --level warn`
-returns each warning with its context.
+returns each warning with its context. In the output of node scripts, tasks, `exec`, and Xcode
+builds and simulator runs (not cargo targets or physical devices), a code frame (`> 1 | …`, an
+indented `| ^`, `5| …`, a caret line) joins the record of the line above it, as under a Next.js,
+Vite (rolldown) or Vitest error.
 
 ## Wait, don't poll
 

@@ -288,6 +288,11 @@ impl Ecosystem for Cargo {
         }
         kept
     }
+
+    /// Never: its build's diagnostics come whole, from JSON.
+    fn continues(&self, _: &str, _: &str) -> bool {
+        false
+    }
 }
 
 /// Env that makes cargo print its progress bar into collie's pipe, unless the caller's `env` sets

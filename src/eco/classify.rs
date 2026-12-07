@@ -177,29 +177,51 @@ pub(super) fn tap_outcome(line: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether `line` is a line of the source excerpt under a diagnostic, in the shapes compilers and
+/// bundlers share: a numbered source line (` 85 | …`, `589 |`; babel's and Next's `> 1 | …` for the
+/// line at fault; Vite's `2  |  …`, Vitest's `  5| …`, esbuild's `1 │ …`), an indented bare gutter
+/// (`    | ^`, esbuild's `╵ ~~~`), a caret line (`    ^~~~`), or the top and bottom of rolldown's
+/// frame (`   ╭─[ path:l:c ]`, `───╯`). Indentation alone is none: Next's banner and Vite's
+/// `➜  Local:` are indented lines of their own, and so is an indented row of a `│ … │` box or
+/// table.
+pub(super) fn code_frame(line: &str) -> bool {
+    let plain_text = plain(line);
+    let text = plain_text.trim_start();
+    let indented = text.len() < plain_text.len();
+    let source = text.strip_prefix('>').map_or(text, str::trim_start);
+    let (n, rest) =
+        source.split_at(source.find(|ch: char| !ch.is_ascii_digit()).unwrap_or(source.len()));
+    let numbered = !n.is_empty() && rest.trim_start().starts_with(['|', '\u{2502}']);
+    let row = text.trim_end();
+    let boxed = row.len() > '\u{2502}'.len_utf8()
+        && row.starts_with('\u{2502}')
+        && row.ends_with('\u{2502}');
+    let gutter = indented && text.starts_with(['|', '\u{2502}', '\u{2575}']) && !boxed;
+    let caret = text.contains('^') && text.chars().all(|ch| matches!(ch, '^' | '~' | ' '));
+    let opener = indented && text.starts_with("\u{256d}\u{2500}[");
+    let closer = row
+        .strip_suffix('\u{256f}')
+        .is_some_and(|bar| !bar.is_empty() && bar.chars().all(|ch| ch == '\u{2500}'));
+    numbered || gutter || caret || opener || closer
+}
+
 /// Whether `line` is part of the diagnostic above it in swiftc's (and `SwiftPM`'s) grouped format:
-/// a numbered source line (` 85 | …`, `589 |`), a marker or macro-expansion line (``    |   `-
-/// warning: …``, `    +--- macro expansion @X ---`), an elided-lines `   :`, a `` `- <path>: note:
-/// … `` pointer, or a `<path>:<l>:<c>: note: …` header, which always belongs to a warning or error.
-/// Clang's caret lines are left out: seen only in an app's run-time Metal output, and a caret
-/// follows its code line, so it couldn't join the header anyway.
+/// a code frame (`code_frame`: ` 85 | …`, ``    |   `- warning: …``), a macro-expansion line
+/// (`    +--- macro expansion @X ---`), an elided-lines `   :`, a `` `- <path>: note: … ``
+/// pointer, or a `<path>:<l>:<c>: note: …` header, which always belongs to a warning or error.
 pub(super) fn swift_continues(line: &str) -> bool {
     let plain_text = plain(line);
     let text = plain_text.trim_start();
     let indented = text.len() < plain_text.len();
-    let numbered = text
-        .split_once(" |")
-        .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|byte| byte.is_ascii_digit()));
-    let marker =
-        indented && (text.starts_with('|') || text.starts_with("+---") || text.trim_end() == ":");
+    let marker = indented && (text.starts_with("+---") || text.trim_end() == ":");
     let note = !indented && place(text).is_some_and(|(_, _, _, rest)| rest.starts_with("note: "));
-    numbered || marker || text.starts_with("`- ") || note
+    code_frame(line) || marker || text.starts_with("`- ") || note
 }
 
 /// Whether `line` is part of the rustc diagnostic above it in rustc's human-readable form (a task's
 /// `cargo build`; Cargo targets read JSON instead): its `  --> path:l:c`, a `   =
 /// note:`/`help:`/`warning:` line, or the `...` of elided source; its `  |` and `12 | …` lines are
-/// swiftc's shapes too (`swift_continues`). An unindented `note: …` starts a record: rustc's
+/// a code frame (`code_frame`). An unindented `note: …` starts a record: rustc's
 /// sub-notes look like xcodebuild's standalone `note: Removed stale file …`, far more common.
 pub(super) fn rustc_continues(line: &str) -> bool {
     let plain_text = plain(line);
@@ -615,8 +637,8 @@ mod tests {
             assert!(!Xcode.continues("", no), "{no}");
         }
         assert!(
-            !Cargo.continues("", "  |") && !Node.continues("", " 85 | x"),
-            "their own output is grouped already, or not swiftc's"
+            code_frame("  |") && !Cargo.continues("", "  |"),
+            "cargo's diagnostics come grouped, as JSON: it opts out of the default's code frames"
         );
         // A task's `cargo build`: rustc's human-readable block (from a backend task's log) is one
         // record; the next `warning:` header, and xcodebuild's own unindented notes, start their
@@ -654,6 +676,42 @@ mod tests {
             !Task.continues("", "--> no indent")
                 && !Task.continues("", "note: Removed stale file '/x/build'")
         );
+    }
+
+    #[test]
+    fn code_frames_continue_their_record_and_indentation_alone_does_not() {
+        // Captured frames and banners (Next.js, Vite, Vitest) are tested on their fixtures in
+        // node.rs. All lines here are hand-written, from memory: esbuild's gutter, clang's and
+        // node's caret lines, rustc's, swiftc's and rolldown's bare gutters; then boxes and tables
+        // as `console.table` (also inside `console.group`), pnpm and Prisma print them.
+        for yes in [
+            "      1 \u{2502} import \"nope\"",
+            "        \u{2575}        ~~~~~~",
+            "        ^~~~~",
+            "^",
+            "  | |_^",
+            "    |",
+            "   \u{2502}",
+        ] {
+            assert!(
+                code_frame(yes)
+                    && Node.continues("", yes)
+                    && Task.continues("", yes)
+                    && Xcode.continues("", yes),
+                "{yes}"
+            );
+        }
+        for no in [
+            "  \u{2502} (index) \u{2502} Values \u{2502}",
+            "    \u{2502}    0    \u{2502}  'a'   \u{2502}",
+            "   \u{2502}   Update available 5.0.0 -> 6.0.0   \u{2502}",
+            "\u{2502} (index) \u{2502} Values \u{2502}",
+            "| a | b |",
+            "~~~~~~~~",
+            "^C",
+        ] {
+            assert!(!code_frame(no) && !Node.continues("", no), "{no}");
+        }
     }
 
     #[test]

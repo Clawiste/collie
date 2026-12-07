@@ -95,12 +95,97 @@ impl Ecosystem for Node {
     fn results(&self, target: &Target, ctx: &Ctx, recs: &[(String, Record)]) -> Option<Value> {
         Task.results(target, ctx, recs)
     }
+
+    /// As `outcome`: a script can run anything, cargo included.
+    fn continues(&self, open: &str, line: &str) -> bool {
+        Task.continues(open, line)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::group;
     use crate::eco::testkit::*;
+
+    /// Fixture `name`'s text and its records, one file a stream, as the daemon groups them.
+    fn grouped(name: &str) -> (String, Vec<String>) {
+        let text = fs::read_to_string(fixture(name)).unwrap();
+        let records =
+            group(&text.lines().collect::<Vec<_>>(), |head, line| Node.continues(head, line));
+        (text, records)
+    }
+
+    #[test]
+    fn a_code_frame_joins_its_error_and_the_banner_stays_apart() {
+        // Captured from `next dev` (Next.js 15.5.19).
+        let (stdout, out) = grouped("next-dev-stdout.txt");
+        assert_eq!(
+            out,
+            stdout.lines().collect::<Vec<_>>(),
+            "a record a line: the banner is a console.log a line"
+        );
+        let (stderr, records) = grouped("next-dev-stderr.txt");
+        let lines: Vec<&str> = stderr.lines().collect();
+        assert_eq!(
+            records,
+            [
+                lines[0].to_owned(),
+                lines[1..7].join("\n"),
+                lines[8].to_owned()
+            ],
+            "the frame joins the line above it; the blank after it is dropped"
+        );
+    }
+
+    #[test]
+    fn vite_and_vitest_frames_join_the_line_above_them() {
+        // Captured with ai-rss-admin's Vite 8.1.0 (`vite build` of an HTML parse error and of a
+        // syntax error, which rolldown reports; `vite`'s banner) and Vitest 4.1.9 (a failing
+        // test), their paths replaced with `/Users/dev/…`.
+        for name in [
+            "vite-dev-stdout.txt",
+            "vite-build-stdout.txt",
+            "vitest-fail-stdout.txt",
+        ] {
+            let (text, records) = grouped(name);
+            assert_eq!(records, text.lines().collect::<Vec<_>>(), "a record a line: {name}");
+        }
+        let (vite, vite_records) = grouped("vite-build-stderr.txt");
+        let vite_lines: Vec<&str> = vite.lines().collect();
+        assert_eq!(
+            vite_records,
+            [
+                vite_lines[0].to_owned(),
+                vite_lines[1].to_owned(),
+                vite_lines[2..9].join("\n")
+            ],
+            "Vite's `2  |  <code>` frame joins the ` at <path>` line above it"
+        );
+        let (rolldown, rolldown_records) = grouped("vite-build-syntax-stderr.txt");
+        let rolldown_lines: Vec<&str> = rolldown.lines().collect();
+        let mut rolldown_expected: Vec<String> =
+            rolldown_lines[..4].iter().map(|&line| line.into()).collect();
+        rolldown_expected.push(rolldown_lines[4..11].join("\n"));
+        rolldown_expected.extend(rolldown_lines[12..].iter().map(|&line| line.to_owned()));
+        assert_eq!(
+            rolldown_records, rolldown_expected,
+            "rolldown's frame, from its top to its bottom, joins the message above it"
+        );
+        let (vitest, vitest_records) = grouped("vitest-fail-stderr.txt");
+        let vitest_lines: Vec<&str> = vitest.lines().collect();
+        let mut expected: Vec<String> =
+            vitest_lines[..13].iter().map(|&line| line.into()).collect();
+        expected.extend([
+            vitest_lines[13..20].join("\n"),
+            vitest_lines[21].into(),
+            vitest_lines[22].into(),
+        ]);
+        assert_eq!(
+            vitest_records, expected,
+            "Vitest's `  5| <code>` frame joins its ` \u{276f} <path>` line"
+        );
+    }
 
     #[test]
     fn node_test_scripts_are_tests_and_not_ok_is_an_error() {
