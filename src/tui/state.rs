@@ -559,19 +559,18 @@ impl App {
             {
                 if let Ok(record) = serde_json::from_value::<Record>(frame.at("data").clone()) {
                     // `scroll` and `cursor` count rows from the bottom, so while scrolled up, or
-                    // with the cursor off the last line, they grow by the rows this record adds (as
-                    // `rows()` draws it; 0 when filtered out) to keep the visible lines and the
-                    // cursor's line still.
-                    if self.scroll > 0 || self.focus == Focus::Logs && self.cursor > 0 {
-                        let (filter, needle) = self.parsed_filter();
-                        if self.keeps(&record, &filter, &needle) {
-                            let added =
-                                self.record_rows(self.view.len(), &record, self.logs_width()).len();
-                            self.scroll = self.scroll.saturating_add(added);
-                            self.cursor = self.cursor.saturating_add(added);
-                        }
-                    }
+                    // with the cursor off the last line, they grow by the rows this record adds to
+                    // `rows()` (0 when filtered out, one fewer when it takes over the metadata row
+                    // of the record above) to keep the visible lines and the cursor's line still.
+                    let width = self.logs_width();
+                    let still = self.scroll > 0 || self.focus == Focus::Logs && self.cursor > 0;
+                    let rows_before = still.then(|| self.rows(width).len());
                     self.view.push(Some(record));
+                    if let Some(before) = rows_before {
+                        let added = self.rows(width).len().saturating_sub(before);
+                        self.scroll = self.scroll.saturating_add(added);
+                        self.cursor = self.cursor.saturating_add(added);
+                    }
                     let excess = self.view.len().saturating_sub(VIEW_CAP);
                     if excess > 0 {
                         drop(self.view.drain(..excess));
@@ -634,6 +633,7 @@ impl App {
 mod tests {
     use super::*;
     use ratatui_core::text::Line;
+    use std::mem;
     use std::os::unix::fs::symlink;
     use std::sync::mpsc;
 
@@ -721,15 +721,42 @@ mod tests {
         };
         (0..VIEW_CAP).for_each(|n| app.on_event(&log(n)));
         _ = app.rows(40);
+        // In place, not appended: a row after the last record would break its metadata run.
         let marker = Line::from("cached");
-        app.rows_cache.push((marker.clone(), usize::MAX));
+        let original = mem::replace(&mut app.rows_cache[2].0, marker.clone());
         app.on_event(&log(VIEW_CAP));
         let mut shifted = app.rows(40).to_vec();
         assert_eq!(shifted.first().map(|(line, _)| line.to_string()), Some("line 1".into()));
         let kept = shifted.iter().position(|(line, _)| *line == marker);
-        drop(shifted.remove(kept.expect("shifted, not built again")));
+        shifted[kept.expect("shifted, not built again")].0 = original;
         app.rows_built = None;
         assert_eq!(shifted, app.rows(40), "as if built afresh");
+    }
+
+    #[test]
+    fn a_record_joining_a_metadata_run_keeps_the_scrolled_view_still() {
+        let mut app = App::new(mpsc::channel().0, "/w".into());
+        app.proc_id = Some("p".into());
+        let log = |n: usize| {
+            json!({"event": "log", "data": {
+                "process": "p", "ts": 0_i32, "source": "stdout", "level": "info",
+                "line": format!("line {n}")
+            }})
+        };
+        (0..3).for_each(|n| app.on_event(&log(n)));
+        let bottom_row = |pane: &mut App| {
+            let scroll = pane.scroll;
+            let rows = pane.rows(40);
+            rows[rows.len().saturating_sub(scroll.saturating_add(1))].0.to_string()
+        };
+        app.scroll = 1;
+        assert_eq!(bottom_row(&mut app), "line 2", "the metadata row below the window");
+        app.on_event(&log(3));
+        assert_eq!(
+            (app.scroll, bottom_row(&mut app)),
+            (2, "line 2".into()),
+            "one row more: the run's metadata row moved under the new record"
+        );
     }
 
     #[test]

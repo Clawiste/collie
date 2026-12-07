@@ -28,6 +28,7 @@ impl App {
 
     /// The stream as display rows, each tagged with the view entry it came from. Built again only
     /// when a `RowsKey` input changes or the view is replaced; entries appended since are added.
+    /// A run of shown records with the same metadata row has it once, under its last record.
     pub(super) fn rows(&mut self, width: usize) -> &[(Line<'static>, usize)] {
         let key = RowsKey {
             width,
@@ -53,6 +54,11 @@ impl App {
             match entry {
                 None => rows.push((Line::from("\u{2500}".repeat(width)).cyan(), i)),
                 Some(record) if self.keeps(record, &filter, &needle) => {
+                    let above = rows.last().and_then(|(_, j)| self.view.get(*j)?.as_ref());
+                    let meta = self.meta_line(record);
+                    if meta.is_some() && above.and_then(|prev| self.meta_line(prev)) == meta {
+                        drop(rows.pop());
+                    }
                     rows.extend(
                         self.record_rows(i, record, width).into_iter().map(|line| (line, i)),
                     );
@@ -65,8 +71,8 @@ impl App {
         &self.rows_cache
     }
 
-    /// One record's rows, wrapped to `width`. Multi-line records (compiler errors) collapse to
-    /// their first line unless expanded.
+    /// One record's rows, wrapped to `width`, its metadata row last. Multi-line records (compiler
+    /// errors) collapse to their first line unless expanded.
     pub(super) fn record_rows(
         &self,
         i: usize,
@@ -677,6 +683,51 @@ mod tests {
         assert_eq!(rows[2].spans[3].style.fg, Some(Color::Red), "the level keeps its colour");
         app.meta = Meta { shown: BTreeSet::new() };
         assert_eq!(app.record_rows(0, &record, 4).len(), 2, "no line without columns");
+    }
+
+    #[test]
+    fn a_run_with_the_same_metadata_has_its_row_once_under_the_last_record() {
+        let mut app = App::new(mpsc::channel().0, "/w".into());
+        app.utc_offset = 0;
+        let record = |ts, line: &str| {
+            Some(Record {
+                ts,
+                source: Source::Stdout,
+                level: Level::Info,
+                line: line.into(),
+            })
+        };
+        app.view = vec![record(1, "a"), record(1, "b")];
+        _ = app.rows(40);
+        app.view.extend([
+            record(1, "c"),
+            record(2, "d"),
+            None,
+            record(2, "e"),
+            record(2, "f"),
+        ]);
+        let grown = app.rows(40).to_vec();
+        let shown: Vec<(String, usize)> =
+            grown.iter().map(|(line, i)| (line_text(line), *i)).collect();
+        let meta = |ms: u8| format!("  00:00:00.00{ms} \u{b7} I \u{b7} out");
+        assert_eq!(
+            shown,
+            [
+                ("a".into(), 0),
+                ("b".into(), 1),
+                ("c".into(), 2),
+                (meta(1), 2),
+                ("d".into(), 3),
+                (meta(2), 3),
+                ("\u{2500}".repeat(40), 4),
+                ("e".into(), 5),
+                ("f".into(), 6),
+                (meta(2), 6),
+            ],
+            "a new time ends a run, and so does a mark"
+        );
+        app.rows_built = None;
+        assert_eq!(grown, app.rows(40), "extended as if built afresh");
     }
 
     #[test]
