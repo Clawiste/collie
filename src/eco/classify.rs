@@ -276,7 +276,12 @@ pub(super) fn heuristic(src: Source, line: &str) -> Level {
         || (src == Source::Stderr && (cargo_status(&plain_text) || swiftpm_status(&plain_text)))
     {
         Level::Info
-    } else if crash_line(&plain_text) || failed_banner(&plain_text) || error_word(line) {
+    } else if crash_line(&plain_text)
+        || failed_banner(&plain_text)
+        || error_word(line)
+        // Next.js's error prefix (`next/dist/build/output/log.js`, Next 15.5).
+        || plain_text.trim_start().starts_with("\u{2a2f} ")
+    {
         Level::Error
     } else if lower.contains("warn") || src == Source::Stderr {
         Level::Warn
@@ -449,7 +454,9 @@ pub(super) fn panicked(line: &str) -> bool {
 mod tests {
     use super::*;
     use crate::daemon::group;
+    use crate::eco::testkit::fixture;
     use crate::eco::{Cargo, Ecosystem as _, Node, Task, Xcode, XcodeTool};
+    use std::fs;
 
     const NOT_ERRORS: [(Source, &str); 11] = [
         (
@@ -780,5 +787,13 @@ mod tests {
             !waits_for_lock("SQLite error: database is locked"),
             "an app's own lock error stays an error"
         );
+    }
+
+    #[test]
+    fn a_next_error_is_an_error() {
+        let text = fs::read_to_string(fixture("next-dev-stderr.txt")).unwrap();
+        let head = text.lines().next().unwrap();
+        assert_eq!(heuristic(Source::Stderr, head), Level::Error, "{head}");
+        assert_eq!(Node.classify(Source::Stderr, head).0, Level::Error, "through a node script");
     }
 }
