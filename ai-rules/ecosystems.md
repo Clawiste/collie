@@ -23,7 +23,7 @@
   kind (`daemon/sim_templates.rs`), and slimmed by simslim when asked. A rerun keeps its simulator
   (`daemon/run_leases.rs`). The stored choice per repo and target is `sims.json` (`daemon/sims.rs`).
 - Read those files before changing how a simulator is picked, created or kept; the user-facing
-  rules are in `src/skill.md` (iOS apps, slim simulators, templates, physical devices).
+  rules are in `src/skill/ios.md` (iOS apps, slim simulators, templates, physical devices).
 
 ## Xcode launch scripts
 
