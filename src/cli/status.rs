@@ -82,8 +82,11 @@ pub(crate) fn cmd_status(json: bool, all: bool) -> Result<()> {
     } else {
         String::new()
     };
+    let short = builds["short_of"].as_str().map_or(String::new(), |what| {
+        format!("{SEP}one at a time: the machine is short of {what}")
+    });
     println!(
-        "builds: {}/{} busy{names_text}{queued_text}{slowed}",
+        "builds: {}/{} busy{names_text}{queued_text}{slowed}{short}",
         running.len(),
         builds["cap"]
     );
@@ -173,7 +176,10 @@ fn status_line(status: &Value, proc: &Value, wt: &Path, me: &str, now: u64) -> S
     if let Some(i) = at("running") {
         parts.push(format!("slot {}/{}", i.saturating_add(1), builds["cap"]));
     } else if let Some(i) = at("queued") {
-        parts.push(format!("queued for a build slot (#{})", i.saturating_add(1)));
+        let short = builds["short_of"]
+            .as_str()
+            .map_or(String::new(), |what| format!(", machine short of {what}"));
+        parts.push(format!("queued for a build slot (#{}{short})", i.saturating_add(1)));
     } else if let (true, Some(udid)) = (queued, dev["udid"].as_str()) {
         let mut leases = status["leases"].as_array().into_iter().flatten();
         let behind = leases.find(|lease| lease.at("device").at("udid") == udid).map_or_else(

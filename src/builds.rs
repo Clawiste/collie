@@ -1,6 +1,7 @@
 //! Build slots: how many builds (build steps, `exec` commands, test runs, CI jobs holding a build
 //! dib) run at once. The cap drops while the slot holders' processes use too much CPU or memory,
-//! and climbs back once they don't; it never drops below one.
+//! and climbs back once they don't; it never drops below one. While the whole machine, whatever
+//! loads it, is short of CPU or memory, no build starts beside a running one.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -11,14 +12,19 @@ use std::io;
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(target_os = "macos")]
+use std::sync::LazyLock;
 use std::thread;
 
 /// Samples this far apart; the controller's counts below are in samples.
 pub(crate) const EVERY_MS: u64 = 5000;
-/// Over a threshold this many samples in a row (10 s) lowers the cap by one.
+/// Over a threshold this many samples in a row (10 s) lowers the cap by one, or holds new builds.
 const OVER: u32 = 2;
-/// Under 80% of both thresholds this many samples in a row (30 s) raises it by one.
+/// Under 80% of both thresholds this many samples in a row (30 s) raises it by one, or ends the
+/// hold.
 const UNDER: u32 = 6;
+/// `kern.memorystatus_vm_pressure_level`: 1 normal, 2 warning, 4 critical.
+const MEMORY_WARNING: u32 = 2;
 
 /// The `[builds]` table of the global config. Read again on every sample, so an edit applies
 /// without a daemon restart (which would stop every process).
@@ -31,6 +37,9 @@ pub(crate) struct Knobs {
     pub cpu: f64,
     /// Percent of RAM the slot holders' processes may use together.
     pub memory: f64,
+    /// Percent of all cores everything on the machine may use together before a build waits for
+    /// the running ones to end.
+    pub machine_cpu: f64,
 }
 
 impl Knobs {
@@ -41,6 +50,7 @@ impl Knobs {
             max: cores.div_euclid(4).max(1),
             cpu: 70.0,
             memory: 50.0,
+            machine_cpu: 85.0,
         }
     }
 }
@@ -84,6 +94,7 @@ struct Partial {
     max: Option<usize>,
     cpu: Option<f64>,
     memory: Option<f64>,
+    machine_cpu: Option<f64>,
 }
 
 /// `~/.config/collie/config.toml` (or under `$XDG_CONFIG_HOME`); beside the state when
@@ -116,6 +127,7 @@ pub(crate) fn knobs(path: &Path, cores: usize) -> (Knobs, Option<String>) {
                     max: partial.max.unwrap_or(defaults.max).max(1),
                     cpu: partial.cpu.unwrap_or(defaults.cpu),
                     memory: partial.memory.unwrap_or(defaults.memory),
+                    machine_cpu: partial.machine_cpu.unwrap_or(defaults.machine_cpu),
                 },
                 None,
             )
@@ -143,6 +155,98 @@ pub(crate) fn machine() -> (usize, u64) {
             .map(|kb| kb.saturating_mul(1024))
     };
     (cores, ram.unwrap_or(0))
+}
+
+/// CPU time all cores together have spent since boot, in ticks. Both counts wrap (macOS keeps 32
+/// bits), so only the difference of two readings means anything.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Ticks {
+    busy: u32,
+    idle: u32,
+}
+
+impl Ticks {
+    /// Percent of all cores in use from `before` to `self`; None when no time passed.
+    fn cpu_since(self, before: Self) -> Option<f64> {
+        let busy = f64::from(self.busy.wrapping_sub(before.busy));
+        let total = busy + f64::from(self.idle.wrapping_sub(before.idle));
+        (total > 0.0_f64).then(|| 100.0_f64 * busy / total)
+    }
+}
+
+// From libSystem, which std has no wrapper for.
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    safe fn mach_host_self() -> u32;
+    fn host_statistics(host: u32, flavor: i32, info: *mut u32, count: *mut u32) -> i32;
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn ticks() -> Option<Ticks> {
+    // Once: every `mach_host_self` call takes another reference to the port.
+    static HOST: LazyLock<u32> = LazyLock::new(|| mach_host_self());
+    // <mach/host_info.h>: HOST_CPU_LOAD_INFO fills user, system, idle and nice.
+    let (mut info, mut count) = ([0_u32; 4], 4_u32);
+    // SAFETY: `count` says how many u32s `info` has room for.
+    let status = unsafe { host_statistics(*HOST, 3, info.as_mut_ptr(), &raw mut count) };
+    let [user, system, idle, nice] = info;
+    (status == 0_i32).then(|| Ticks {
+        busy: user.wrapping_add(system).wrapping_add(nice),
+        idle,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn ticks() -> Option<Ticks> {
+    let stat = fs::read_to_string("/proc/stat").ok()?;
+    // cpu user nice system idle iowait irq softirq steal …
+    let fields: Vec<u64> = stat
+        .lines()
+        .next()?
+        .strip_prefix("cpu ")?
+        .split_whitespace()
+        .map_while(|field| field.parse().ok())
+        .collect();
+    let &[user, nice, system, idle, iowait, irq, softirq, steal, ..] = fields.as_slice() else {
+        return None;
+    };
+    let wrapped = |parts: &[u64]| {
+        let sum = parts.iter().fold(0_u64, |sum, part| sum.wrapping_add(*part));
+        u32::try_from(sum & u64::from(u32::MAX)).ok()
+    };
+    Some(Ticks {
+        busy: wrapped(&[user, nice, system, irq, softirq, steal])?,
+        idle: wrapped(&[idle, iowait])?,
+    })
+}
+
+/// The whole machine's load, whoever causes it; None where a reading failed, which never holds a
+/// build.
+#[derive(Clone, Copy, Debug, Default, Serialize, PartialEq)]
+pub(crate) struct Machine {
+    /// Percent of all cores in use since the sample before.
+    pub cpu: Option<f64>,
+    /// The kernel's memory pressure level (`MEMORY_WARNING`).
+    // ponytail: macOS only; Linux would read /proc/pressure/memory.
+    pub memory_level: Option<u32>,
+}
+
+/// The machine's load since `before` (None: no CPU reading yet), and the ticks to pass next time.
+///
+/// Not the `%cpu` of `sample`'s rows summed: on a 10-core Mac kept at 100% by simulators and Swift
+/// builds that read 37-88%, as `ps` misses the kernel and processes that ended (compilers).
+pub(crate) fn machine_load(before: Option<Ticks>) -> (Machine, Option<Ticks>) {
+    let now = ticks();
+    let cpu = now.zip(before).and_then(|(after, start)| after.cpu_since(start));
+    let level = || {
+        let out = Command::new("sysctl")
+            .args(["-n", "kern.memorystatus_vm_pressure_level"])
+            .output()
+            .ok()?;
+        String::from_utf8(out.stdout).ok()?.trim().parse().ok()
+    };
+    let memory_level = if cfg!(target_os = "macos") { level() } else { None };
+    (Machine { cpu, memory_level }, now)
 }
 
 /// One `ps` row: pid, parent pid, CPU in percent of one core, resident memory in bytes.
@@ -203,6 +307,27 @@ pub(crate) fn usage(rows: &[Row], pids: &[u32]) -> Usage {
         })
 }
 
+/// Whether the machine is short of one resource, steadied like the cap: `OVER` samples in a row
+/// start it, `UNDER` end it.
+#[derive(Debug, Default)]
+struct Shortage {
+    on: bool,
+    over: u32,
+    under: u32,
+}
+
+impl Shortage {
+    const fn step(&mut self, over: bool, under: bool) {
+        self.over = if over { self.over.saturating_add(1) } else { 0 };
+        self.under = if under { self.under.saturating_add(1) } else { 0 };
+        if self.over >= OVER {
+            self.on = true;
+        } else if self.under >= UNDER {
+            self.on = false;
+        }
+    }
+}
+
 /// The cap and the pressure controller behind it.
 #[derive(Debug, Serialize)]
 pub(crate) struct Slots {
@@ -216,6 +341,11 @@ pub(crate) struct Slots {
     /// Every slot holder but one (the oldest CI holder, else the oldest) runs at background
     /// priority until the pressure is gone.
     pub(crate) slowed: bool,
+    /// The whole machine at the last sample.
+    pub(crate) machine: Machine,
+    /// What the whole machine is short of (`CPU`, `memory`, `CPU and memory`): no build starts
+    /// beside a running one meanwhile, whatever the cap.
+    pub(crate) short_of: Option<&'static str>,
     /// Holding a slot, oldest first.
     pub(crate) running: Vec<String>,
     /// Waiting for one: prioritised entries first, each group in arrival order.
@@ -232,6 +362,10 @@ pub(crate) struct Slots {
     over: u32,
     #[serde(skip)]
     under: u32,
+    #[serde(skip)]
+    short_cpu: Shortage,
+    #[serde(skip)]
+    short_memory: Shortage,
 }
 
 #[cfg(test)]
@@ -250,6 +384,8 @@ impl Slots {
             ram,
             usage: Usage::default(),
             slowed: false,
+            machine: Machine::default(),
+            short_of: None,
             running: vec![],
             queued: vec![],
             config_error: None,
@@ -257,12 +393,32 @@ impl Slots {
             prioritised: HashSet::new(),
             over: 0,
             under: 0,
+            short_cpu: Shortage::default(),
+            short_memory: Shortage::default(),
         }
+    }
+
+    /// Whether another build may run beside the running ones. The first always may.
+    const fn has_room(&self) -> bool {
+        self.running.is_empty() || (self.running.len() < self.cap && self.short_of.is_none())
     }
 
     /// Whether a process starting now would wait for a slot: none is free, or others wait already.
     pub(crate) const fn would_queue(&self) -> bool {
-        self.running.len() >= self.cap || !self.queued.is_empty()
+        !self.has_room() || !self.queued.is_empty()
+    }
+
+    /// What the pressure controllers set: the cap, whether it is lowered, what the machine lacks.
+    pub(crate) const fn limits(&self) -> (usize, bool, Option<&'static str>) {
+        (self.cap, self.slowed, self.short_of)
+    }
+
+    /// Why a queued process goes to the remote, for its log.
+    pub(crate) fn why_away(&self) -> String {
+        self.short_of.map_or_else(
+            || "local build slots full".to_owned(),
+            |what| format!("this machine is short of {what}"),
+        )
     }
 
     /// Whether the remote may take work at `now` from a daemon at commit `ours`: read recently,
@@ -304,7 +460,7 @@ impl Slots {
 
     /// Whether `id`, queued, may take a slot now: one is free and nobody queued before it.
     pub(crate) fn may_start(&self, id: &str) -> bool {
-        self.running.len() < self.cap && self.queued.first().is_some_and(|entry| entry == id)
+        self.has_room() && self.queued.first().is_some_and(|entry| entry == id)
     }
 
     /// Queues `id` last; with `first`, ahead of every entry queued without it but behind those
@@ -356,16 +512,51 @@ impl Slots {
             self.under = 0;
         }
     }
+
+    /// Takes in one sample of the whole machine, under the knobs of the last `step`. A reading that
+    /// failed counts as calm.
+    pub(crate) fn step_machine(&mut self, machine: Machine) {
+        self.machine = machine;
+        let limit = self.knobs.machine_cpu;
+        self.short_cpu.step(
+            machine.cpu.is_some_and(|cpu| cpu > limit),
+            machine.cpu.is_none_or(|cpu| cpu < 0.8_f64 * limit),
+        );
+        let low = machine.memory_level.is_some_and(|level| level >= MEMORY_WARNING);
+        self.short_memory.step(low, !low);
+        self.short_of = match (self.short_cpu.on, self.short_memory.on) {
+            (true, true) => Some("CPU and memory"),
+            (true, false) => Some("CPU"),
+            (false, true) => Some("memory"),
+            (false, false) => None,
+        };
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::process;
+    use std::time::Duration;
 
     const GB: u64 = 1 << 30;
     fn knobs(max: usize) -> Knobs {
-        Knobs { max, cpu: 70.0, memory: 50.0 }
+        Knobs {
+            max,
+            cpu: 70.0,
+            memory: 50.0,
+            machine_cpu: 85.0,
+        }
+    }
+    fn at_cpu(cpu: f64) -> Machine {
+        Machine { cpu: Some(cpu), memory_level: Some(1) }
+    }
+    /// One build runs, two more wait, and four may run at once.
+    fn waiting() -> Slots {
+        let mut slots = Slots::new(knobs(4), 10, 32 * GB);
+        slots.running = vec!["a".into()];
+        slots.queued = vec!["b".into(), "c".into()];
+        slots
     }
     fn busy(slots: &mut Slots, n: usize) {
         slots.running = (0..n).map(|i| i.to_string()).collect();
@@ -434,6 +625,106 @@ mod tests {
         assert_eq!(slots.cap, 2, "between 80% and the threshold holds the cap where it is");
         slots.step(knobs(1), calm);
         assert_eq!(slots.cap, 1, "a lower max in the config applies at once");
+    }
+
+    #[test]
+    fn a_busy_machine_holds_the_next_build_but_never_the_first_nor_the_running_ones() {
+        let mut slots = waiting();
+        slots.step_machine(at_cpu(100.0));
+        slots.step_machine(at_cpu(100.0));
+        assert_eq!(slots.short_of, Some("CPU"));
+        assert!(!slots.may_start("b") && slots.would_queue(), "held with 1 of 4 slots taken");
+        assert_eq!((slots.cap, slots.slowed), (4, false), "the running build isn't slowed");
+        slots.running.clear();
+        assert!(slots.may_start("b"), "with none running, one starts however busy it is");
+        slots.queued.clear();
+        assert!(!slots.would_queue());
+    }
+
+    #[test]
+    fn low_memory_holds_the_next_build_too() {
+        let mut slots = waiting();
+        let low = Machine {
+            cpu: Some(10.0_f64),
+            memory_level: Some(2),
+        };
+        slots.step_machine(low);
+        slots.step_machine(low);
+        assert_eq!((slots.short_of, slots.may_start("b")), (Some("memory"), false));
+        let both = Machine {
+            cpu: Some(100.0_f64),
+            memory_level: Some(4),
+        };
+        slots.step_machine(both);
+        slots.step_machine(both);
+        assert_eq!(slots.short_of, Some("CPU and memory"));
+    }
+
+    #[test]
+    fn a_held_build_starts_after_sustained_calm_in_queue_order() {
+        let mut slots = waiting();
+        slots.step_machine(at_cpu(100.0));
+        slots.step_machine(at_cpu(100.0));
+        for _ in 0_i32..5_i32 {
+            slots.step_machine(at_cpu(50.0));
+        }
+        slots.step_machine(at_cpu(75.0));
+        for _ in 0_i32..5_i32 {
+            slots.step_machine(at_cpu(50.0));
+        }
+        assert!(!slots.may_start("b"), "75% is no calm: the 30 s start again");
+        slots.step_machine(at_cpu(50.0));
+        assert_eq!(slots.short_of, None);
+        assert!(slots.may_start("b") && !slots.may_start("c"), "b queued first");
+        slots.running.push(slots.queued.remove(0));
+        assert!(slots.may_start("c"), "then c");
+    }
+
+    #[test]
+    fn a_brief_spike_holds_nothing() {
+        let mut slots = waiting();
+        for _ in 0_i32..10_i32 {
+            slots.step_machine(Machine {
+                cpu: Some(100.0_f64),
+                memory_level: Some(4),
+            });
+            assert!(slots.may_start("b"), "one sample over is noise");
+            slots.step_machine(at_cpu(50.0));
+        }
+        assert!(slots.may_start("b"));
+    }
+
+    #[test]
+    fn a_failed_reading_holds_nothing_and_ends_a_hold() {
+        let mut slots = waiting();
+        for _ in 0_i32..10_i32 {
+            slots.step_machine(Machine::default());
+        }
+        assert!(slots.may_start("b"));
+        slots.step_machine(at_cpu(100.0));
+        slots.step_machine(at_cpu(100.0));
+        assert!(!slots.may_start("b"));
+        for _ in 0_i32..6_i32 {
+            slots.step_machine(Machine::default());
+        }
+        assert!(slots.may_start("b"), "a signal that went away can't hold it for good");
+        let memory_only = Machine { cpu: None, memory_level: Some(2) };
+        slots.step_machine(memory_only);
+        slots.step_machine(memory_only);
+        assert_eq!(slots.short_of, Some("memory"), "the other signal still counts");
+    }
+
+    #[test]
+    fn cpu_use_is_the_busy_share_of_the_ticks_between_two_readings() {
+        let start = Ticks { busy: u32::MAX - 9, idle: 100 };
+        let end = Ticks { busy: 65, idle: 125 };
+        assert_eq!(end.cpu_since(start), Some(75.0_f64), "75 busy ticks across the wrap, 25 idle");
+        assert_eq!(end.cpu_since(end), None, "no time passed");
+        let (first, before) = machine_load(None);
+        assert_eq!(first.cpu, None, "one reading alone says nothing");
+        thread::sleep(Duration::from_millis(300));
+        let cpu = machine_load(before).0.cpu;
+        assert!(cpu.is_some_and(|share| (0.0_f64..=100.0_f64).contains(&share)), "{cpu:?}");
     }
 
     #[test]
@@ -553,13 +844,11 @@ mod tests {
         let dir = env::temp_dir().join(format!("collie-builds-{}", process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
-        assert_eq!(
-            super::knobs(&path, 10).0,
-            Knobs { max: 2, cpu: 70.0, memory: 50.0 },
-            "no file: defaults from the cores"
-        );
+        assert_eq!(super::knobs(&path, 10).0, knobs(2), "no file: defaults from the cores");
         fs::write(&path, "[builds]\nmax = 3\ncpu = 50\n").unwrap();
-        assert_eq!(super::knobs(&path, 10), (Knobs { max: 3, cpu: 50.0, memory: 50.0 }, None));
+        assert_eq!(super::knobs(&path, 10), (Knobs { cpu: 50.0, ..knobs(3) }, None));
+        fs::write(&path, "[builds]\nmachine_cpu = 95\n").unwrap();
+        assert_eq!(super::knobs(&path, 10), (Knobs { machine_cpu: 95.0, ..knobs(2) }, None));
         fs::write(&path, "[builds]\nmax = 0\n").unwrap();
         assert_eq!(super::knobs(&path, 10).0.max, 1, "never below one");
         fs::write(&path, "[builds]\nmaxx = 3\n").unwrap();

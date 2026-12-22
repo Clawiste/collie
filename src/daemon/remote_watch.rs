@@ -189,8 +189,14 @@ pub(super) async fn watch_remote(daemon: Shared) -> ! {
                         remote.name()
                     )
                 });
+                // Short of CPU or memory, it starts one build at most.
+                let cap = if builds["short_of"].is_null() {
+                    builds["cap"].clone()
+                } else {
+                    json!(1_i32)
+                };
                 json!({
-                    "host": remote.name(), "cap": builds["cap"], "running": n("running"),
+                    "host": remote.name(), "cap": cap, "running": n("running"),
                     "queued": n("queued"), "version": version, "at": now, "error": error
                 })
             }
