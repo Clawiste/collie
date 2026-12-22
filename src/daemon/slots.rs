@@ -138,9 +138,12 @@ fn try_grant(
         let ahead = st.slots.queued.iter().position(|entry| entry == key).unwrap_or(0);
         let (running, cap, who) =
             (st.slots.running.len(), st.slots.cap, slot_holders(st).join(", "));
+        let held = st.slots.short_of.map_or(String::new(), |what| {
+            format!(", no other starts while the machine is short of {what}")
+        });
         format!(
             "no build slot free for you now: {running} of {cap} busy ({who}), {ahead} queued \
-            ahead; pass --wait to queue"
+            ahead{held}; pass --wait to queue"
         )
     });
     let State { leases, slots, .. } = st;
@@ -282,7 +285,8 @@ pub(super) async fn build_dib(daemon: &Shared, params: &Value, holder: &str) -> 
 }
 
 /// Every `builds::EVERY_MS`: each live process's usage, and the total with the build dibs' trees
-/// into the build-slot cap; build dibs whose pid exited are released. While the cap is lowered for
+/// into the build-slot cap, and the whole machine's load into whether another build may start;
+/// build dibs whose pid exited are released. While the cap is lowered for
 /// pressure, every slot holder but one runs at background priority, so that one always runs at full
 /// speed.
 pub(super) async fn watch_builds(daemon: Shared) -> ! {
@@ -290,15 +294,18 @@ pub(super) async fn watch_builds(daemon: Shared) -> ! {
     // True at start, so the first sample takes every slot holder out of background priority: build
     // dibs seated again after a restart may have been slowed by the previous daemon.
     let mut slowed = true;
+    let mut ticks = builds::ticks();
     loop {
         sleep(Duration::from_millis(builds::EVERY_MS)).await;
         let (path_owned, cores, sampled) = (path.clone(), daemon.lock().slots.cores, now_ms());
-        let Ok((rows, (knobs, err))) =
-            task::spawn_blocking(move || (builds::sample(), builds::knobs(&path_owned, cores)))
-                .await
+        let Ok((rows, (knobs, err), (machine, ticks_now))) = task::spawn_blocking(move || {
+            (builds::sample(), builds::knobs(&path_owned, cores), builds::machine_load(ticks))
+        })
+        .await
         else {
             continue;
         };
+        ticks = ticks_now;
         let (priorities, live, ended) = {
             let mut st = daemon.lock();
             let State { procs, slots, leases, .. } = &mut *st;
@@ -347,10 +354,11 @@ pub(super) async fn watch_builds(daemon: Shared) -> ! {
             for id in &left {
                 slots.leave(&format!("dibs:{id}"));
             }
-            let before = (slots.cap, slots.slowed);
+            let before = slots.limits();
             slots.config_error = err;
             slots.step(knobs, total);
-            let live = !trees.is_empty() || !left.is_empty() || before != (slots.cap, slots.slowed);
+            slots.step_machine(machine);
+            let live = !trees.is_empty() || !left.is_empty() || before != slots.limits();
             // Every sample while slowed: compilers start all the time, and the oldest changes as
             // builds end.
             let prioritised = |entry: &String| {

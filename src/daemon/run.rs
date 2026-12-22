@@ -236,9 +236,9 @@ async fn start_offloaded(
     daemon.changed();
     drop(stop_where(daemon, |other| start.same(other) && other.id != id).await);
     let why = if params["offload"] == "always" {
-        "--remote"
+        "--remote".to_owned()
     } else {
-        "local build slots full"
+        daemon.lock().slots.why_away()
     };
     _ = log.append(&Record {
         ts: now_ms(),

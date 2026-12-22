@@ -38,8 +38,11 @@ fn timeout_error(daemon: &Shared, id: &str, proc: &Proc) -> anyhow::Error {
     }
     if proc.awaits_slot {
         let st = daemon.lock();
+        let held = st.slots.short_of.map_or(String::new(), |what| {
+            format!("; no other starts while the machine is short of {what}")
+        });
         let why = format!(
-            "{} of {} build slots busy: {}",
+            "{} of {} build slots busy: {}{held}",
             st.slots.running.len(),
             st.slots.cap,
             slot_holders(&st).join(", ")

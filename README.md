@@ -52,7 +52,8 @@ collie is the shared layer underneath:
   release.
 - **Build slots** — only so many builds, `exec` commands and test runs at once; fewer while the slot
   holders' processes use too much CPU or memory, with every build but one slowed to background
-  priority (never below one). CI jobs on the same machine join the queue, ahead of agents.
+  priority (never below one), and one at a time while the whole machine is short of CPU or memory.
+  CI jobs on the same machine join the queue, ahead of agents.
 - **Offloading** — with no slot free, tests, lints and framework builds run on another Mac over SSH
   (see [Offloading to another Mac](#offloading-to-another-mac)), mirrored locally.
 - **History** — ended runs and their logs, kept 7 days; each target's latest run stays while its dir
@@ -238,15 +239,22 @@ applies without restarting the daemon:
 
 ```toml
 [builds]
-max = 2       # most builds at once; default: cores / 4, at least 1
-cpu = 70      # % of all cores the slot holders' processes may use before the cap drops
-memory = 50   # % of RAM
+max = 2           # most builds at once; default: cores / 4, at least 1
+cpu = 70          # % of all cores the slot holders' processes may use before the cap drops
+memory = 50       # % of RAM
+machine_cpu = 85  # % of all cores everything on the machine may use before new builds wait
 ```
 
 Over a threshold for 10 s lowers the cap by one (never below 1) and moves every build but one to
 background priority (the oldest CI job keeps full speed, else the oldest build); 30 s under 80% of
 both raises it again. `collie status --json` shows the cap, the queue and each process's CPU and
 memory, summed over its whole process tree.
+
+Load from anything else (Xcode, simulators, other apps) counts too, but only holds back new builds:
+with all cores together over `machine_cpu` for 10 s, or macOS reporting memory pressure (warning or
+critical) for 10 s, no build starts while another runs. With none running, one always starts. 30 s
+under 80% of `machine_cpu` and without memory pressure ends it. `collie status` then says
+`one at a time: the machine is short of CPU`. On Linux only the CPU half applies.
 
 | Environment variable | Effect |
 | --- | --- |
@@ -342,10 +350,11 @@ running.
 ## Offloading to another Mac
 
 A second Mac running collie (a Mac mini build box, say) can take slot work off a laptop. When the
-laptop has no free build slot and the mini does, collie copies the worktree there with rsync, starts
-the same run on the mini's daemon over an SSH-forwarded socket, and mirrors it locally: state, logs
-(paths mapped back), test results, problems and the exit. You and every agent keep using the one
-local `collie`; a process that runs there shows
+laptop has no free build slot (or is short of CPU or memory while a build runs) and the mini does,
+collie copies the worktree there with rsync, starts the same run on the mini's daemon over an
+SSH-forwarded socket, and mirrors it locally: state, logs (paths mapped back), test results,
+problems and the exit. You and every agent keep using the one local `collie`; a process that runs
+there shows
 `"remote": {"name": "macmini", "id": "<its id there>"}` in `status`. Processes already queued on the
 laptop move to the mini as soon as it frees up (`id` is null while one moves).
 
@@ -363,8 +372,9 @@ The mirror dir on the mini must be collie's alone: never your own checkouts ther
 `--delete` and deletes copies of worktrees you remove, so it marks each copy it makes
 (`.collie-copy`) and refuses to sync over or delete a git checkout or a dir it didn't make.
 
-`collie status --json` shows the mini's slots as `builds.remote` (`cap`, `running`, `queued`,
-`version`, and `error` when it takes no work: unreachable, or another commit).
+`collie status --json` shows the mini's slots as `builds.remote` (`cap`, 1 while the mini is short
+of CPU or memory, `running`, `queued`, `version`, and `error` when it takes no work: unreachable, or
+another commit).
 
 **What goes:** test targets (cargo, npm, Xcode test schemes on a simulator), Xcode framework `build`
 targets (their build output stays on the mini), and tasks and `exec --name` commands named `test`,

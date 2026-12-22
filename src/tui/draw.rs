@@ -1,5 +1,5 @@
 use super::fmt::{SEP, ago, level_style, text};
-use super::sidebar::{badge, heads, quiet_text, remote_slots};
+use super::sidebar::{badge, heads, queue_note, quiet_text};
 use super::{Act, App, ContainerTab, Focus, Input, Item, MSG_FOR, NARROW, Prompt, WIDE};
 use crate::daemon::{At as _, now_ms, who};
 use crate::eco::{Level, Source};
@@ -253,11 +253,10 @@ impl App {
                 } else if proc.at("awaits_slot") == true {
                     let builds = self.status.at("builds");
                     let busy = builds["running"].as_array().map_or(0, Vec::len);
-                    let there = remote_slots(&builds["remote"])
-                        .map_or(String::new(), |slots| format!("; {slots}"));
+                    let note = queue_note(builds);
                     info.push(
                         format!(
-                            "  queued for a build slot ({busy} of {} busy{there})",
+                            "  queued for a build slot ({busy} of {} busy{note})",
                             builds["cap"]
                         )
                         .yellow(),

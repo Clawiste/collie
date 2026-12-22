@@ -1,4 +1,4 @@
-use crate::harness::Daemon;
+use crate::harness::{Daemon, until};
 use serde_json::Value;
 use std::fs;
 use std::process::{Child, Command, Stdio};
@@ -59,6 +59,39 @@ fn builds_beyond_the_cap_queue_for_a_slot_in_arrival_order() {
         serde_json::json!([]),
         "both gave their slot back: {ended_status}"
     );
+}
+
+#[test]
+fn a_busy_machine_holds_the_second_build_and_says_so() {
+    let daemon = Daemon::new("machine-short");
+    // Any load at all is over 0%.
+    fs::write(daemon.0.join("config.toml"), "[builds]\nmax = 2\nmachine_cpu = 0\n").unwrap();
+    let status = || daemon.collie("t:p1", &["status"]).1;
+    until("the machine counts as short of CPU", || {
+        status()["builds"]["short_of"]
+            .as_str()
+            .is_some_and(|what| what.starts_with("CPU"))
+    });
+    let (ok, first) = daemon.collie("t:p1", &["exec", "--name", "a", "--", "sleep", "60"]);
+    assert!(ok, "{first}");
+    until("the first build starts anyway", || {
+        status()["builds"]["running"] == serde_json::json!([first["id"]])
+    });
+    let (b_ok, second) = daemon.collie("t:p1", &["exec", "--name", "b", "--", "true"]);
+    assert!(b_ok, "{second}");
+    let (err_ok, err) =
+        daemon.collie("t:p1", &["wait", "--until", "exited", "--timeout", "300", "b"]);
+    assert!(!err_ok, "b waits with 1 of 2 slots taken: {err}");
+    let message = err["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("1 of 2 build slots busy: a; no other starts while the machine is short"),
+        "{message}"
+    );
+    assert!(daemon.collie("t:p1", &["stop", "a"]).0);
+    let (ended_ok, ended) =
+        daemon.collie("t:p1", &["wait", "--until", "exited", "--timeout", "15000", "b"]);
+    drop(daemon);
+    assert!(ended_ok, "b is next, however busy the machine: {ended}");
 }
 
 #[test]

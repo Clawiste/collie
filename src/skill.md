@@ -225,16 +225,21 @@ shows state `queued` with `"awaits_slot": true` and starts when one frees up, in
 - The cap drops (never below 1) while the slot holders' processes use too much CPU or memory, and
   climbs back once they don't. While it's lowered, every build but one runs at background priority:
   slower, never stopped. The one at full speed is the oldest CI job, else the oldest build.
+- While the whole machine is short of CPU or memory, whatever uses it (Xcode, simulators, other
+  apps), no build starts beside a running one, even with a slot free; one always runs. The queue
+  moves on, in order, once a build ends or the machine has been calm for 30 s. The `wait` line then
+  adds `no other starts while the machine is short of CPU` (or `memory`, `CPU and memory`).
 - Don't work around a queue (running the build in your own shell, or stopping someone's build). Wait
   for it.
-- `collie status --json` shows `builds` (`cap`, `running`, `queued`, `usage`, `slowed`, `knobs`),
-  and each process's `usage` (`cpu` in percent of one core, summed over its process tree; `mem` in
-  bytes).
+- `collie status --json` shows `builds` (`cap`, `running`, `queued`, `usage`, `slowed`, `knobs`,
+  `short_of`: what the whole machine is short of, or null, and `machine`: its `cpu` in percent of
+  all cores and macOS's `memory_level`, 1 normal, 2 warning, 4 critical; null when unread), and each
+  process's `usage` (`cpu` in percent of one core, summed over its process tree; `mem` in bytes).
 - The limits are the user's, in `~/.config/collie/config.toml`; never edit it unless asked.
 
 ### On another Mac
 
-The user may have a second Mac collie hands slot work to when no slot here is free: test targets,
+The user may have a second Mac collie hands slot work to when it would queue here: test targets,
 Xcode framework builds, and tasks or `exec --name` commands named `test`, `lint`, `typecheck` (or
 `test-…`, `lint-…`, `typecheck-…`). Such a process shows
 `"remote": {"name": "<host>", "id": "<its id there>"}` (`id` null while a queued one moves there);

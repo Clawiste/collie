@@ -395,7 +395,7 @@ fn run_badge(run: &Value, now: u64) -> [Span<'static>; 2] {
 
 /// The `[remote]`'s slots from `builds.remote`, e.g. `macmini: 1 of 2 slots free`, or why it takes
 /// no work; None without a `[remote]`.
-pub(super) fn remote_slots(remote: &Value) -> Option<String> {
+fn remote_slots(remote: &Value) -> Option<String> {
     let host = remote["host"].as_str()?;
     if let Some(err) = remote["error"].as_str() {
         return Some(format!("{host}: {err}"));
@@ -411,6 +411,16 @@ pub(super) fn remote_slots(remote: &Value) -> Option<String> {
         n("cap").saturating_sub(n("running")),
         n("cap")
     ))
+}
+
+/// What else holds a build queued, from `builds`: a machine short of CPU or memory, and the
+/// `[remote]`'s slots.
+pub(super) fn queue_note(builds: &Value) -> String {
+    let short = builds["short_of"]
+        .as_str()
+        .map_or(String::new(), |what| format!(", machine short of {what}"));
+    let there = remote_slots(&builds["remote"]).map_or(String::new(), |slots| format!("; {slots}"));
+    format!("{short}{there}")
 }
 
 pub(super) fn badge(proc: &Value) -> Span<'static> {

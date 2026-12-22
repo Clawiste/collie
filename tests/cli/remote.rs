@@ -185,6 +185,36 @@ fn a_queued_process_moves_to_the_remote_once_it_frees_up() {
 }
 
 #[test]
+fn a_build_held_for_a_busy_machine_goes_to_the_remote() {
+    let (laptop, _mini) = pair("held-away");
+    let repo = work_repo(&laptop, "proj", None);
+    let run = |args: &[&str]| laptop.collie_in(&repo, args);
+    let config = laptop.0.join("config.toml");
+    let cfg = fs::read_to_string(&config).unwrap();
+    // Any load at all is over 0%.
+    fs::write(&config, cfg.replace("max = 1", "max = 2\nmachine_cpu = 0")).unwrap();
+    // A raised `max` lifts the cap only after 30 s of calm, a new daemon starts at it.
+    assert!(run(&["daemon", "stop"]).0);
+    until("A counts as short of CPU", || {
+        let builds = &status(&laptop)["builds"];
+        builds["cap"] == 2_i32
+            && builds["short_of"].as_str().is_some_and(|what| what.starts_with("CPU"))
+    });
+    assert!(run(&["exec", "--name", "hold", "--", "sleep", "60"]).0);
+    until("hold runs here", || {
+        status(&laptop)["builds"]["running"].as_array().map_or(0, Vec::len) == 1
+    });
+    let (ok, away) = run(&["exec", "--name", "test-h", "--", "true"]);
+    assert!(ok && away["remote"]["id"].is_string(), "1 of 2 slots here taken: {away}");
+    let out = lines(&laptop, away["id"].as_str().unwrap());
+    assert!(
+        out.iter()
+            .any(|line| line.starts_with("collie: runs on remote (this machine is short of CPU")),
+        "{out:?}"
+    );
+}
+
+#[test]
 fn without_the_remote_runs_stay_here_and_say_why() {
     let (laptop, mini) = pair("fallback");
     let repo = work_repo(&laptop, "proj", None);

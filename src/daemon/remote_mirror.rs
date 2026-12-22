@@ -291,7 +291,8 @@ async fn start_moved(
     name: impl Fn() -> String,
 ) -> Option<String> {
     let say = |level, line: String| emit_line(daemon, id, log, level, line);
-    say(Level::Info, format!("collie: moved to {} (local build slots full)", name()));
+    let why = daemon.lock().slots.why_away();
+    say(Level::Info, format!("collie: moved to {} ({why})", name()));
     match start_remote(daemon, id).await {
         Ok(rid) => Some(rid),
         Err(err) => {
