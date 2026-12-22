@@ -9,7 +9,8 @@ tool reads the same text. Setup (mise, the pre-commit hook) is in the README's D
   processes for a human and their coding agents, and hands out dibs on ports, simulators and
   devices.
 - This file and `ai-rules/` are about working *on* collie. How to *use* collie is `src/skill.md`
-  (printed by `collie skill`), which is product docs: don't put development rules there.
+  and its topics in `src/skill/` (printed by `collie skill [topic]`), which are product docs: don't
+  put development rules there.
 
 ## Rule Loading
 

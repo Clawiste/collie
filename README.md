@@ -60,7 +60,8 @@ collie is the shared layer underneath:
 - **A terminal UI** — targets, build progress, tests, history, problems and live logs in one pane
   (`collie tui`), standalone or inside herdr.
 - **Built for agents** — every command takes `--json` (streams are NDJSON), errors carry stable
-  codes, and `collie skill` prints a complete usage guide for an agent's context.
+  codes, and `collie skill` prints a usage guide for an agent's context, with topics it reads as
+  needed.
 
 ## Install
 
@@ -87,8 +88,9 @@ mkdir -p ~/.claude/skills/collie
 collie skill > ~/.claude/skills/collie/SKILL.md
 ```
 
-`collie skill` prints the full agent guide (Markdown with skill front matter); point any other agent
-harness at the same text.
+`collie skill` prints the everyday agent guide (Markdown with skill front matter); point any other
+agent harness at the same text. It tells the agent when to read a topic: `collie skill tests`,
+`ios`, `databases` or `problems`.
 
 ## Quick start
 

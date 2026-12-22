@@ -74,7 +74,7 @@ pub(crate) fn cmd_start(json: bool, cmd: &Cmd, started: Instant) -> Result<i32> 
         | Cmd::Wait { .. }
         | Cmd::Lease { .. }
         | Cmd::Tui
-        | Cmd::Skill => bail!("not a command that starts a process"),
+        | Cmd::Skill { .. } => bail!("not a command that starts a process"),
     };
     let reply = request(method, params)?;
     wait.map_or_else(

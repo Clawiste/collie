@@ -9,7 +9,7 @@ mod logs;
 mod tui;
 
 use anyhow::{Context as _, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use cli::{
     cmd_history, cmd_lease, cmd_logs, cmd_problems, cmd_sims, cmd_start, cmd_status, cmd_tests,
     cmd_wait, print,
@@ -290,8 +290,31 @@ enum Cmd {
     },
     /// The pane UI.
     Tui,
-    /// Print instructions for coding agents (Markdown).
-    Skill,
+    /// Print instructions for coding agents (Markdown): the everyday guide, or one topic of it.
+    Skill { topic: Option<SkillTopic> },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum SkillTopic {
+    /// Test targets, running some tests, results, commands on a simulator of their own.
+    Tests,
+    /// iOS apps, driving them, simulators and physical devices.
+    Ios,
+    /// Throwaway Postgres and Redis.
+    Databases,
+    /// Build warnings, lint and TODOs.
+    Problems,
+}
+
+impl SkillTopic {
+    const fn text(self) -> &'static str {
+        match self {
+            Self::Tests => include_str!("skill/tests.md"),
+            Self::Ios => include_str!("skill/ios.md"),
+            Self::Databases => include_str!("skill/databases.md"),
+            Self::Problems => include_str!("skill/problems.md"),
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -569,7 +592,9 @@ fn run(cli: &Cli) -> Result<i32> {
         }
         Cmd::Lease { cmd } => out(cmd_lease(cmd)?),
         Cmd::Tui => tui::run()?,
-        Cmd::Skill => print!("{}", include_str!("skill.md")),
+        Cmd::Skill { topic } => {
+            print!("{}", topic.map_or(include_str!("skill.md"), SkillTopic::text));
+        }
     }
     Ok(0)
 }

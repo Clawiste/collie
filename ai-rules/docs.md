@@ -7,7 +7,8 @@
 
 | File | Reader | Holds |
 | --- | --- | --- |
-| `src/skill.md` | agents using collie (`collie skill`) | how to drive the CLI: rules, logs, waits, dibs, tests, iOS |
+| `src/skill.md` | agents using collie (`collie skill`) | everyday use: rules, logs, waits, build slots, exec, and when to read a topic |
+| `src/skill/<topic>.md` | the same agents, when needed (`collie skill <topic>`) | tests, iOS, databases, problems |
 | `README.md` | people installing and using collie | features, install, usage, configuration, offloading |
 | `KEYS` in `tui/input.rs` | people in the pane (`?`) | every key and mouse action |
 | `--help` (clap `///` docs) | everyone, agents first | each verb and flag |
@@ -15,6 +16,8 @@
 
 - `src/skill.md` is product docs, compiled into the binary (`include_str!` in `src/main.rs`). It
   is not a place for development rules, and `ai-rules/` doesn't restate it; link instead.
+- `src/skill.md` loads whole every time an agent uses collie, so what only some tasks need goes in
+  a topic. "`src/skill.md`" in these rules means the topics too.
 - `CLAUDE.md` is a symlink to `AGENTS.md`; edit `AGENTS.md`.
 
 ## Keeping them in step

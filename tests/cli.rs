@@ -30,5 +30,7 @@ mod problems;
 mod remote;
 #[path = "cli/runs.rs"]
 mod runs;
+#[path = "cli/skill.rs"]
+mod skill;
 #[path = "cli/wait.rs"]
 mod wait;
