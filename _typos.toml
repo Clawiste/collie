@@ -1,5 +1,6 @@
 [files]
-extend-exclude = [".tmp"]
+# The narrow screens cut words off at the edge.
+extend-exclude = [".tmp", "src/tui/snapshots"]
 
 [default.extend-words]
 # Apple's Unique Device Identifier.

@@ -92,7 +92,7 @@ pub(crate) fn lines(daemon: &Daemon, target: &str) -> Vec<String> {
 }
 
 /// Polls `done` for up to 20 s: the remote is read every 5 s.
-pub(crate) fn until(what: &str, done: impl Fn() -> bool) {
+pub(crate) fn until(what: &str, mut done: impl FnMut() -> bool) {
     let t0 = Instant::now();
     while !done() {
         assert!(t0.elapsed() < Duration::from_secs(20), "timed out waiting until {what}");

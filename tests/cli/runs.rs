@@ -159,7 +159,15 @@ fn a_destination_is_asked_for_and_only_for_commands() {
         daemon.collie("t:p1", &["exec", "--physical", "no-such-device", "--", "true"]);
     assert_eq!(
         (physical_ok, code(&physical_err)),
-        (false, "not_found".into()),
+        (
+            false,
+            if cfg!(target_os = "macos") {
+                "not_found"
+            } else {
+                "no_xcode"
+            }
+            .into()
+        ),
         "{physical_err}"
     );
     let (sim_ok, sim_err) = daemon.collie_in(

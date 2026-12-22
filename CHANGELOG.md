@@ -1,0 +1,40 @@
+# Changelog
+
+Every release of collie, newest first. The CLI, the daemon and the files collie saves change
+together: restart the daemon after an upgrade.
+
+## 0.1.0 — Unreleased
+
+The first release, for macOS and Linux. The iOS features need a Mac with Xcode.
+
+- One daemon per user runs your project's processes, and everyone in the repo, people and agents,
+  sees the same ones: `collie run`, `status`, `logs`, `wait` and `stop`. A second `run` of something
+  already running names its holder instead of starting a duplicate; `--take` takes it over.
+- Targets found without configuration: Cargo binaries, examples and tests, npm, pnpm, yarn and bun
+  scripts, and Xcode schemes. `collie exec` runs any other command the same way.
+- An optional `collie.toml` adds tasks, a port per target, a prepare step that runs before a build
+  only when its inputs changed, and named run profiles (language, region, location, appearance and
+  build configuration), which iOS apps apply.
+- Dibs on ports, simulators, physical devices and throwaway Postgres and Redis containers: held by
+  one holder, queued for with `--wait`, and freed on release, or after 2 hours unless
+  renewed.
+- Logs that are cheap to read: `--mark` and `--since` cursors, levels read from the output of
+  compilers, test runners and apps, and `--grep`, `--tail` and `--level`. A code frame stays with the
+  error it belongs to.
+- `--wait` on `run` and `exec` ends with a one-line verdict and an exit code: 0 ok, 1 failed, 124
+  still running. `--build-only` builds without launching.
+- Test results per test for Cargo and Xcode, with `--only` to rerun one test, a group or the
+  failures. `collie problems` lists build errors, warnings and `TODO`s, or with `--new` only what the
+  branch added.
+- iOS apps on a simulator of your own per holder, made from a saved template or slimmed to use less
+  memory, and on physical iPhones and iPads, with a queue when someone else holds the device.
+- Build slots: a limit on how many builds run at once, lower when they use too much CPU or memory,
+  and one at a time while the whole machine is short. CI jobs on the same machine queue ahead of
+  agents. `collie status` shows each build's progress.
+- With no slot free, tests, lints and framework builds can run on another Mac over SSH, with logs,
+  results and exit shown here.
+- History of ended runs and their logs, kept for 7 days.
+- `collie tui`, a pane with the targets, tests, history, dibs, live log, report and problems, on its
+  own or as a herdr plugin. `?` lists every key.
+- `--json` on every command except `tui` and `skill`, errors with a code to branch on, and
+  `collie skill`, a guide for agents with topics they read when needed.

@@ -1,0 +1,10 @@
+---
+source: src/tui/screens.rs
+expression: terminal.backend()
+---
+" ☰   ⟳ 5 running   ShopApp [building collie-1] 42/130 files" Hidden by multi-width symbols: [(2, " ")]
+" ⟳   ■   ↗   ⚑                                              "
+"26.1 ▾  iPhone 17 ▾ default  head off  on   slim off  on  ex"
+"┌ logs  problems ✗1 ⚠2 (+2) ────────────────────── ShopApp ┐"
+"└filter   search  ─────────────────────────────────────────┘"
+"pane too short for the list  │  ↑/↓ select  r run  s  ? keys"

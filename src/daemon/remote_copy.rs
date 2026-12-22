@@ -377,9 +377,10 @@ mod tests {
             !copy.exists() && daemon.lock().procs.is_empty(),
             "the copy and its ended process go"
         );
-        assert!(
-            !derived.join("App-of-the-copy").exists() && derived.join("App-elsewhere").exists(),
-            "only what was built from the copy"
+        assert_eq!(
+            (derived.join("App-of-the-copy").exists(), derived.join("App-elsewhere").exists()),
+            (cfg!(not(target_os = "macos")), true),
+            "only what was built from the copy, and only where there is a plutil to tell"
         );
     }
 

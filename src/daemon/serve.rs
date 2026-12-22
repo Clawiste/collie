@@ -59,7 +59,7 @@ pub(super) fn background(pid: u32, on: bool) {
 // ponytail: no slowdown on Linux, where an unprivileged user can raise a nice value but never lower
 // it back.
 #[cfg(not(target_os = "macos"))]
-pub(super) fn background(_: u32, _: bool) {}
+pub(super) const fn background(_: u32, _: bool) {}
 
 /// Blocks until no daemon holds `daemon.lock`, up to 20 s: a stopped daemon answers first, then
 /// drains (simulators, containers) before it exits, and a command starting one meanwhile would lose
