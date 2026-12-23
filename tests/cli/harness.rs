@@ -117,5 +117,5 @@ pub(crate) fn work_repo(daemon: &Daemon, name: &str, fixture: Option<&str>) -> P
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .status();
     assert!(git.unwrap().success());
-    dir
+    fs::canonicalize(dir).unwrap()
 }
