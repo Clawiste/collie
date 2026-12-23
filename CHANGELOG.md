@@ -3,7 +3,7 @@
 Every release of collie, newest first. The CLI, the daemon and the files collie saves change
 together: restart the daemon after an upgrade.
 
-## 0.1.0 — Unreleased
+## 0.1.0 — 2026-12-23
 
 The first release, for macOS and Linux. The iOS features need a Mac with Xcode.
 
