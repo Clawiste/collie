@@ -27,8 +27,10 @@ macro_rules! elog {
 }
 pub(crate) use elog;
 
+mod desktop;
 mod dibs;
 mod exec;
+mod feed;
 mod herdr;
 mod history;
 mod leases;
@@ -56,8 +58,10 @@ mod stop;
 mod testkit;
 mod wait;
 
+use feed::Feed;
 use leases::Leases;
 
+pub(crate) use feed::ascii;
 #[cfg(test)]
 pub(crate) use output::group;
 pub(crate) use serve::{start, wait_gone};
@@ -298,6 +302,8 @@ struct Proc {
     pid: Option<u32>,
     holder: String,
     agent: Option<String>,
+    /// The Herdr desktop terminal it was started from.
+    terminal: Option<String>,
     leases: Vec<u64>,
     port: Option<u16>,
     simulator: Option<Sim>,
@@ -383,6 +389,7 @@ struct Daemon {
     built: u64,
     /// Woken on every `changed`, so a process queued for a build slot looks again.
     wake: Notify,
+    feed: Feed,
 }
 
 type Shared = Arc<Daemon>;
@@ -405,6 +412,7 @@ impl Daemon {
     fn changed(&self) {
         drop(self.tx.send(json!({"event": "status", "data": self.snapshot()})));
         self.wake.notify_waiters();
+        self.feed.state_changed();
     }
 
     fn log_path(&self, id: &str) -> PathBuf {
@@ -580,6 +588,7 @@ mod tests {
             logs: scratch(),
             built: 0,
             wake: Notify::default(),
+            feed: Feed::default(),
         });
         let err = newest(&daemon, Path::new("/wc"), Some(Path::new("/wc")), Some("build"), "w1:p1")
             .unwrap_err()
@@ -614,6 +623,7 @@ mod tests {
             logs: scratch(),
             built: 0,
             wake: Notify::default(),
+            feed: Feed::default(),
         });
         let newest_id = |of: &Shared| newest(of, &dir, Some(&dir), Some(&name), "w1:p1").unwrap();
         assert_eq!(

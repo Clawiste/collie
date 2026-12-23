@@ -134,6 +134,7 @@ pub(super) async fn wait(
 mod tests {
     use super::*;
     use crate::daemon::Daemon;
+    use crate::daemon::feed::Feed;
     use crate::daemon::leases::{Lease, Leases};
     use crate::daemon::testkit::*;
     use std::sync::{Arc, Mutex};
@@ -149,6 +150,7 @@ mod tests {
             logs: scratch(),
             built: 0,
             wake: Notify::default(),
+            feed: Feed::default(),
         });
         for (id, stage) in [
             ("u", Stage::Unbuilt),
@@ -177,6 +179,7 @@ mod tests {
             logs: scratch(),
             built: 0,
             wake: Notify::default(),
+            feed: Feed::default(),
         });
         for (id, state, code, signal) in [
             ("e", St::Exited, Some(0_i32), None),

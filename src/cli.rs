@@ -1,6 +1,7 @@
 use serde_json::Value;
 
 mod dibs;
+mod events;
 mod logs;
 mod results;
 mod sims;
@@ -8,6 +9,7 @@ mod start;
 mod status;
 
 pub(crate) use dibs::cmd_lease;
+pub(crate) use events::cmd_events;
 pub(crate) use logs::cmd_logs;
 pub(crate) use results::{cmd_problems, cmd_tests};
 pub(crate) use sims::cmd_sims;

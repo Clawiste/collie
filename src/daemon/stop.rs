@@ -137,6 +137,7 @@ pub(super) async fn stop_where(daemon: &Shared, pred: impl Fn(&Proc) -> bool) ->
 mod tests {
     use super::*;
     use crate::daemon::Daemon;
+    use crate::daemon::feed::Feed;
     use crate::daemon::history::read_history;
     use crate::daemon::leases::{Lease, Leases};
     use crate::daemon::testkit::*;
@@ -157,6 +158,7 @@ mod tests {
             logs: scratch(),
             built: 0,
             wake: Notify::default(),
+            feed: Feed::default(),
         });
         daemon.lock().procs.push(my_app("APP-1", vec![], &Lease::default(), true));
         drop(stop_where(&daemon, |proc| proc.id == "APP-1").await);

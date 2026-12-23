@@ -219,6 +219,7 @@ pub(super) async fn template(
 mod tests {
     use super::*;
     use crate::builds::Slots;
+    use crate::daemon::feed::Feed;
     use crate::daemon::leases::{Lease, Leases};
     use crate::daemon::sim_devices::template_for;
     use crate::daemon::sims::next_choice;
@@ -376,6 +377,7 @@ mod tests {
             logs: dir.join("logs"),
             built: 0,
             wake: Notify::default(),
+            feed: Feed::default(),
         });
         let err = save_template(&daemon, &target, "w1:p1", &HashMap::new())
             .await

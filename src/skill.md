@@ -144,6 +144,11 @@ builds and simulator runs (not cargo targets or physical devices), a code frame 
 indented `| ^`, `5| …`, a caret line) joins the record of the line above it, as under a Next.js,
 Vite (rolldown) or Vitest error.
 
+To follow everything from a program, use `collie events`: one JSON line with what changed since
+`--since <cursor>`, waiting up to `--timeout` for a change (`collie events --help` lists its keys).
+After one with `"more":true`, ask again at once with `--group 0s`, so the rest doesn't wait. It
+starts no daemon: code `unavailable` without one. For one run, use `logs --since` or `wait`.
+
 ## Wait, don't poll
 
 ```bash
@@ -199,7 +204,8 @@ Every process result (`run`, `exec`, `wait`, `status --json`) carries `since` an
 ms; `ended_at` is null while it runs), so a duration is `ended_at - since`, and `stage`, how far it
 got: `unbuilt`, `built` (its run phase started; a `build` target's build succeeded) or `launched`
 (its app launched, or it runs without a simulator or device). `stage` only moves forward, whatever
-the `state`; `wait --until built` and `--until launched` go by it.
+the `state`; `wait --until built` and `--until launched` go by it. `terminal` is the Herdr desktop
+terminal it was started from, or null.
 
 A process killed by a signal ends `crashed` with `code` null and `signal` set (e.g. 9); a timed-out
 one usually has `signal` 15 (collie's TERM; 9 if it ignored that for 3 s). A run ended by collie

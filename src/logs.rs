@@ -3,7 +3,8 @@ use crate::eco::{Level, Source};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
-use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::io;
+use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::Path;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -20,11 +21,15 @@ pub(crate) fn cursor(process: &str, offset: u64) -> String {
     format!("{process}@{offset}")
 }
 
-pub(crate) fn parse_cursor(cursor: &str) -> Result<(String, u64)> {
+pub(crate) fn names_log(id: &str) -> bool {
     // The id names a file in the logs dir: no separators, so it can't name one elsewhere.
+    !id.is_empty() && !id.contains('/')
+}
+
+pub(crate) fn parse_cursor(cursor: &str) -> Result<(String, u64)> {
     let parsed = cursor
         .rsplit_once('@')
-        .filter(|(id, _)| !id.contains('/') && !id.starts_with('.'))
+        .filter(|(id, _)| names_log(id))
         .and_then(|(id, off)| Some((id.to_owned(), off.parse().ok()?)));
     parsed.ok_or_else(|| {
         let grammar = "expected <process id>@<byte offset>, as --mark or a previous logs call \
@@ -103,6 +108,82 @@ pub(crate) fn read(path: &Path, offset: u64) -> Result<(Vec<Record>, u64)> {
     Ok((recs, offset.saturating_add(u64::try_from(complete).unwrap_or(u64::MAX))))
 }
 
+/// Records of a log read one piece at a time, each with the offset after it.
+pub(crate) struct Page {
+    pub(crate) records: Vec<(Record, u64)>,
+    /// Where the page ends, past any lines that hold no record.
+    pub(crate) end: u64,
+    /// The log goes on after it.
+    pub(crate) more: bool,
+}
+
+/// The complete records in the `max` bytes from `offset` on; a first one longer than that comes
+/// whole. None of them when there is no log yet; from the start when the log is shorter than
+/// `offset`, so not the one that offset is from.
+pub(crate) fn page(path: &Path, offset: u64, max: usize) -> Result<Page> {
+    let mut page = Page {
+        records: vec![],
+        end: offset,
+        more: false,
+    };
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(page),
+        Err(err) => return Err(err.into()),
+    };
+    let len = file.metadata()?.len();
+    if page.end > len {
+        page.end = 0;
+    }
+    let limit = page.end.saturating_add(u64::try_from(max).unwrap_or(u64::MAX));
+    _ = file.seek(SeekFrom::Start(page.end))?;
+    let mut reader = BufReader::new(file.take(len.saturating_sub(page.end)));
+    let mut line = vec![];
+    while page.end < limit {
+        line.clear();
+        let read = reader.read_until(b'\n', &mut line)?;
+        // The end, or a record still being written.
+        if line.last() != Some(&b'\n') {
+            return Ok(page);
+        }
+        page.end = page.end.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+        if let Ok(record) = serde_json::from_slice(&line) {
+            page.records.push((record, page.end));
+        }
+    }
+    page.more = page.end < len;
+    Ok(page)
+}
+
+/// Where the last `n` records of a log start; 0 when it holds fewer or doesn't exist.
+pub(crate) fn last(path: &Path, n: usize) -> Result<u64> {
+    const BLOCK: u64 = 64 * 1024;
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err.into()),
+    };
+    let mut start = file.metadata()?.len();
+    // The newline that ends the last record is one more.
+    let mut left = n.saturating_add(1);
+    let mut block = vec![];
+    while start > 0 {
+        let len = start.min(BLOCK);
+        start = start.saturating_sub(len);
+        _ = file.seek(SeekFrom::Start(start))?;
+        block.clear();
+        _ = (&mut file).take(len).read_to_end(&mut block)?;
+        for (at, _) in block.iter().enumerate().rev().filter(|(_, byte)| **byte == b'\n') {
+            left = left.saturating_sub(1);
+            if left == 0 {
+                let after = u64::try_from(at).unwrap_or(u64::MAX).saturating_add(1);
+                return Ok(start.saturating_add(after));
+            }
+        }
+    }
+    Ok(0)
+}
+
 // ponytail: reads the whole file to take the tail; seek backwards if logs grow past a few MB
 pub(crate) fn tail(path: &Path, n: usize, filter: &Filter) -> Result<(Vec<Record>, u64)> {
     let (mut recs, end) = read(path, 0)?;
@@ -163,10 +244,12 @@ mod tests {
 
     #[test]
     fn a_cursor_names_a_log_in_the_logs_dir_only() {
-        for cursor in ["../x@0", "a/b@0", ".hidden@0", "p", "p@x"] {
+        for cursor in ["../x@0", "a/b@0", "@0", "p", "p@x"] {
             let err = parse_cursor(cursor).unwrap_err();
             assert_eq!(err.downcast_ref::<Coded>().unwrap().0, "bad_request", "{cursor}");
         }
-        assert_eq!(parse_cursor("cargo test-17@42").unwrap(), ("cargo test-17".to_owned(), 42));
+        for id in ["cargo test-17", "._build.sh-1"] {
+            assert_eq!(parse_cursor(&cursor(id, 42)).unwrap(), (id.to_owned(), 42));
+        }
     }
 }

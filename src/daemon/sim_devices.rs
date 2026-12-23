@@ -171,6 +171,7 @@ pub(super) async fn drain_retirements(daemon: &Shared) {
 mod tests {
     use super::*;
     use crate::builds::Slots;
+    use crate::daemon::feed::Feed;
     use crate::daemon::leases::Leases;
     use crate::daemon::testkit::*;
     use crate::daemon::{Coded, Daemon, State};
@@ -253,6 +254,7 @@ mod tests {
             logs: scratch(),
             built: 0,
             wake: Notify::default(),
+            feed: Feed::default(),
         });
         // A template of the same kind: the default clone refuses, so the device is created instead.
         let tm = Sim {

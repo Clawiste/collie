@@ -609,6 +609,7 @@ pub(super) fn problems(daemon: &Shared, cwd: &Path, rescan: bool, only_new: bool
 mod tests {
     use super::*;
     use crate::daemon::Daemon;
+    use crate::daemon::feed::Feed;
     use crate::daemon::leases::{Lease, Leases};
     use crate::daemon::testkit::*;
     use crate::logs::LogFile;
@@ -723,6 +724,7 @@ mod tests {
             logs: logs.clone(),
             built: 0,
             wake: Notify::default(),
+            feed: Feed::default(),
         });
         let target = Target {
             name: "app".into(),
@@ -804,6 +806,7 @@ mod tests {
             logs: logs.clone(),
             built: 0,
             wake: Notify::default(),
+            feed: Feed::default(),
         });
         let target = Target {
             name: "app".into(),

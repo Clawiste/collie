@@ -15,6 +15,7 @@ use tokio::time;
 
 pub(super) fn emit(daemon: &Shared, id: &str, log: &Mutex<LogFile>, rec: Record) {
     let off = log.lock().unwrap_or_else(PoisonError::into_inner).append(&rec);
+    daemon.feed.logged();
     let mut value = match serde_json::to_value(rec) {
         Ok(value) => value,
         Err(err) => {
@@ -286,6 +287,7 @@ fn last_steps(daemon: &Shared, id: &str) -> Option<u64> {
 mod tests {
     use super::*;
     use crate::daemon::Daemon;
+    use crate::daemon::feed::Feed;
     use crate::daemon::leases::{Lease, Leases};
     use crate::daemon::problems::build_problems;
     use crate::daemon::testkit::*;
@@ -390,6 +392,7 @@ mod tests {
             logs: scratch(),
             built: 0,
             wake: Notify::default(),
+            feed: Feed::default(),
         });
         daemon.lock().procs.push(my_app("APP-1", vec![], &Lease::default(), true));
         let path = scratch().join("cut.log");

@@ -1,6 +1,7 @@
 use super::history::{HISTORY, of_worktree, read_history, records};
 use super::{At as _, Shared, coded};
 use crate::eco::{Ctx, Ecosystem, Target};
+use crate::logs;
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -131,8 +132,7 @@ pub(super) fn tests(
         serde_json::from_slice(&fs::read(daemon.logs.join(format!("{id}.tests.json"))).ok()?).ok()
     };
     if let Some(id) = params["process"].as_str() {
-        // As `logs`' `process`: an id names a file in the logs dir.
-        if id.contains('/') || id.starts_with('.') {
+        if !logs::names_log(id) {
             bail!(coded("bad_request", format!("bad process id {id:?}")));
         }
         return results(id).ok_or_else(|| coded("not_found", format!("no test results for {id}")));
@@ -168,6 +168,7 @@ mod tests {
     use super::*;
     use crate::builds::Slots;
     use crate::daemon::exec::exec;
+    use crate::daemon::feed::Feed;
     use crate::daemon::leases::{Lease, Leases};
     use crate::daemon::output::Sink;
     use crate::daemon::testkit::*;
@@ -231,6 +232,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_results_of_a_run_whose_id_starts_with_a_dot_are_read_and_ones_elsewhere_refused() {
+        let daemon = Arc::new(Daemon {
+            st: Mutex::new(state(Leases::default())),
+            tx: broadcast::channel(1).0,
+            dir: scratch(),
+            logs: scratch(),
+            built: 0,
+            wake: Notify::default(),
+            feed: Feed::default(),
+        });
+        let read = |id: &str| tests(&daemon, &json!({"process": id}), None, Path::new("/w"), None);
+        let saved = json!({"sep": "::", "tests": []});
+        fs::write(daemon.logs.join("._test.sh-1.tests.json"), saved.to_string()).unwrap();
+        assert_eq!(read("._test.sh-1").unwrap(), saved);
+        for id in ["../x", ""] {
+            let err = read(id).unwrap_err();
+            assert_eq!(err.downcast_ref::<Coded>().unwrap().0, "bad_request", "{id:?}");
+        }
+    }
+
     #[tokio::test]
     async fn a_stopped_runs_results_drop_no_tests() {
         let logs = scratch();
@@ -248,6 +270,7 @@ mod tests {
             logs: logs.clone(),
             built: 0,
             wake: Notify::default(),
+            feed: Feed::default(),
         });
         let mut log = LogFile::open(&logs.join("stopped.log")).unwrap();
         _ = log.append(&Record {
@@ -453,6 +476,7 @@ mod tests {
                 logs: scratch(),
                 built: 0,
                 wake: Notify::default(),
+                feed: Feed::default(),
             });
             let log = Mutex::new(LogFile::open(&scratch().join("toy.log")).unwrap());
             _ = exec(

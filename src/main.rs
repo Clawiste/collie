@@ -11,8 +11,8 @@ mod tui;
 use anyhow::{Context as _, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use cli::{
-    cmd_history, cmd_lease, cmd_logs, cmd_problems, cmd_sims, cmd_start, cmd_status, cmd_tests,
-    cmd_wait, print,
+    cmd_events, cmd_history, cmd_lease, cmd_logs, cmd_problems, cmd_sims, cmd_start, cmd_status,
+    cmd_tests, cmd_wait, print,
 };
 use daemon::{At as _, Coded, coded};
 #[cfg(test)]
@@ -46,6 +46,25 @@ struct Cli {
     json: bool,
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+const EVENTS_HELP: &str = "\
+Keys: `protocol`; `cursor`, for the next --since; `reset`, forget what you had; `more`, ask again
+at once with --group 0s, so the rest isn't held; `processes`, the changed ones as in `status`;
+`gone`, ids of removed ones; `leases`, `queue`, `builds`, each whole when it changed; `records`,
+log records with their `process`, `cut` when a line was too long to send whole.";
+
+/// Milliseconds in `text`, such as `500ms`, `20s` or `2m`.
+fn duration_ms(text: &str) -> Result<u64, String> {
+    let digits = text.trim_end_matches(|ch: char| ch.is_ascii_alphabetic());
+    let unit_ms = match text.get(digits.len()..) {
+        Some("ms") => 1,
+        Some("s") => 1000,
+        Some("m") => 60_000,
+        _ => return Err("expected a number with ms, s or m, such as 20s".into()),
+    };
+    let count = digits.parse::<u64>().map_err(|err| err.to_string())?;
+    Ok(count.saturating_mul(unit_ms))
 }
 
 #[derive(Subcommand)]
@@ -237,6 +256,33 @@ enum Cmd {
         #[arg(long, value_name = "N", conflicts_with_all = ["all", "mark"])]
         tail: Option<u64>,
         target: Option<String>,
+    },
+    /// What changed since a cursor, as one JSON message (at most 256 KB, ASCII): processes, dibs,
+    /// build slots and the followed logs' new records. Waits for a change. Doesn't start a daemon
+    /// (code `unavailable`).
+    #[command(after_help = EVENTS_HELP)]
+    Events {
+        /// The `cursor` of the last message. Without one, or with one from an earlier daemon, the
+        /// answer holds everything and says `reset`.
+        #[arg(long, value_name = "CURSOR")]
+        since: Option<String>,
+        /// Also follow the log of this run (an `id` from `status`), from its last 200 records on,
+        /// then from the cursor's place in it. Repeat it for more, and in every call that is to go
+        /// on following it.
+        #[arg(long, value_name = "RUN")]
+        logs: Vec<String>,
+        /// How many of its last records to begin a log with that the cursor has no place in.
+        #[arg(long, value_name = "N", default_value_t = 200)]
+        tail: u64,
+        /// Answer after this long without a change (500ms, 20s, 2m): with the cursor, and the log
+        /// records held until then.
+        #[arg(long, default_value = "20s", value_parser = duration_ms)]
+        timeout: u64,
+        /// Hold log records for this long, so a busy log comes in fewer messages; a change of
+        /// anything else, or one log with more than fits a message, takes them along at once. 0s
+        /// holds none: pass it after a message with `more`.
+        #[arg(long, default_value = "500ms", value_parser = duration_ms)]
+        group: u64,
     },
     #[command(
         about = "Ended runs, newest first, of this worktree (every worktree with --all), of \
@@ -585,6 +631,7 @@ fn run(cli: &Cli) -> Result<i32> {
                 "target": target});
             cmd_logs(cli.json, params, *follow, *mark)?;
         }
+        Cmd::Events { .. } => cmd_events(&cli.cmd)?,
         Cmd::Wait { until, timeout, targets } => {
             let deadline = timeout.and_then(|ms| started.checked_add(Duration::from_millis(ms)));
             for target in targets.iter().map(Some).chain(targets.is_empty().then_some(None)) {
@@ -656,6 +703,7 @@ pub(crate) fn send_with(
         *params.at_mut("cwd") = env::current_dir()?.to_string_lossy().into();
     }
     *params.at_mut("holder") = holder().into();
+    *params.at_mut("terminal") = env::var("HC_TERMINAL_ID").ok().into();
     let mut stream = match UnixStream::connect(daemon::socket_path()) {
         Ok(stream) => stream,
         Err(err) if !start => return Err(err.into()),
@@ -728,6 +776,16 @@ mod tests {
         assert!(stale(Some(4), 5).is_some());
         assert!(stale(Some(5), 5).is_none());
         assert!(stale(Some(6), 5).is_none(), "an older client talking to a newer daemon");
+    }
+
+    #[test]
+    fn a_duration_needs_its_unit() {
+        for (text, ms) in [("0s", 0), ("500ms", 500), ("20s", 20_000), ("2m", 120_000)] {
+            assert_eq!(duration_ms(text), Ok(ms), "{text}");
+        }
+        for text in ["", "20", "s", "-1s", "1.5s", "20h", "20 s"] {
+            assert!(duration_ms(text).is_err(), "{text}");
+        }
     }
 
     #[test]

@@ -67,6 +67,7 @@ pub(crate) fn cmd_start(json: bool, cmd: &Cmd, started: Instant) -> Result<i32> 
         | Cmd::Sims { .. }
         | Cmd::Stop { .. }
         | Cmd::Status { .. }
+        | Cmd::Events { .. }
         | Cmd::Logs { .. }
         | Cmd::History { .. }
         | Cmd::Problems { .. }

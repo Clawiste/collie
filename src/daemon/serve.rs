@@ -1,4 +1,6 @@
+use super::desktop::{address_path, watch_desktop};
 use super::dibs::expire_leases;
+use super::feed::Feed;
 use super::herdr::watch_herdr;
 use super::history::prune_soon;
 use super::leases::Leases;
@@ -252,6 +254,7 @@ async fn serve(dir: PathBuf, sock: PathBuf) -> Result<()> {
         logs: logs_dir(),
         built: build_time(),
         wake: Notify::default(),
+        feed: Feed::new(),
     });
     prune_soon(&daemon);
     drop(tokio::spawn(watch_builds(Arc::clone(&daemon))));
@@ -262,6 +265,7 @@ async fn serve(dir: PathBuf, sock: PathBuf) -> Result<()> {
     drop(tokio::spawn(watch_herdr(Arc::clone(&daemon))));
     drop(tokio::spawn(expire_leases(Arc::clone(&daemon))));
     drop(tokio::spawn(watch_remote(Arc::clone(&daemon))));
+    let desktop = tokio::spawn(watch_desktop(Arc::clone(&daemon)));
     let mut term = unix::signal(SignalKind::terminate())?;
     let (stop, mut stopped) = mpsc::channel(1);
     loop {
@@ -277,6 +281,9 @@ async fn serve(dir: PathBuf, sock: PathBuf) -> Result<()> {
     // Unlinked and closed first: a client connecting during the stop and drain would otherwise wait
     // in the backlog.
     drop(fs::remove_file(&sock));
+    desktop.abort();
+    drop(desktop.await);
+    drop(fs::remove_file(address_path(&daemon)));
     drop(listener);
     daemon.lock().stopping = true;
     drop(stop_where(&daemon, |_| true).await);

@@ -434,6 +434,7 @@ pub(super) async fn mirror(daemon: Shared, id: String, rid: Option<String>, log:
 mod tests {
     use super::*;
     use crate::daemon::Daemon;
+    use crate::daemon::feed::Feed;
     use crate::daemon::leases::{Lease, Leases};
     use crate::daemon::testkit::*;
     use std::sync::Arc;
@@ -486,6 +487,7 @@ mod tests {
             logs: scratch(),
             built: 0,
             wake: Notify::default(),
+            feed: Feed::default(),
         });
         let mut proc = my_app("m", vec![], &Lease::default(), false);
         proc.stage = Stage::Unbuilt;
@@ -518,6 +520,7 @@ mod tests {
             logs: scratch(),
             built: 0,
             wake: Notify::default(),
+            feed: Feed::default(),
         });
         daemon.lock().procs.push(my_app("m", vec![], &Lease::default(), false));
         let mut seen = None;

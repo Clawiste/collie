@@ -262,6 +262,7 @@ pub(super) async fn prune_dir(daemon: &Shared, path: &Path, derived: &Path) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::feed::Feed;
     use crate::daemon::leases::{Lease, Leases};
     use crate::daemon::testkit::*;
     use crate::daemon::{Coded, Daemon, St};
@@ -325,6 +326,7 @@ mod tests {
             logs: scratch(),
             built: 0,
             wake: Notify::default(),
+            feed: Feed::default(),
         });
         let derived = scratch();
         let refused = async |path: &Path| {
