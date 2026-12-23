@@ -6,5 +6,23 @@
       "tables": false
     }
   },
-  "globs": ["README.md", "AGENTS.md", "ai-rules/*.md", "src/skill.md", "src/skill/*.md"]
+  "overrides": [
+    {
+      // An include of AGENTS.md and a form: neither has a title of its own.
+      "filter": ["CLAUDE.md", ".github/pull_request_template.md"],
+      "config": { "MD041": false },
+      "combine": "merge"
+    }
+  ],
+  "globs": [
+    "README.md",
+    "AGENTS.md",
+    "CHANGELOG.md",
+    "CLAUDE.md",
+    "CONTRIBUTING.md",
+    "docs/*.md",
+    ".github/pull_request_template.md",
+    "src/skill.md",
+    "src/skill/*.md"
+  ]
 }

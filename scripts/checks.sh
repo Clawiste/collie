@@ -42,7 +42,9 @@ case "${1:-}" in
     check env RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features --locked
     tool cargo-deny "${deny[@]}"
     tool typos
+    tool cspell --no-progress --no-summary --dot .
     tool shellcheck "${shells[@]}"
+    tool actionlint
     tool taplo lint
     tool markdownlint-cli2
     ;;

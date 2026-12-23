@@ -34,6 +34,8 @@ mod help;
 mod input;
 mod log_view;
 mod problems;
+#[cfg(test)]
+mod screens;
 mod sidebar;
 mod state;
 mod test_tree;

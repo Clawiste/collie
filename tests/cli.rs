@@ -8,6 +8,7 @@
 // `unused_crate_dependencies` flags each one these tests don't use themselves.
 use anyhow as _;
 use clap as _;
+use insta as _;
 use ratatui_core as _;
 use ratatui_crossterm as _;
 use ratatui_widgets as _;
@@ -32,5 +33,7 @@ mod remote;
 mod runs;
 #[path = "cli/skill.rs"]
 mod skill;
+#[path = "cli/tui.rs"]
+mod tui;
 #[path = "cli/wait.rs"]
 mod wait;

@@ -1,0 +1,104 @@
+use crate::harness::{Daemon, until, work_repo};
+use pty_process::Size;
+use pty_process::blocking::{Command, Pty, open};
+use serde_json::json;
+use std::io::{Read as _, Write as _};
+use std::num::NonZero;
+use std::process::Child;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+struct Pane {
+    child: Child,
+    pty: Arc<Pty>,
+    terminal: Arc<Mutex<vt100::Parser>>,
+}
+
+impl Pane {
+    fn open(daemon: &Daemon) -> Self {
+        let (rows, cols) = (NonZero::new(34).unwrap(), NonZero::new(120).unwrap());
+        let (pty, pts) = open().unwrap();
+        pty.resize(Size::new(rows.get(), cols.get())).unwrap();
+        let mut cmd = daemon.cmd("t:p1", &["tui"]);
+        _ = cmd
+            .current_dir(work_repo(daemon, "shop", Some("node-app")))
+            .env("TERM", "xterm-256color");
+        let child = Command::from(cmd).spawn(pts).unwrap();
+        let pane = Self {
+            child,
+            pty: Arc::new(pty),
+            terminal: Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 0))),
+        };
+        let (output, screen) = (Arc::clone(&pane.pty), Arc::clone(&pane.terminal));
+        // Once the pane is gone, a read is an error on Linux and empty on macOS.
+        drop(thread::spawn(move || {
+            let mut buf = [0; 4096];
+            while let Ok(len @ 1..) = output.as_ref().read(&mut buf) {
+                screen.lock().unwrap().process(&buf[..len]);
+            }
+        }));
+        pane
+    }
+
+    fn press(&self, keys: &str) {
+        self.pty.as_ref().write_all(keys.as_bytes()).unwrap();
+    }
+
+    fn shows(&self, text: &str) {
+        let t0 = Instant::now();
+        loop {
+            let shown = self.terminal.lock().unwrap().screen().contents();
+            if shown.contains(text) {
+                return;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(20), "no {text:?} in the pane:\n{shown}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for Pane {
+    fn drop(&mut self) {
+        drop(self.child.kill());
+        drop(self.child.wait());
+    }
+}
+
+#[test]
+fn the_pane_runs_a_target_in_a_real_terminal() {
+    let daemon = Daemon::new("pane");
+    let mut pane = Pane::open(&daemon);
+    pane.shows("  dev");
+    pane.press("?");
+    pane.shows("these keys; ? or esc closes");
+    pane.press("\u{1b}");
+    pane.shows("? keys");
+
+    pane.press("jj");
+    pane.shows("\u{203a} dev");
+    pane.press("r");
+    pane.shows("listening on ");
+    pane.shows("dev [running :");
+    let (_, status) = daemon.collie("t:p2", &["status"]);
+    assert_eq!(status["processes"][0]["target"], "dev", "the scratch daemon runs it: {status}");
+    assert_eq!(status["processes"][0]["holder"], "t:p1", "for the pane's holder: {status}");
+
+    pane.press("s");
+    pane.shows("dev not running");
+
+    pane.press("q");
+    until("the terminal is restored", || {
+        !pane.terminal.lock().unwrap().screen().alternate_screen()
+    });
+    let mut exit = None;
+    until("the pane quit", || {
+        exit = pane.child.try_wait().unwrap();
+        exit.is_some()
+    });
+    assert!(exit.unwrap().success(), "q ends the pane cleanly: {exit:?}");
+
+    let (_, stopped) = daemon.collie("t:p2", &["status"]);
+    drop(daemon);
+    assert_eq!(stopped["processes"], json!([]), "s stopped the server: {stopped}");
+}

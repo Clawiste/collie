@@ -15,12 +15,15 @@ use cli::{
     cmd_wait, print,
 };
 use daemon::{At as _, Coded, coded};
+#[cfg(test)]
+use pty_process as _;
 use serde_json::{Value, json};
 use std::env;
 use std::fs;
 use std::io;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::mem;
+#[cfg(target_os = "macos")]
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::parent_id;
@@ -28,6 +31,8 @@ use std::process;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 use std::time::{Duration, Instant};
+#[cfg(test)]
+use vt100 as _;
 
 #[derive(Parser)]
 #[command(

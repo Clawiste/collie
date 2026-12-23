@@ -10,7 +10,7 @@ indent_size = 4
 insert_final_newline = true
 trim_trailing_whitespace = true
 
-[*.{md,toml,json,jsonc}]
+[*.{md,toml,json,jsonc,yml}]
 indent_size = 2
 
 # editorconfig-checker enforces these; rustfmt.toml `max_width` and .taplo.toml `column_width`
@@ -19,8 +19,10 @@ indent_size = 2
 [*.{rs,toml}]
 max_line_length = 100
 
-# markdownlint's MD013 checks Markdown at 100, with tables exempt.
+# markdownlint's MD013 checks Markdown at 100, with tables exempt, and its list rules the indent,
+# which is 3 under a numbered item.
 [*.md]
+indent_size = unset
 max_line_length = off
 
 # shfmt reads these too.
