@@ -16,7 +16,7 @@ use tokio::time::Instant;
 pub(crate) const PROTOCOL: u64 = 1;
 /// The most bytes one message takes on the wire.
 pub(super) const MESSAGE: usize = 256 * 1024;
-/// How many removals are remembered; a reader further behind starts over.
+/// How many removals are remembered; a reader further behind gets the state whole again.
 const REMOVALS: usize = 1000;
 /// How many of a log's last records a reader new to it gets, unless it asks for another number.
 const TAIL: usize = 200;
@@ -136,7 +136,7 @@ impl Feed {
 /// How much of the numbered changes a reader has.
 #[derive(Clone, Copy)]
 struct Seen {
-    /// It was complete at this one, or started over then: removals up to it don't concern it.
+    /// It was complete at this one, or was reset then: removals up to it don't concern it.
     base: u64,
     /// The last one sent to it; past `base` only between the pages of a long update.
     last: u64,
@@ -150,7 +150,7 @@ struct Tail {
 
 /// One reader's place in the feed.
 pub(super) struct Reader {
-    /// None when it must start over.
+    /// None when it needs the state whole again; `logs` keep their places.
     seen: Option<Seen>,
     /// In the order they are read: the next message starts with the first.
     logs: Vec<Tail>,
@@ -567,6 +567,27 @@ mod tests {
             let err = events(&daemon, &json!({"since": cursor})).await.unwrap_err();
             assert_eq!(err.downcast_ref::<Coded>().unwrap().0, "bad_request", "{cursor}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_cursor_of_another_daemon_resets_the_state_but_a_followed_log_goes_on() {
+        let daemon = daemon();
+        daemon.lock().procs.push(proc("a-1"));
+        log(&daemon, "a-1", ["old".to_owned()].into_iter());
+        let first = after(&daemon, &Value::Null, &["a-1"]).await;
+        assert_eq!(lines(&first), ["old"]);
+        let (_, place) = first["cursor"].as_str().unwrap().split_once('/').unwrap();
+        let earlier = json!({"cursor": format!("{}.4.4/{place}", daemon.feed.epoch - 1)});
+
+        let quiet = after(&daemon, &earlier, &["a-1"]).await;
+        assert_eq!(quiet["reset"], true);
+        assert_eq!(ids(&quiet["processes"]), ["a-1"], "the state comes again");
+        assert!(quiet["records"].is_null(), "the old record doesn't: {quiet}");
+
+        log(&daemon, "a-1", ["one".to_owned(), "two".to_owned()].into_iter());
+        let late = after(&daemon, &earlier, &["a-1"]).await;
+        assert_eq!(late["reset"], true);
+        assert_eq!(lines(&late), ["one", "two"], "from its place, not its tail of 1");
     }
 
     #[tokio::test]

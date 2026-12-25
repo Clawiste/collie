@@ -49,10 +49,11 @@ struct Cli {
 }
 
 const EVENTS_HELP: &str = "\
-Keys: `protocol`; `cursor`, for the next --since; `reset`, forget what you had; `more`, ask again
-at once with --group 0s, so the rest isn't held; `processes`, the changed ones as in `status`;
-`gone`, ids of removed ones; `leases`, `queue`, `builds`, each whole when it changed; `records`,
-log records with their `process`, `cut` when a line was too long to send whole.";
+Keys: `protocol`; `cursor`, for the next --since; `reset`, forget all you had but the logs, which
+go on from their place; `more`, ask again at once with --group 0s, so the rest isn't held;
+`processes`, the changed ones as in `status`; `gone`, ids of removed ones; `leases`, `queue`,
+`builds`, each whole when it changed; `records`, log records with their `process`, `cut` when a
+line was too long to send whole.";
 
 /// Milliseconds in `text`, such as `500ms`, `20s` or `2m`.
 fn duration_ms(text: &str) -> Result<u64, String> {
@@ -263,7 +264,8 @@ enum Cmd {
     #[command(after_help = EVENTS_HELP)]
     Events {
         /// The `cursor` of the last message. Without one, or with one from an earlier daemon, the
-        /// answer holds everything and says `reset`.
+        /// answer says `reset` and holds every process, dib and build slot; a followed log still
+        /// goes on from the cursor's place in it.
         #[arg(long, value_name = "CURSOR")]
         since: Option<String>,
         /// Also follow the log of this run (an `id` from `status`), from its last 200 records on,

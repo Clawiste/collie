@@ -36,7 +36,7 @@ Each is one line of JSON, in ASCII only (`\u017e` for `ž`), of at most 256 KB:
 | --- | --- |
 | `protocol` | the version of these messages, `1` |
 | `cursor` | where this message ends: the next `--since` |
-| `reset` | `true`: forget what you had, everything comes again |
+| `reset` | `true`: forget the processes, `leases`, `queue` and `builds` you had, they come again; keep the logs |
 | `more` | `true`: more is waiting; ask again at once, with `--group 0s` so the rest isn't held |
 | `processes` | each process that is new or changed, as in `collie status --json` |
 | `gone` | the ids of processes no longer in `status` |
@@ -44,8 +44,9 @@ Each is one line of JSON, in ASCII only (`\u017e` for `ž`), of at most 256 KB:
 | `records` | new log records, each with its `process`; `cut` when its line was too long to send |
 
 A key without news is left out. A cursor from before the daemon restarted gives `reset`, never an
-error, so a reader only ever keeps the last cursor. Over the port there is nothing to ask for: after
-`more` the next message comes by itself.
+error, so a reader only ever keeps the last cursor. Each log you still follow goes on from its place
+in that cursor: no record comes twice. Over the port there is nothing to ask for: after `more` the
+next message comes by itself.
 
 ## The port
 
