@@ -218,6 +218,7 @@ pub(super) async fn release(daemon: &Shared, params: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::feed::Feed;
     use crate::daemon::testkit::*;
     use crate::daemon::{Coded, Daemon};
     use std::sync::{Arc, Mutex};
@@ -232,6 +233,7 @@ mod tests {
             logs: scratch(),
             built: 0,
             wake: Notify::default(),
+            feed: Feed::default(),
         })
     }
 

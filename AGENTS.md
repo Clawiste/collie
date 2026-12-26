@@ -298,6 +298,12 @@ the same change.
   request is one NDJSON line, `{"id", "method", "params"}`, to which the CLI's `send_with` adds
   `cwd` and `holder`; the answer carries `result` or `error: {code, message}`. `subscribe` streams
   `{"event": …}` lines.
+- `events` (`daemon/feed.rs`) answers what changed since a cursor. `daemon/desktop.rs` sends the same
+  messages, and takes the same requests except `daemon.stop` and the streaming ones, over a TCP port
+  on 127.0.0.1, off by default. The messages are described in
+  [Following changes](docs/events.md); a changed or removed key raises `PROTOCOL` in
+  `daemon/feed.rs`, an added one doesn't. Why: the desktop app's mod is released on its own and
+  compares that number.
 - An error a caller must tell apart is `coded("<code>", msg)`, not `anyhow!`. Reuse a code before
   adding one; list them with `grep -rho 'coded("[a-z_]*"' src | sort | uniq -c`.
 - A remote takes work only from a daemon at the same commit (`COLLIE_COMMIT`; a dirty build still
@@ -309,8 +315,8 @@ the same change.
   collie versions: no aliases, old formats or old-daemon fallbacks, and no `#[serde(default)]` added
   only for files written by an older build. Picking up a new daemon is the user's restart.
 - Saved state lives in the state dir: `leases.json`, `devices.json`, `sims.json`, `history.jsonl`,
-  `prepared.json`, `stale-warned.json`, and the pane's `tui.json`. Change a shape there and in its
-  readers in the same commit.
+  `prepared.json`, `stale-warned.json`, `desktop.json`, and the pane's `tui.json`. Change a shape
+  there and in its readers in the same commit.
 - Two such reads predate this rule: `Sim.slim` and `Sim.platform` in `eco/platform.rs`.
   `platform`'s default also serves its current `skip_serializing_if = "is_ios"`, so it isn't purely
   back-compat. Don't add more.

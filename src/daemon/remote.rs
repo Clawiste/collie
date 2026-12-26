@@ -84,7 +84,7 @@ fn forward_env(
         "TERM_SESSION_ID",
         "COLLIE_STATE_DIR",
     ];
-    const DROP_PREFIXED: [&str; 4] = ["SSH_", "XPC_", "__CF", "HERDR_"];
+    const DROP_PREFIXED: [&str; 5] = ["SSH_", "XPC_", "__CF", "HERDR_", "HC_"];
     let here = |list: &str| {
         list.split(':').map(Path::new).any(|path| {
             !home.as_os_str().is_empty()
@@ -121,6 +121,8 @@ fn forward_request(
     let mut forwarded = params.clone();
     *forwarded.at_mut("holder") = format!("{holder}@{}", hostname()).into();
     *forwarded.at_mut("env") = json!(forward_env(&env, home, prefixes));
+    // It names a terminal of this machine.
+    *forwarded.at_mut("terminal") = Value::Null;
     *forwarded.at_mut("offload") = "never".into();
     for key in ["device", "runtime", "slim"].into_iter().filter(|_| choice.is_object()) {
         if forwarded.at(key).is_null() {
@@ -453,6 +455,7 @@ pub(super) async fn start_remote(daemon: &Shared, id: &str) -> Result<String> {
 mod tests {
     use super::*;
     use crate::daemon::Daemon;
+    use crate::daemon::feed::Feed;
     use crate::daemon::leases::{Lease, Leases};
     use crate::daemon::slots::Slot;
     use crate::daemon::testkit::*;
@@ -607,6 +610,7 @@ mod tests {
             ("HOME", "/Users/jan"),
             ("SSH_AUTH_SOCK", "/tmp/s"),
             ("HERDR_PANE_ID", "w1:p1"),
+            ("HC_TERMINAL_ID", "t7"),
             ("__CF_USER_TEXT_ENCODING", "0x1F5"),
             ("XPC_FLAGS", "0x0"),
             ("COLLIE_STATE_DIR", "/s"),
@@ -634,7 +638,7 @@ mod tests {
     fn a_forwarded_request_is_held_by_holder_at_this_host_and_carries_the_simulator_choice() {
         let params = json!({
             "name": "test-x", "args": ["pwd"], "env": {"PATH": "/usr/bin", "K": "v"},
-            "holder": "t:p1", "cwd": "/w", "offload": null
+            "holder": "t:p1", "cwd": "/w", "offload": null, "terminal": "t7"
         });
         let req = forward_request(
             &target("exec", "test-x", "task"),
@@ -651,6 +655,7 @@ mod tests {
             (&json!(format!("t:p1@{}", hostname())), &json!("never"), &json!({"K": "v"})),
             "{req}"
         );
+        assert_eq!(forwarded["terminal"], Value::Null, "t7 is a terminal of this machine");
         assert_eq!(
             (&forwarded["device"], &forwarded["runtime"]),
             (&Value::Null, &Value::Null),
@@ -690,6 +695,7 @@ mod tests {
             logs: scratch(),
             built: 0,
             wake: Notify::default(),
+            feed: Feed::default(),
         });
         daemon.lock().slots.running = vec!["busy".into()];
         let queue = |id: &'static str| {

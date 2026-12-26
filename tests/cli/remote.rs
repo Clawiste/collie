@@ -23,8 +23,10 @@ fn pair(name: &str) -> (Daemon, Daemon) {
     let laptop = Daemon::new(&format!("{name}-a"));
     let mini = Daemon::beside(&format!("{name}-b"));
     fs::write(mini.0.join("config.toml"), "[builds]\nmax = 1\n").unwrap();
-    let (sock, work, mirror) =
-        (mini.0.join("collie.sock"), laptop.0.join("work"), mini.0.join("mirror"));
+    let sock = mini.0.join("collie.sock");
+    // A daemon sees real paths; the socket keeps the short link a deep checkout needs.
+    let work = fs::canonicalize(&laptop.0).unwrap().join("work");
+    let mirror = fs::canonicalize(&mini.0).unwrap().join("mirror");
     let cfg = format!(
         "[builds]\nmax = 1\n\n\
         [remote]\nsocket = {sock:?}\n\n\
@@ -67,9 +69,10 @@ fn a_run_without_a_slot_here_runs_on_the_remote_and_reports_back() {
         "{ended}"
     );
     let there = &mini.collie("t:p0", &["history", "--all", "test-x"]).1["runs"][0];
+    let copy = fs::canonicalize(mini.0.join("mirror/proj")).unwrap();
     assert_eq!(
         (&there["id"], &there["dir"]),
-        (&rid.as_str().into(), &mini.0.join("mirror/proj").to_str().unwrap().into()),
+        (&rid.as_str().into(), &copy.to_str().unwrap().into()),
         "{there}"
     );
     assert!(

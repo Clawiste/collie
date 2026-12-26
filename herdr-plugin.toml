@@ -1,6 +1,6 @@
 id = "collie"
 name = "Collie"
-version = "0.1.0"
+version = "0.2.0"
 description = """\
   Project cockpit for you and your agents: run, watch logs, test and stop, and call dibs on \
   ports, simulators and devices."""

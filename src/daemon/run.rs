@@ -183,6 +183,7 @@ async fn base_proc(start: &Start<'_>, since: u64, forward: Option<Value>) -> Pro
         pid: None,
         holder: start.holder.into(),
         agent: start.agent.clone(),
+        terminal: start.params["terminal"].as_str().map(String::from),
         leases: vec![],
         port: None,
         simulator: None,
@@ -246,6 +247,7 @@ async fn start_offloaded(
         level: Level::Info,
         line: format!("collie: runs on {rname} ({why})"),
     });
+    daemon.feed.logged();
     match start_remote(daemon, id).await {
         Ok(rid) => {
             let proc_json = daemon.lock().procs.iter().find(|pr| pr.id == id).map(|pr| json!(pr));
@@ -437,6 +439,7 @@ async fn new_run_sim(
             line,
         });
     }
+    daemon.feed.logged();
     if let Err(err) = slimmed {
         _ = log.append(&Record {
             ts: now_ms(),
@@ -444,6 +447,7 @@ async fn new_run_sim(
             level: Level::Error,
             line: format!("collie: {err:#}"),
         });
+        daemon.feed.logged();
         // Possibly half slimmed: retired now, never carried as stock.
         drop(daemon.lock().leases.release(lease.id, now_ms()));
         daemon.changed();
@@ -549,6 +553,7 @@ fn open_log(
             line,
         });
     }
+    daemon.feed.logged();
     Ok(log)
 }
 
@@ -707,7 +712,35 @@ pub(super) async fn run_exec(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::Coded;
+    use crate::daemon::feed::{Feed, Reader};
+    use crate::daemon::leases::Leases;
+    use crate::daemon::testkit::*;
+    use crate::daemon::{Coded, Daemon};
+    use std::time::Duration;
+    use tokio::sync::{Notify, broadcast};
+    use tokio::time;
+
+    #[tokio::test]
+    async fn a_reader_already_following_a_run_gets_the_reason_it_fell_back_here() {
+        let daemon = Arc::new(Daemon {
+            st: Mutex::new(state(Leases::default())),
+            tx: broadcast::channel(16).0,
+            dir: scratch(),
+            logs: scratch(),
+            built: 0,
+            wake: Notify::default(),
+            feed: Feed::new(),
+        });
+        let hello = json!({"logs": ["test-1"], "log_group_ms": 0_i32});
+        let mut reader = Reader::open(&daemon, &hello).unwrap();
+        assert_eq!(reader.next(&daemon).await["reset"], true);
+        let why = "collie: couldn't run on mini: no Xcode; runs here";
+        drop(open_log(&daemon, "test-1", None, Some(why.into())).unwrap());
+        let message = time::timeout(Duration::from_secs(10), reader.next(&daemon))
+            .await
+            .expect("the line wakes the reader");
+        assert_eq!(message["records"][0]["line"], why, "{message}");
+    }
 
     #[test]
     fn udid_fills_the_destination_args_and_needs_a_lease() {

@@ -54,6 +54,14 @@ critical) for 10 s, no build starts while another runs. With none running, one a
 under 80% of `machine_cpu` and without memory pressure ends it. `collie status` then says
 `one at a time: the machine is short of CPU`. On Linux only the CPU half applies.
 
+A port on this machine, for the Herdr desktop app, is off unless the same file has this
+(see [Following changes](events.md)):
+
+```toml
+[desktop]
+enabled = true
+```
+
 | Environment variable | Effect |
 | --- | --- |
 | `COLLIE_HOLDER` | Who you are to collie, when you want separate ownership within one session |

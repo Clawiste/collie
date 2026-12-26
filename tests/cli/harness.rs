@@ -54,6 +54,7 @@ impl Daemon {
             .env("COLLIE_STATE_DIR", &self.0)
             .env("HERDR_SOCKET_PATH", self.0.join("no-herdr.sock"))
             .env("HERDR_PANE_ID", holder)
+            .env_remove("HC_TERMINAL_ID")
             // Inside a GitHub Actions job, it would stop the client starting a daemon.
             .env_remove("RUNNER_TRACKING_ID");
         cmd
@@ -116,5 +117,5 @@ pub(crate) fn work_repo(daemon: &Daemon, name: &str, fixture: Option<&str>) -> P
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .status();
     assert!(git.unwrap().success());
-    dir
+    fs::canonicalize(dir).unwrap()
 }

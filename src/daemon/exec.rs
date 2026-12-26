@@ -281,6 +281,7 @@ mod tests {
     use super::*;
     use crate::builds::Slots;
     use crate::daemon::Daemon;
+    use crate::daemon::feed::Feed;
     use crate::daemon::leases::{Ask, Lease, Leases};
     use crate::daemon::stop::stop_where;
     use crate::daemon::testkit::*;
@@ -339,6 +340,7 @@ mod tests {
             logs: scratch(),
             built: 0,
             wake: Notify::default(),
+            feed: Feed::default(),
         });
         finish(&daemon, "T-1", Some(ExitStatus::from_raw(65 << 8)));
         finish(&daemon, "T-2", Some(ExitStatus::from_raw(15)));
@@ -368,6 +370,7 @@ mod tests {
             logs: scratch(),
             built: 0,
             wake: Notify::default(),
+            feed: Feed::default(),
         });
         finish(&daemon, "APP-2", Some(ExitStatus::from_raw(15)));
         let locked = daemon.lock();
@@ -411,6 +414,7 @@ mod tests {
             logs: scratch(),
             built: 0,
             wake: Notify::default(),
+            feed: Feed::default(),
         });
         finish(&daemon, "APP-1", Some(ExitStatus::from_raw(1 << 8)));
         assert_eq!(
@@ -448,6 +452,7 @@ mod tests {
             logs: scratch(),
             built: 0,
             wake: Notify::default(),
+            feed: Feed::default(),
         });
         let tmp = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
         fs::create_dir_all(&tmp).unwrap();
@@ -502,6 +507,7 @@ mod tests {
             logs: scratch(),
             built: 0,
             wake: Notify::default(),
+            feed: Feed::default(),
         });
         let tmp = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
         fs::create_dir_all(&tmp).unwrap();
@@ -589,6 +595,7 @@ mod tests {
             logs: scratch(),
             built: 0,
             wake: Notify::default(),
+            feed: Feed::default(),
         });
         let log = Mutex::new(LogFile::open(&scratch().join("stopped.log")).unwrap());
         // Its leader dies on TERM; the rest of its group ignores it for 1 s, away from the pipes.

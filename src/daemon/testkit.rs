@@ -94,6 +94,7 @@ pub(super) fn my_app(id: &str, leases: Vec<u64>, sim: &Lease, launched: bool) ->
         pid: None,
         holder: "w1:p1".into(),
         agent: None,
+        terminal: None,
         leases,
         port: None,
         simulator: sim.simulator.clone(),

@@ -59,6 +59,14 @@ impl Knobs {
 struct File {
     builds: Option<Partial>,
     remote: Option<Remote>,
+    desktop: Option<Desktop>,
+}
+
+/// The `[desktop]` table: whether the daemon listens for the Herdr desktop app.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Desktop {
+    enabled: bool,
 }
 
 /// The `[remote]` table: another Mac's daemon that takes slot work when this one has no free slot.
@@ -86,6 +94,18 @@ impl Remote {
 /// (`knobs` reports that as `config_error`).
 pub(crate) fn remote(path: &Path) -> Option<Remote> {
     toml::from_str::<File>(&fs::read_to_string(path).ok()?).ok()?.remote
+}
+
+/// Whether the config at `path` turns the port for the Herdr desktop app on; None when the file
+/// can't be read or doesn't parse (`knobs` reports that as `config_error`).
+pub(crate) fn desktop(path: &Path) -> Option<bool> {
+    match fs::read_to_string(path) {
+        Ok(text) => {
+            let file = toml::from_str::<File>(&text).ok()?;
+            Some(file.desktop.is_some_and(|table| table.enabled))
+        }
+        Err(err) => (err.kind() == io::ErrorKind::NotFound).then_some(false),
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -814,6 +834,25 @@ mod tests {
         slots.enqueue("b".into(), false);
         slots.put_back("a".into());
         assert_eq!(slots.queued, ["ci", "a", "b"]);
+    }
+
+    #[test]
+    fn the_desktop_port_is_off_unless_the_config_turns_it_on() {
+        let dir = env::temp_dir().join(format!("collie-desktop-{}", process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        assert_eq!(desktop(&path), Some(false), "no config");
+        for (text, on) in [
+            ("[builds]\nmax = 1\n", Some(false)),
+            ("[desktop]\nenabled = false\n", Some(false)),
+            ("[desktop]\nenabled = true\n", Some(true)),
+            ("[desktop]\nenable = true\n", None),
+            ("[desktop", None),
+        ] {
+            fs::write(&path, text).unwrap();
+            assert_eq!(desktop(&path), on, "{text}");
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

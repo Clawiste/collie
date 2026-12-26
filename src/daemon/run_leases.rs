@@ -188,6 +188,7 @@ mod tests {
     use super::*;
     use crate::builds::Slots;
     use crate::daemon::exec::finish;
+    use crate::daemon::feed::Feed;
     use crate::daemon::leases::Leases;
     use crate::daemon::stop::stop_where;
     use crate::daemon::testkit::*;
@@ -314,6 +315,7 @@ mod tests {
             logs: scratch(),
             built: 0,
             wake: Notify::default(),
+            feed: Feed::default(),
         });
         finish(&daemon, "APP-1", Some(ExitStatus::from_raw(1 << 8)));
         finish(&daemon, "APP-2", Some(ExitStatus::from_raw(0)));
@@ -530,6 +532,7 @@ mod tests {
             logs: scratch(),
             built: 0,
             wake: Notify::default(),
+            feed: Feed::default(),
         });
         finish(&daemon, "a-1", None); // its build failed
         assert_eq!(
@@ -597,6 +600,7 @@ mod tests {
             logs: scratch(),
             built: 0,
             wake: Notify::default(),
+            feed: Feed::default(),
         });
         finish(&daemon, "a-1", None); // its build failed
         drop(stop_where(&daemon, |proc| proc.id == "b-1").await);

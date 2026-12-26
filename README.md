@@ -31,6 +31,7 @@ collie logs --since "$cursor" --level warn      # only what happened since, only
 - [Offloading to another Mac](docs/offloading.md)
 - [herdr plugin](docs/herdr-plugin.md)
 - [How it works](docs/how-it-works.md)
+- [Following changes](docs/events.md)
 - [Changelog](CHANGELOG.md)
 - [Contributing and testing](CONTRIBUTING.md)
 - [License](#license)

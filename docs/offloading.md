@@ -53,7 +53,8 @@ offload = true
 - Its daemon as a LaunchAgent (see [CI on the same machine](ci.md)), started through a login shell so
   the runs get your `PATH` and toolchain:
   `<array><string>/bin/zsh</string><string>-lc</string><string>exec ~/.local/bin/collie daemon --foreground</string></array>`.
-  The laptop sends only the env that isn't machine-specific.
+  The laptop sends only the env that isn't machine-specific: no `HERDR_*`, `HC_*` or `SSH_*`
+  variables, for example.
 - The laptop's daemon runs `ssh` itself, often without an ssh agent (a LaunchAgent has no
   `SSH_AUTH_SOCK`): the key must load from `~/.ssh/config` (`IdentityFile`, `UseKeychain yes`),
   since it runs with `BatchMode`. Tailscale SSH may not forward Unix sockets; plain sshd over

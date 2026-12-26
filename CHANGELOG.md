@@ -3,6 +3,20 @@
 Every release of collie, newest first. The CLI, the daemon and the files collie saves change
 together: restart the daemon after an upgrade.
 
+## 0.2.0 — 2026-12-26
+
+- `collie events` prints what changed since a cursor, processes, dibs, build slots and log records,
+  and waits for a change when there is none, so a program can follow collie without polling
+  (see [Following changes](docs/events.md)).
+- The same messages over a port on this machine, for the Herdr desktop app. It is off until
+  `[desktop] enabled = true` in `~/.config/collie/config.toml`.
+- `run`, `exec` and `status --json` show the Herdr desktop terminal a process was started from, as
+  `terminal`.
+- `HC_*` environment variables no longer go to the other Mac with an offloaded run: they name things
+  of this one, such as its Herdr desktop terminals.
+- A run whose id starts with a dot, as `collie exec -- ./build.sh` gives it, works with
+  `collie logs --since`, `collie logs --run` and `collie tests --run`.
+
 ## 0.1.0 — 2026-12-23
 
 The first release, for macOS and Linux. The iOS features need a Mac with Xcode.

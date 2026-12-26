@@ -220,8 +220,7 @@ pub(super) fn read_logs(
     }
     let mut ended = None;
     let id = match params["process"].as_str() {
-        // An id names a file in the logs dir: no separators, so it can't name one elsewhere.
-        Some(id) if id.contains('/') || id.starts_with('.') => {
+        Some(id) if !logs::names_log(id) => {
             bail!(coded("bad_request", format!("bad process id {id:?}")))
         }
         Some(id) if !daemon.log_path(id).exists() => {
@@ -399,7 +398,33 @@ pub(super) fn history(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::feed::Feed;
+    use crate::daemon::leases::Leases;
     use crate::daemon::testkit::*;
+    use crate::daemon::{Coded, Daemon};
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    #[test]
+    fn the_log_of_a_run_whose_id_starts_with_a_dot_is_read_and_one_elsewhere_refused() {
+        let daemon = Arc::new(Daemon {
+            st: Mutex::new(state(Leases::default())),
+            tx: broadcast::channel(1).0,
+            dir: scratch(),
+            logs: scratch(),
+            built: 0,
+            wake: Notify::default(),
+            feed: Feed::default(),
+        });
+        let read =
+            |id: &str| read_logs(&daemon, &json!({"process": id}), Path::new("/w"), None, "t:p1");
+        fs::write(daemon.log_path("._build.sh-1"), "").unwrap();
+        assert_eq!(read("._build.sh-1").unwrap()["cursor"], "._build.sh-1@0");
+        for id in ["../x", ""] {
+            let err = read(id).unwrap_err();
+            assert_eq!(err.downcast_ref::<Coded>().unwrap().0, "bad_request", "{id:?}");
+        }
+    }
 
     #[test]
     fn prune_drops_old_logs_but_spares_live_and_newest_runs() {

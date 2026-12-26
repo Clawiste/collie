@@ -1,4 +1,5 @@
 use super::dibs::{acquire, release};
+use super::feed::events;
 use super::history::{follow, history, read_logs};
 use super::problems::problems;
 use super::remote_copy::prune_dir;
@@ -8,7 +9,9 @@ use super::sim_templates::template;
 use super::sims::{set_sim, sims, targets};
 use super::stop::stop_where;
 use super::wait::wait;
-use super::{At as _, Coded, Shared, VERSION, coded, home, newest, now_ms, select, toplevel};
+use super::{
+    At as _, Coded, Daemon, Shared, VERSION, coded, home, newest, now_ms, select, toplevel,
+};
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -39,7 +42,7 @@ async fn subscribe(daemon: &Shared, w: &mut OwnedWriteHalf) -> Result<Value> {
     }
 }
 
-async fn call(daemon: &Shared, method: &str, params: &Value) -> Result<Value> {
+pub(super) async fn call(daemon: &Shared, method: &str, params: &Value) -> Result<Value> {
     let holder = params["holder"].as_str().unwrap_or_default();
     let cwd = PathBuf::from(params["cwd"].as_str().unwrap_or_default());
     let target = params["target"].as_str();
@@ -82,6 +85,7 @@ async fn call(daemon: &Shared, method: &str, params: &Value) -> Result<Value> {
             Ok(json!({"stopped": stopped}))
         }
         "status" => Ok(daemon.snapshot()),
+        "events" => events(daemon, params).await,
         "logs" => read_logs(daemon, params, &cwd, here.as_deref(), holder),
         "problems" => {
             let (owned, dir, rescan, new) =
@@ -134,6 +138,25 @@ async fn call(daemon: &Shared, method: &str, params: &Value) -> Result<Value> {
     }
 }
 
+/// The frame that answers request `id`. `built` lets a client tell it talks to an older daemon than
+/// itself; `version`, another daemon that it runs another commit.
+pub(super) fn answer(daemon: &Daemon, id: &Value, res: Result<Value>) -> Value {
+    match res {
+        Ok(result) => {
+            json!({"id": id, "result": result, "built": daemon.built, "version": VERSION})
+        }
+        Err(err) => {
+            let code = err.downcast_ref::<Coded>().map_or("error", |coded| &coded.0);
+            json!({
+                "id": id,
+                "error": {"code": code, "message": format!("{err:#}")},
+                "built": daemon.built,
+                "version": VERSION
+            })
+        }
+    }
+}
+
 pub(super) async fn conn(daemon: Shared, stream: UnixStream, stop: mpsc::Sender<()>) {
     let (reader, mut w) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
@@ -150,23 +173,7 @@ pub(super) async fn conn(daemon: Shared, stream: UnixStream, stop: mpsc::Sender<
             }
             _ => call(&daemon, method, params).await,
         };
-        // `built` lets a client tell it talks to an older daemon than itself; `version`, another
-        // daemon that it runs another commit.
-        let frame = match res {
-            Ok(result) => {
-                json!({"id": id, "result": result, "built": daemon.built, "version": VERSION})
-            }
-            Err(err) => {
-                let code = err.downcast_ref::<Coded>().map_or("error", |coded| &coded.0);
-                json!({
-                    "id": id,
-                    "error": {"code": code, "message": format!("{err:#}")},
-                    "built": daemon.built,
-                    "version": VERSION
-                })
-            }
-        };
-        if send(&mut w, &frame).await.is_err() {
+        if send(&mut w, &answer(&daemon, id, res)).await.is_err() {
             return;
         }
         if method == "daemon.stop" {
@@ -180,9 +187,10 @@ pub(super) async fn conn(daemon: Shared, stream: UnixStream, stop: mpsc::Sender<
 mod tests {
     use super::*;
     use crate::builds::Slots;
+    use crate::daemon::State;
+    use crate::daemon::feed::Feed;
     use crate::daemon::leases::Leases;
     use crate::daemon::testkit::*;
-    use crate::daemon::{Daemon, State};
     use std::collections::HashSet;
     use std::fs;
     use std::sync::Mutex;
@@ -205,6 +213,7 @@ mod tests {
             logs: logs.clone(),
             built: 0,
             wake: Notify::default(),
+            feed: Feed::default(),
         });
         let run = |id: &str, kind: &str, since: u64| {
             json!({"id": id, "target": "cargo test", "kind": kind, "dir": "/w", "since": since})

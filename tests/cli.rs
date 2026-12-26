@@ -19,6 +19,8 @@ use toml as _;
 
 #[path = "cli/dibs.rs"]
 mod dibs;
+#[path = "cli/events.rs"]
+mod events;
 #[path = "cli/harness.rs"]
 mod harness;
 #[path = "cli/history.rs"]
