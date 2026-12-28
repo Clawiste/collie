@@ -96,67 +96,12 @@ impl App {
         self.runtimes.as_ref()?.iter().find(|runtime| &runtime["id"] == id)
     }
 
-    /// Devices of the chosen runtime whose name contains the typed text, in simctl's order.
-    pub(super) fn matches(&self) -> Vec<Value> {
-        let Some((_, cur)) = self.sim_choice() else {
-            return vec![];
-        };
-        let needle = self.device.to_lowercase();
-        let devices = self
-            .runtime(cur.at("runtime"))
-            .and_then(|runtime| runtime["devices"].as_array())
-            .cloned()
-            .unwrap_or_default();
-        devices
-            .into_iter()
-            .filter(|device| text(&device["name"]).to_lowercase().contains(&needle))
-            .collect()
-    }
-
-    /// The open list's row labels, and the row holding the current value.
-    pub(super) fn list(&self) -> (Vec<String>, Option<usize>) {
-        let Some((_, cur)) = self.sim_choice() else {
-            return (vec![], None);
-        };
-        let row = |device: &Value| (text(&device["name"]).to_owned(), device["id"].clone());
-        let ((labels, ids), now): ((Vec<_>, Vec<_>), _) = match self.input {
-            Some(Input::Runtime) => {
-                let mut rows: (Vec<_>, Vec<_>) = self.runtimes.iter().flatten().map(row).unzip();
-                for device in &self.physical {
-                    rows.0.push(format!(
-                        "{}{SEP}{}{SEP}{}",
-                        text(&device["name"]),
-                        text(&device["os"]),
-                        text(&device["state"])
-                    ));
-                    rows.1.push(device["udid"].clone());
-                }
-                (
-                    rows,
-                    if cur.at("physical").is_object() {
-                        cur.at("physical").at("udid")
-                    } else {
-                        cur.at("runtime")
-                    },
-                )
-            }
-            Some(Input::Device) => (self.matches().iter().map(row).unzip(), cur.at("device")),
-            _ => return (vec![], None),
-        };
-        let at = ids.iter().position(|id| id == now);
-        (labels, at)
-    }
-
     /// The physical device on row `i` of the open destination list, if that row is one.
     pub(super) fn physical_row(&self, i: usize) -> Option<&Value> {
         let rts = self.runtimes.as_ref().map_or(0, Vec::len);
         self.physical
             .get(i.checked_sub(rts)?)
             .filter(|_| self.input == Some(Input::Runtime))
-    }
-
-    pub(super) const fn list_open(&self) -> bool {
-        matches!(self.input, Some(Input::Runtime | Input::Device))
     }
 
     /// Stores the choice in the daemon; it applies to the next run.
@@ -212,7 +157,7 @@ impl App {
             .collect();
         self.rebuild_running();
         self.rebuild_runs();
-        if self.pinned().is_none() {
+        if self.picked().is_none() {
             self.run = None;
         }
         if let Some(i) =
@@ -290,7 +235,7 @@ impl App {
 
     /// The process picked in the running block or the history, while one is. Looked up in `status`
     /// too, so it stays shown when it ends.
-    pub(super) fn pinned(&self) -> Option<&Value> {
+    pub(super) fn picked(&self) -> Option<&Value> {
         let id = self.run.as_ref()?;
         self.status
             .at("processes")
@@ -301,9 +246,9 @@ impl App {
             .find(|run| text(&run["id"]) == id)
     }
 
-    /// The process on the right: the pinned one, else the selected target's latest.
+    /// The process on the right: the picked one, else the selected target's latest.
     pub(super) fn shown(&self) -> Option<&Value> {
-        self.pinned().or_else(|| {
+        self.picked().or_else(|| {
             let i = self.selected()?;
             self.proc_of(i)
         })
@@ -314,7 +259,7 @@ impl App {
         self.shown().is_some_and(|proc| proc["kind"] == "exec")
     }
 
-    /// Pins process `id` and, given a `cursor`, loads its log from there, that record on top: the
+    /// Picks process `id` and, given a `cursor`, loads its log from there, that record on top: the
     /// view holds only the last records. Err when the log is gone (pruned).
     pub(super) fn show_record(&mut self, id: String, cursor: Option<&str>) -> Result<()> {
         if self.proc_id.as_ref() != Some(&id) {
@@ -389,10 +334,10 @@ impl App {
         }
     }
 
-    /// The pinned run, as an item (this worktree's target when it is one's), so actions apply to
+    /// The picked run, as an item (this worktree's target when it is one's), so actions apply to
     /// it; else the selected target.
     pub(super) fn current(&self) -> Option<Item> {
-        let Some(run) = self.pinned() else {
+        let Some(run) = self.picked() else {
             return self.selected().cloned();
         };
         let it = Item {
@@ -806,16 +751,16 @@ mod tests {
             app.runs.iter().map(|run| text(&run["id"])).collect::<Vec<_>>(),
             ["6", "5", "0"]
         );
-        // A pinned process that ends stays pinned, found in `status`; then in `history` once a
+        // A picked process that ends stays picked, found in `status`; then in `history` once a
         // rerun drops it from `status`.
         app.run = Some("6".into());
-        assert_eq!(app.pinned().map(|run| text(&run["id"])), Some("6"));
+        assert_eq!(app.picked().map(|run| text(&run["id"])), Some("6"));
         let six = app.status["processes"][5].clone();
         drop(app.status["processes"].as_array_mut().unwrap().pop());
         app.history.push(six);
         app.rebuild_items();
-        assert_eq!(app.pinned().map(|run| text(&run["id"])), Some("6"));
-        // Found nowhere: unpinned, so the view falls back to the selected target.
+        assert_eq!(app.picked().map(|run| text(&run["id"])), Some("6"));
+        // Found nowhere: no longer picked, so the view falls back to the selected target.
         drop(app.history.pop());
         app.rebuild_items();
         assert_eq!(app.run, None);

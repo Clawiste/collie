@@ -6,9 +6,7 @@ use crate::eco::{Level, Source};
 use ratatui_core::layout::{Constraint, Layout, Rect};
 use ratatui_core::style::{Style, Stylize as _};
 use ratatui_core::terminal::Frame;
-use ratatui_core::text::{Line, Span};
-use ratatui_widgets::block::Block;
-use ratatui_widgets::clear::Clear;
+use ratatui_core::text::Span;
 use serde_json::Value;
 use std::sync::PoisonError;
 use std::time::Instant;
@@ -111,88 +109,6 @@ impl App {
         self.draw_help(frame, bottom.y);
     }
 
-    /// The open runtime or device list, as a popup under its field that ends above `bottom_y`.
-    /// Drawn last: the full-frame Cancel hit it pushes, then its rows, win every click while it's
-    /// open.
-    fn draw_list(&mut self, frame: &mut Frame<'_>, bottom_y: u16) {
-        let Some(input) = self.input.filter(|_| self.list_open()) else {
-            return;
-        };
-        if self.sim_choice().is_none() {
-            self.input = None;
-            return;
-        }
-        let anchor = self
-            .hits
-            .iter()
-            .find(|(_, act)| matches!(act, Act::Edit(i) if *i == input))
-            .map(|(rect, _)| *rect);
-        let (labels, now) = self.list();
-        let n = labels.len();
-        self.pick = self.pick.min(n.saturating_sub(1));
-        let title = match input {
-            Input::Device => {
-                format!(
-                    " {}\u{258f} {}/{n} ",
-                    self.device,
-                    if n == 0 { 0 } else { self.pick.saturating_add(1) }
-                )
-            }
-            Input::Filter | Input::Search | Input::Runtime | Input::Meta | Input::Help => {
-                String::new()
-            }
-        };
-        let screen = frame.area();
-        let inner_w = labels
-            .iter()
-            .map(|line| line.chars().count().saturating_add(4))
-            .max()
-            .unwrap_or(0)
-            .max(title.chars().count())
-            .max(10);
-        let w = u16::try_from(inner_w).unwrap_or(u16::MAX).saturating_add(2).min(screen.width);
-        // No anchor: the pane is too short to draw the selector line at all.
-        let at = anchor.unwrap_or_else(|| Rect { y: bottom_y, ..Rect::default() });
-        let left = at.x.min(screen.right().saturating_sub(w));
-        let top = at.y.saturating_add(1);
-        let room = bottom_y.saturating_sub(top);
-        if room < 3 {
-            self.input = None;
-            self.msg = "pane too short for the list".into();
-            return;
-        }
-        let height = u16::try_from(n.max(1)).unwrap_or(u16::MAX).saturating_add(2).min(room);
-        let area = Rect::new(left, top, w, height);
-        let shown = usize::from(height.saturating_sub(2));
-        // The window follows the highlight, centred where possible, so the wheel needs no scroll
-        // offset of its own.
-        let start = self.pick.saturating_sub(shown.div_euclid(2)).min(n.saturating_sub(shown));
-        frame.render_widget(Clear, area);
-        let block = Block::bordered().title(title);
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        self.hits.push((screen, Act::Cancel));
-        if n == 0 {
-            frame.render_widget(Line::from(" no match").dim(), Rect { height: 1, ..inner });
-        }
-        for (row_index, (i, name)) in labels.iter().enumerate().skip(start).take(shown).enumerate()
-        {
-            let row_y = inner.y.saturating_add(u16::try_from(row_index).unwrap_or(u16::MAX));
-            let row = Rect::new(inner.x, row_y, inner.width, 1);
-            let label = format!(
-                " {} {name:<width$}",
-                if now == Some(i) { "\u{2022}" } else { " " },
-                width = usize::from(inner.width)
-            );
-            let mut line = Line::from(label);
-            if self.physical_row(i).is_some_and(|device| device["state"] == "unavailable") {
-                line = line.dim();
-            }
-            frame.render_widget(if i == self.pick { line.reversed() } else { line }, row);
-            self.hits.push((row, Act::Pick(i)));
-        }
-    }
-
     fn draw_header(&mut self, frame: &mut Frame<'_>, area: Rect, narrow: bool) {
         let mut first: Vec<(Span<'static>, Option<Act>)> = vec![];
         if !self.sidebar {
@@ -216,7 +132,7 @@ impl App {
             self.strip(frame, Rect { height: 1, ..area }, first);
             return;
         };
-        let shown = self.pinned().or_else(|| self.proc_of(&it)).cloned();
+        let shown = self.picked().or_else(|| self.proc_of(&it)).cloned();
         let mut info = vec![it.name.clone().bold(), " ".into()];
         match &shown {
             Some(proc) => {
@@ -791,7 +707,7 @@ mod tests {
     }
 
     #[test]
-    fn the_header_of_a_pinned_run_says_build_only_and_quiet() {
+    fn the_header_of_a_picked_run_says_build_only_and_quiet() {
         let mut app = App::new(mpsc::channel().0, "/w".into());
         let (min, now) = (60_000, now_ms());
         app.status = serde_json::json!({"processes": [{

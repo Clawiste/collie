@@ -304,10 +304,10 @@ impl App {
         }
     }
 
-    /// `act`'s `Stop` of `it`, unless the run pinned is one that ended.
+    /// `act`'s `Stop` of `it`, unless the run picked is one that ended.
     fn stop_target(&mut self, it: &Item) {
         // `stop` goes by name, so it would hit the target's live run instead.
-        if self.pinned().is_some_and(|proc| !proc["ended_at"].is_null()) {
+        if self.picked().is_some_and(|proc| !proc["ended_at"].is_null()) {
             self.msg = format!("this run of {} has ended", it.name);
             return;
         }
@@ -617,7 +617,7 @@ mod tests {
         app.proc_id = Some("x".into());
         app.act(Act::Select(0));
         assert!(app.container == ContainerTab::Problems, "another process, no failed run: open");
-        // t1 already loaded, as the preview leaves it, so no pin below asks a daemon for its log.
+        // t1 already loaded, as the preview leaves it, so no pick below asks a daemon for its log.
         (app.run, app.proc_id) = (Some("t1".into()), Some("t1".into()));
         (app.report_data, app.tab) = (Some(("t1".into(), json!({}))), Focus::History);
         app.act(Act::Problem(1));

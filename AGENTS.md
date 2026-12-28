@@ -61,6 +61,7 @@ or `ADMIN` for them. When it says anything else, or you can't tell, follow
 - TUI: a view (sidebar tab, pane) is one file in `src/tui/` holding its `draw_*` and the `impl App`
   methods that build its rows; key and mouse handling stay in `tui/input.rs`, `act` and its
   sub-dispatchers in `tui/act.rs`; `App`'s fields stay in `src/tui.rs`.
+  The pop-up list (runtimes, devices) is `tui/picker.rs`: its drawing, rows and, unlike a view, keys.
 - CLI: `src/main.rs` keeps `main`, the clap definitions, the dispatch and the daemon client; each
   `cmd_*` and its text output go in `src/cli/<topic>.rs`, shared output (`print`) in `src/cli.rs`.
 - Visibility: `pub(super)` within an area; what other areas use is `pub(crate)` and re-exported from

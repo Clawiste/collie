@@ -33,6 +33,7 @@ mod fmt;
 mod help;
 mod input;
 mod log_view;
+mod picker;
 mod problems;
 #[cfg(test)]
 mod screens;
@@ -71,7 +72,7 @@ const TABS: [(Focus, &str, &str); 4] = [
 ];
 
 /// A row in the targets tab, a target detected in this worktree; or, as `current` gives it, a
-/// pinned process.
+/// picked process.
 #[derive(Clone)]
 struct Item {
     name: String,

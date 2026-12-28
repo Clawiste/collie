@@ -232,63 +232,6 @@ impl App {
         }
     }
 
-    /// `key` while the runtime or device list is open.
-    fn key_list(&mut self, code: KeyCode) {
-        let device = self.input == Some(Input::Device);
-        let last = self.list().0.len().saturating_sub(1);
-        match code {
-            KeyCode::Down | KeyCode::Tab => {
-                self.pick = if self.pick >= last {
-                    0
-                } else {
-                    self.pick.saturating_add(1)
-                }
-            }
-            KeyCode::Up | KeyCode::BackTab => {
-                self.pick = if self.pick == 0 {
-                    last
-                } else {
-                    self.pick.saturating_sub(1)
-                }
-            }
-            KeyCode::Char('j') if !device => self.pick = self.pick.saturating_add(1).min(last),
-            KeyCode::Char('k') if !device => self.pick = self.pick.saturating_sub(1),
-            // ponytail: pages by the log pane's height, which the list's height tracks; store the
-            // list height if they drift
-            KeyCode::PageDown => self.pick = self.pick.saturating_add(self.page.max(1)).min(last),
-            KeyCode::PageUp => self.pick = self.pick.saturating_sub(self.page.max(1)),
-            KeyCode::Char(ch) if device => {
-                self.device.push(ch);
-                self.pick = 0;
-            }
-            KeyCode::Backspace if device => {
-                _ = self.device.pop();
-                self.pick = 0;
-            }
-            KeyCode::Enter => self.act(Act::Pick(self.pick)),
-            KeyCode::Esc => self.input = None,
-            KeyCode::Backspace
-            | KeyCode::Left
-            | KeyCode::Right
-            | KeyCode::Home
-            | KeyCode::End
-            | KeyCode::Delete
-            | KeyCode::Insert
-            | KeyCode::F(_)
-            | KeyCode::Char(_)
-            | KeyCode::Null
-            | KeyCode::CapsLock
-            | KeyCode::ScrollLock
-            | KeyCode::NumLock
-            | KeyCode::PrintScreen
-            | KeyCode::Pause
-            | KeyCode::Menu
-            | KeyCode::KeypadBegin
-            | KeyCode::Media(_)
-            | KeyCode::Modifier(_) => {}
-        }
-    }
-
     /// `key` while the metadata toggles are open.
     fn key_meta(&mut self, code: KeyCode) {
         match code {
@@ -753,13 +696,13 @@ impl App {
         }
     }
 
-    /// The pinned run's row in the history.
+    /// The picked run's row in the history.
     pub(super) fn run_row(&self) -> Option<usize> {
         let id = self.run.as_ref()?;
         self.runs.iter().position(|run| text(&run["id"]) == id)
     }
 
-    /// The pinned process's row in the running block.
+    /// The picked process's row in the running block.
     pub(super) fn live_row(&self) -> Option<usize> {
         let id = self.run.as_ref()?;
         self.running.iter().position(|(_, proc)| text(&proc["id"]) == id)
@@ -771,7 +714,7 @@ impl App {
     }
 
     /// The logs keep what shows; the targets tab shows its selection's latest run; the running
-    /// block and the history pin their first row unless one is.
+    /// block and the history pick their first row unless one is.
     pub(super) fn focus_on(&mut self, focus: Focus) {
         match focus {
             Focus::Logs => {
@@ -813,7 +756,7 @@ impl App {
     }
 
     /// Moves one row within the focused list; to the first row of the running block or the history
-    /// while the pin is elsewhere.
+    /// while the picked run is elsewhere.
     fn step(&mut self, down: bool) {
         let to = |at: Option<usize>, len: usize| match at {
             None => 0,
