@@ -696,13 +696,13 @@ impl App {
         }
     }
 
-    /// The pinned run's row in the history.
+    /// The picked run's row in the history.
     pub(super) fn run_row(&self) -> Option<usize> {
         let id = self.run.as_ref()?;
         self.runs.iter().position(|run| text(&run["id"]) == id)
     }
 
-    /// The pinned process's row in the running block.
+    /// The picked process's row in the running block.
     pub(super) fn live_row(&self) -> Option<usize> {
         let id = self.run.as_ref()?;
         self.running.iter().position(|(_, proc)| text(&proc["id"]) == id)
@@ -714,7 +714,7 @@ impl App {
     }
 
     /// The logs keep what shows; the targets tab shows its selection's latest run; the running
-    /// block and the history pin their first row unless one is.
+    /// block and the history pick their first row unless one is.
     pub(super) fn focus_on(&mut self, focus: Focus) {
         match focus {
             Focus::Logs => {
@@ -756,7 +756,7 @@ impl App {
     }
 
     /// Moves one row within the focused list; to the first row of the running block or the history
-    /// while the pin is elsewhere.
+    /// while the picked run is elsewhere.
     fn step(&mut self, down: bool) {
         let to = |at: Option<usize>, len: usize| match at {
             None => 0,

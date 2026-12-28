@@ -157,7 +157,7 @@ impl App {
             .collect();
         self.rebuild_running();
         self.rebuild_runs();
-        if self.pinned().is_none() {
+        if self.picked().is_none() {
             self.run = None;
         }
         if let Some(i) =
@@ -235,7 +235,7 @@ impl App {
 
     /// The process picked in the running block or the history, while one is. Looked up in `status`
     /// too, so it stays shown when it ends.
-    pub(super) fn pinned(&self) -> Option<&Value> {
+    pub(super) fn picked(&self) -> Option<&Value> {
         let id = self.run.as_ref()?;
         self.status
             .at("processes")
@@ -246,9 +246,9 @@ impl App {
             .find(|run| text(&run["id"]) == id)
     }
 
-    /// The process on the right: the pinned one, else the selected target's latest.
+    /// The process on the right: the picked one, else the selected target's latest.
     pub(super) fn shown(&self) -> Option<&Value> {
-        self.pinned().or_else(|| {
+        self.picked().or_else(|| {
             let i = self.selected()?;
             self.proc_of(i)
         })
@@ -259,7 +259,7 @@ impl App {
         self.shown().is_some_and(|proc| proc["kind"] == "exec")
     }
 
-    /// Pins process `id` and, given a `cursor`, loads its log from there, that record on top: the
+    /// Picks process `id` and, given a `cursor`, loads its log from there, that record on top: the
     /// view holds only the last records. Err when the log is gone (pruned).
     pub(super) fn show_record(&mut self, id: String, cursor: Option<&str>) -> Result<()> {
         if self.proc_id.as_ref() != Some(&id) {
@@ -334,10 +334,10 @@ impl App {
         }
     }
 
-    /// The pinned run, as an item (this worktree's target when it is one's), so actions apply to
+    /// The picked run, as an item (this worktree's target when it is one's), so actions apply to
     /// it; else the selected target.
     pub(super) fn current(&self) -> Option<Item> {
-        let Some(run) = self.pinned() else {
+        let Some(run) = self.picked() else {
             return self.selected().cloned();
         };
         let it = Item {
@@ -751,16 +751,16 @@ mod tests {
             app.runs.iter().map(|run| text(&run["id"])).collect::<Vec<_>>(),
             ["6", "5", "0"]
         );
-        // A pinned process that ends stays pinned, found in `status`; then in `history` once a
+        // A picked process that ends stays picked, found in `status`; then in `history` once a
         // rerun drops it from `status`.
         app.run = Some("6".into());
-        assert_eq!(app.pinned().map(|run| text(&run["id"])), Some("6"));
+        assert_eq!(app.picked().map(|run| text(&run["id"])), Some("6"));
         let six = app.status["processes"][5].clone();
         drop(app.status["processes"].as_array_mut().unwrap().pop());
         app.history.push(six);
         app.rebuild_items();
-        assert_eq!(app.pinned().map(|run| text(&run["id"])), Some("6"));
-        // Found nowhere: unpinned, so the view falls back to the selected target.
+        assert_eq!(app.picked().map(|run| text(&run["id"])), Some("6"));
+        // Found nowhere: no longer picked, so the view falls back to the selected target.
         drop(app.history.pop());
         app.rebuild_items();
         assert_eq!(app.run, None);

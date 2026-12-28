@@ -132,7 +132,7 @@ impl App {
             self.strip(frame, Rect { height: 1, ..area }, first);
             return;
         };
-        let shown = self.pinned().or_else(|| self.proc_of(&it)).cloned();
+        let shown = self.picked().or_else(|| self.proc_of(&it)).cloned();
         let mut info = vec![it.name.clone().bold(), " ".into()];
         match &shown {
             Some(proc) => {
@@ -707,7 +707,7 @@ mod tests {
     }
 
     #[test]
-    fn the_header_of_a_pinned_run_says_build_only_and_quiet() {
+    fn the_header_of_a_picked_run_says_build_only_and_quiet() {
         let mut app = App::new(mpsc::channel().0, "/w".into());
         let (min, now) = (60_000, now_ms());
         app.status = serde_json::json!({"processes": [{

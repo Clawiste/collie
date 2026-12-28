@@ -19,7 +19,7 @@ use std::path::Path;
 type LeaseAt = (usize, u64);
 
 impl App {
-    /// Every live process, under section headers; the window follows the pinned one, and the title
+    /// Every live process, under section headers; the window follows the picked one, and the title
     /// counts what is out of view.
     pub(super) fn draw_running(&mut self, frame: &mut Frame<'_>, area: Rect) {
         let secs: Vec<&'static str> = self.running.iter().map(|(section, _)| *section).collect();
@@ -228,7 +228,7 @@ impl App {
         }
         let height = usize::from(inner.height);
         let at = self.run_row();
-        // The window follows the pinned run.
+        // The window follows the picked run.
         let first = at.map_or(0, |index| index.saturating_add(1).saturating_sub(height));
         let now = now_ms();
         for (index, run) in self.runs.iter().enumerate().skip(first).take(height) {
