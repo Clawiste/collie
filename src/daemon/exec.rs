@@ -8,29 +8,65 @@ use crate::logs::Record;
 use std::collections::HashMap;
 use std::io;
 use std::mem;
-use std::os::unix::process::ExitStatusExt as _;
+use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 use tokio::io::copy;
 use tokio::io::sink as discard;
-use tokio::process::{Child, Command as AsyncCommand};
+use tokio::net::unix::pipe::Receiver;
+use tokio::signal::unix;
+use tokio::signal::unix::{Signal, SignalKind};
 use tokio::sync::Notify;
 use tokio::task;
 use tokio::time;
+
+// From libc, which std has no stable wrapper for.
+unsafe extern "C" {
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+}
+
+struct Spawned {
+    pid: u32,
+    stdout: Receiver,
+    stderr: Receiver,
+    exits: Signal,
+}
+
+fn spawn(mut cmd: Command) -> io::Result<Spawned> {
+    // What else can fail comes before the spawn: a child that nobody waits for stays a zombie.
+    let exits = unix::signal(SignalKind::child())?;
+    let (out_read, out_write) = io::pipe()?;
+    let (err_read, err_write) = io::pipe()?;
+    let stdout = Receiver::from_owned_fd(out_read.into())?;
+    let stderr = Receiver::from_owned_fd(err_read.into())?;
+    let pid = cmd.stdout(out_write).stderr(err_write).spawn()?.id();
+    Ok(Spawned { pid, stdout, stderr, exits })
+}
+
+async fn exited(pid: u32, mut exits: Signal) -> io::Result<ExitStatus> {
+    const WNOHANG: i32 = 1;
+    loop {
+        let mut status = 0_i32;
+        // SAFETY: `status` is valid for the write, the only memory the call touches.
+        match unsafe { waitpid(pid.cast_signed(), &raw mut status, WNOHANG) } {
+            0_i32 => _ = exits.recv().await,
+            -1_i32 => return Err(io::Error::last_os_error()),
+            _ => return Ok(ExitStatus::from_raw(status)),
+        }
+    }
+}
 
 /// Reads `child`'s output (`out` and `err`) into the log until it exits: its exit, the Xcode steps
 /// its output counted, and whether collie is killing its group (stopped, or timed out).
 async fn read_output(
     sink: Sink<'_>,
-    child: &mut Child,
+    child: Spawned,
     out: Source,
     err: Source,
     watch: bool,
 ) -> (io::Result<ExitStatus>, Option<u64>, bool) {
     let Sink { daemon, id, log, .. } = sink;
-    let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
-        return (Err(io::Error::other("its output isn't piped")), None, false);
-    };
+    let Spawned { pid, mut stdout, mut stderr, exits } = child;
     let cut = Notify::new();
     let (status, both, held) = {
         let pumps = async {
@@ -39,13 +75,14 @@ async fn read_output(
                 pump(sink, &mut stderr, err, watch, cut.notified())
             )
         };
-        tokio::pin!(pumps);
+        let exit = exited(pid, exits);
+        tokio::pin!(pumps, exit);
         let mut drained = None;
         let status = tokio::select! {
-            status = child.wait() => status,
+            status = &mut exit => status,
             both = &mut pumps => {
                 drained = Some(both);
-                child.wait().await
+                exit.await
             }
         };
         // A pump ends at EOF, which never comes while a process it left running (outside its group,
@@ -99,11 +136,11 @@ async fn read_output(
 
 /// Records that process `id` spawned as `pid` in `phase` and that its log is being written: whether
 /// its output is watched for the launch line. None when the process is gone.
-fn mark_spawned(daemon: &Shared, id: &str, pid: Option<u32>, phase: St) -> Option<bool> {
+fn mark_spawned(daemon: &Shared, id: &str, pid: u32, phase: St) -> Option<bool> {
     let mut st = daemon.lock();
     let watch = match st.procs.iter_mut().find(|proc| proc.id == id) {
         Some(proc) => {
-            proc.pid = pid;
+            proc.pid = Some(pid);
             (proc.state, proc.output_at) = (phase, Some(now_ms()));
             if phase == St::Running {
                 let bare = proc.simulator.is_none() && proc.device.is_none();
@@ -126,7 +163,7 @@ fn mark_spawned(daemon: &Shared, id: &str, pid: Option<u32>, phase: St) -> Optio
 /// run, first waits for a build slot.
 pub(super) async fn exec(
     sink: Sink<'_>,
-    cmd: Command,
+    mut cmd: Command,
     env: &HashMap<String, String>,
     port: Option<u16>,
     phase: St,
@@ -138,19 +175,16 @@ pub(super) async fn exec(
         .get_envs()
         .filter_map(|(key, value)| Some((key.to_owned(), value?.to_owned())))
         .collect();
-    let mut command = AsyncCommand::from(cmd);
     // Line by line through the pipe unless the caller says otherwise. ponytail: C programs on stdio
     // still buffer a pipe; only a pty covers them (dropped for launches in cac2a18).
-    _ = command
+    _ = cmd
         .envs([("PYTHONUNBUFFERED", "1"), ("NSUnbufferedIO", "YES")])
         .envs(env)
         .envs(own)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .process_group(0);
     if let Some(port_num) = port {
-        _ = command.env("PORT", port_num.to_string());
+        _ = cmd.env("PORT", port_num.to_string());
     }
     let (out, err) = if phase == St::Building {
         (Source::Build, Source::Build)
@@ -169,7 +203,7 @@ pub(super) async fn exec(
     } else {
         None
     };
-    let mut child = match command.spawn() {
+    let child = match spawn(cmd) {
         Ok(child) => child,
         Err(x) => {
             emit(
@@ -186,32 +220,27 @@ pub(super) async fn exec(
             return None;
         }
     };
-    let pid = child.id();
+    let pid = child.pid;
     let Some(watcher) = mark_spawned(daemon, id, pid, phase) else {
-        if let Some(group_pid) = pid {
-            kill_group(group_pid).await;
-        }
+        kill_group(pid).await;
+        // Not awaited: a process stuck in the kernel outlives the KILL, and would hold the slot.
+        drop(tokio::spawn(exited(pid, child.exits)));
         return None;
     };
     daemon.changed();
     // After `proc.pid` is set, so a stop meanwhile still finds the group to kill.
     // ponytail: a SIGKILL between spawn and this record orphans the group; record before spawn
     // (pre_exec) if that bites
-    if let Some(group_pid) = pid
-        && let Ok(Some(at)) = task::spawn_blocking(move || started(group_pid)).await
-    {
+    if let Ok(Some(at)) = task::spawn_blocking(move || started(pid)).await {
         let mut st = daemon.lock();
-        st.leases.groups.push((group_pid, at));
+        st.leases.groups.push((pid, at));
         st.leases.save();
     }
-    let (status, steps, killed) = read_output(sink, &mut child, out, err, watcher).await;
+    let (status, steps, killed) = read_output(sink, child, out, err, watcher).await;
     // Its group may outlive its leader while `stop_where` or `time_out` kills it: the slot stays
     // taken until it's gone. Waited for, not signalled: its pgid may be reused once it's empty.
-    if killed
-        && slot.is_some()
-        && let Some(group_pid) = pid
-    {
-        _ = await_group(group_pid).await;
+    if killed && slot.is_some() {
+        _ = await_group(pid).await;
     }
     {
         let mut st = daemon.lock();
@@ -219,7 +248,7 @@ pub(super) async fn exec(
             proc.progress = None;
         }
         _ = st.writing.remove(id);
-        st.leases.groups.retain(|(group, _)| Some(*group) != pid);
+        st.leases.groups.retain(|(group, _)| *group != pid);
         st.leases.save();
     }
     daemon.changed();
@@ -286,12 +315,14 @@ mod tests {
     use crate::daemon::stop::stop_where;
     use crate::daemon::testkit::*;
     use crate::eco::{self, Sim};
-    use crate::logs::LogFile;
+    use crate::logs::{self, LogFile};
     use serde_json::{Value, json};
     use std::collections::HashSet;
     use std::fs;
     use std::path::Path;
+    use std::process;
     use std::sync::{Arc, Mutex};
+    use tokio::process::Command as AsyncCommand;
     use tokio::sync::{broadcast, mpsc};
     use tokio::time::sleep;
 
@@ -580,6 +611,136 @@ mod tests {
             (&killed["state"], &killed["code"], &killed["signal"]),
             (&json!("crashed"), &Value::Null, &json!(9_i32))
         );
+    }
+
+    async fn run_phase(known: bool, cmd: Command) -> (Option<ExitStatus>, Vec<String>) {
+        let mut st = state(Leases::default());
+        if known {
+            st.procs.push(my_app("APP-1", vec![], &Lease::default(), false));
+        }
+        let daemon: Shared = Arc::new(Daemon {
+            st: Mutex::new(st),
+            tx: broadcast::channel(64).0,
+            dir: scratch(),
+            logs: scratch(),
+            built: 0,
+            wake: Notify::default(),
+            feed: Feed::default(),
+        });
+        let path = scratch().join("phase.log");
+        let log = Mutex::new(LogFile::open(&path).unwrap());
+        let sink = Sink {
+            daemon: &daemon,
+            id: "APP-1",
+            log: &log,
+            ecosystem: &eco::Task,
+        };
+        let ran = exec(sink, cmd, &HashMap::new(), None, St::Running).await;
+        assert!(daemon.lock().writing.is_empty(), "nothing writes its log any more");
+        let (recs, _) = logs::tail(&path, 10, &logs::Filter::default()).unwrap();
+        (ran.map(|(exit, _)| exit), recs.into_iter().map(|record| record.line).collect())
+    }
+
+    #[tokio::test]
+    async fn processes_that_end_at_once_each_get_their_own_exit() {
+        let script = |text: &str| {
+            let mut cmd = Command::new("sh");
+            _ = cmd.args(["-c", text]).stdin(Stdio::null());
+            cmd
+        };
+        let runs: Vec<_> = (0_i32..40_i32)
+            .map(|code| {
+                let ours = spawn(script(&format!("exit {code}"))).unwrap();
+                let killed = spawn(script("kill -KILL $$")).unwrap();
+                let theirs = AsyncCommand::from(script(&format!("exit {code}"))).spawn();
+                tokio::spawn(async move {
+                    let ends = tokio::join!(
+                        exited(ours.pid, ours.exits),
+                        exited(killed.pid, killed.exits),
+                        async { theirs.unwrap().wait().await }
+                    );
+                    (code, ends)
+                })
+            })
+            .collect();
+        for run in runs {
+            let (code, (ours, killed, theirs)) =
+                time::timeout(Duration::from_secs(20), run).await.unwrap().unwrap();
+            assert_eq!(ours.unwrap().code(), Some(code));
+            let signalled = killed.unwrap();
+            assert_eq!((signalled.code(), signalled.signal()), (None, Some(9_i32)));
+            assert_eq!(theirs.unwrap().code(), Some(code), "a child tokio reaps, beside them");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_phase_that_cannot_spawn_says_why_in_its_log() {
+        let (exit, lines) = run_phase(true, Command::new("/no/such/program")).await;
+        assert_eq!(exit, None);
+        assert_eq!(lines, ["spawn failed: No such file or directory (os error 2)"]);
+    }
+
+    #[tokio::test]
+    async fn a_leftover_that_holds_the_output_is_cut_off_after_5_s_and_lives_on() {
+        let survived = scratch().join("survived");
+        let mut cmd = Command::new("sh");
+        _ = cmd.env("SURVIVED", &survived).args([
+            "-c",
+            "(sleep 15; echo late; echo later; touch \"$SURVIVED\") & echo first; exit 3",
+        ]);
+        let t0 = time::Instant::now();
+        let (exit, lines) = run_phase(true, cmd).await;
+        assert!(t0.elapsed() >= Duration::from_secs(5), "it waits 5 s for the rest");
+        assert_eq!(exit.and_then(|status| status.code()), Some(3_i32));
+        assert_eq!(lines.first().map(String::as_str), Some("first"));
+        assert!(
+            lines
+                .last()
+                .is_some_and(|line| line.starts_with("collie: stopped reading its output")),
+            "{lines:?}"
+        );
+        while !survived.exists() {
+            assert!(t0.elapsed() < Duration::from_secs(60), "its writes killed the leftover");
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_process_gone_before_its_spawn_is_recorded_is_killed_and_reaped() {
+        let zombies = || {
+            let out = Command::new("ps").args(["-axo", "pid=,ppid=,stat="]).output().unwrap();
+            let table = String::from_utf8(out.stdout).unwrap();
+            let mut found = HashSet::new();
+            for line in table.lines() {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                if fields[1] == process::id().to_string() && fields[2].starts_with('Z') {
+                    _ = found.insert(fields[0].to_owned());
+                }
+            }
+            found
+        };
+        let duration = format!("60.{}", process::id());
+        let alive = || {
+            let out = Command::new("ps").args(["-axo", "args="]).output().unwrap();
+            let table = String::from_utf8_lossy(&out.stdout).into_owned();
+            table.lines().any(|line| line.trim() == format!("sleep {duration}"))
+        };
+        let mut cmd = Command::new("sleep");
+        _ = cmd.arg(&duration);
+        let t0 = time::Instant::now();
+        let (exit, _) = run_phase(false, cmd).await;
+        assert_eq!(exit, None);
+        assert!(t0.elapsed() < Duration::from_secs(25), "killed, not waited for");
+        while alive() {
+            assert!(t0.elapsed() < Duration::from_secs(45), "never killed");
+            sleep(Duration::from_millis(100)).await;
+        }
+        let mut left = zombies();
+        while !left.is_empty() {
+            assert!(t0.elapsed() < Duration::from_secs(45), "never reaped: {left:?}");
+            sleep(Duration::from_millis(100)).await;
+            left = &left & &zombies();
+        }
     }
 
     #[tokio::test]
