@@ -62,28 +62,35 @@ const NARROW: u16 = 70;
 /// `elsewhere` for the last two; `place` splits it.
 const SECTIONS: [&str; 4] = ["yours", "agents", "other worktrees", "other projects"];
 
-/// The sidebar's tabs, in strip order (keys `1`–`4`), with a label and a short one for a narrow
+/// The sidebar's tabs, in strip order (keys `2`–`4`), with a label and a short one for a narrow
 /// strip.
-const TABS: [(Focus, &str, &str); 4] = [
-    (Focus::Targets, "targets", "tgt"),
+const TABS: [(Focus, &str, &str); 3] = [
     (Focus::Tests, "tests", "test"),
     (Focus::History, "history", "hist"),
     (Focus::Dibs, "dibs", "dibs"),
 ];
 
-/// A row in the targets tab, a target detected in this worktree; or, as `current` gives it, a
-/// picked process.
-#[derive(Clone)]
+/// A target detected in this worktree; or, as `current` gives it, a picked process.
+#[derive(Clone, PartialEq)]
 struct Item {
     name: String,
     dir: PathBuf,
     local: bool,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum Input {
     Filter,
     Search,
+    /// The target list is open.
+    Targets {
+        search: String,
+        /// The targets whose name contains `search`, each with its latest run (null: never run):
+        /// see `find_targets`.
+        rows: Vec<(Item, Value)>,
+        /// The highlighted row; None once its target is gone, until the person moves or types.
+        pick: Option<usize>,
+    },
     /// The destination list is open: simulator runtimes, then physical devices.
     Runtime,
     /// The simulator device list is open.
@@ -98,7 +105,6 @@ enum Input {
 #[derive(Clone, Copy, PartialEq)]
 enum Focus {
     Running,
-    Targets,
     Tests,
     History,
     Dibs,
@@ -189,7 +195,10 @@ enum Prompt {
 
 #[derive(Clone)]
 enum Act {
-    Select(usize),
+    /// Open the target list.
+    Targets,
+    /// Pin this target, or unpin it.
+    Pin(Item),
     /// Run the target: only these tests (`run`'s `only`), all when empty.
     Run(Vec<String>),
     Take(Vec<String>),
@@ -206,7 +215,7 @@ enum Act {
     Edit(Input),
     /// A simulator runtime id.
     Runtime(String),
-    /// Row `i` of the open runtime or device list.
+    /// Row `i` of the open target, runtime or device list.
     Pick(usize),
     /// Open the target's simulator in `DeviceHub` on its next runs.
     Head(bool),
@@ -263,6 +272,8 @@ struct App {
     /// This worktree: the git root of the pane's cwd, else the cwd; resolved.
     root: PathBuf,
     local: Vec<Target>,
+    /// The pinned ones of `items`.
+    pins: Vec<Item>,
     /// Local targets that run on a simulator, by name: the daemon's current choice (`targets`'
     /// `sim`, null without Xcode).
     sim: HashMap<String, Value>,
@@ -270,12 +281,15 @@ struct App {
     runtimes: Option<Vec<Value>>,
     /// `sims`' physical devices.
     physical: Vec<Value>,
-    /// Filter typed into the device list, and the highlighted row of the open list.
+    /// Filter typed into the device list, and the highlighted row of the open list (the target list
+    /// holds its own).
     device: String,
     pick: usize,
+    /// This worktree's targets, as the target list orders them: see `rebuild_items`.
     items: Vec<Item>,
     status: Value,
-    sel: usize,
+    /// The chosen target, kept while `items` lacks it; None until `rebuild_items` sets the default.
+    sel: Option<Item>,
     /// `None` is a mark rule.
     view: Vec<Option<Record>>,
     /// `rows()`'s last answer.
@@ -294,7 +308,7 @@ struct App {
     msg: String,
     /// `msg` as last drawn and when it first showed, so it clears `MSG_FOR` after.
     msg_since: Option<(String, Instant)>,
-    /// Why the targets tab is empty (`sidebar::no_targets`), from the last `targets` event.
+    /// Why there are no targets (`sidebar::no_targets`), from the last `targets` event.
     no_targets: String,
     /// Log rows scrolled up from the bottom; 0 follows new output.
     scroll: usize,
@@ -344,8 +358,8 @@ struct App {
     container: ContainerTab,
     /// The shown process's results (`tests`' process form, null for none), by its id.
     report_data: Option<(String, Value)>,
-    /// The selected failure in the report.
-    report_sel: usize,
+    /// The selected failure in the report; None until the person moves into it.
+    report_sel: Option<usize>,
     /// The process whose failure was opened in its logs: they show instead of its report, leaving
     /// `report` as it is.
     logs_for: Option<String>,
@@ -488,9 +502,9 @@ pub(crate) fn run() -> Result<()> {
                 term.clear()?;
             }
             if dirty || drawn.elapsed() >= IDLE_REDRAW {
-                let (msg_before_draw, input_before_draw) = (app.msg.clone(), app.input);
+                let (msg_before_draw, open_before_draw) = (app.msg.clone(), app.input.is_some());
                 _ = term.draw(|frame| app.draw(frame))?;
-                dirty = app.msg != msg_before_draw || app.input != input_before_draw;
+                dirty = app.msg != msg_before_draw || app.input.is_some() != open_before_draw;
                 drawn = Instant::now();
             }
             if !event::poll(Duration::from_millis(100))? {
@@ -591,6 +605,7 @@ impl App {
             tx,
             root,
             local: vec![],
+            pins: vec![],
             sim: HashMap::new(),
             runtimes: None,
             physical: vec![],
@@ -598,7 +613,7 @@ impl App {
             pick: 0,
             items: vec![],
             status: json!({}),
-            sel: 0,
+            sel: None,
             view: vec![],
             rows_cache: vec![],
             rows_built: None,
@@ -622,10 +637,10 @@ impl App {
             dibs_sel: 0,
             meta: Meta::default(),
             sidebar: true,
-            tab: Focus::Targets,
+            tab: Focus::History,
             utc_offset: utc_offset(),
             pid: None,
-            focus: Focus::Targets,
+            focus: Focus::Running,
             cursor: 0,
             history: vec![],
             runs: vec![],
@@ -638,7 +653,7 @@ impl App {
             report: None,
             container: ContainerTab::Process,
             report_data: None,
-            report_sel: 0,
+            report_sel: None,
             logs_for: None,
             problems: Value::Null,
             fetching: false,

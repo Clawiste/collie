@@ -69,23 +69,23 @@ impl Drop for Pane {
 fn the_pane_runs_a_target_in_a_real_terminal() {
     let daemon = Daemon::new("pane");
     let mut pane = Pane::open(&daemon);
-    pane.shows("  dev");
+    pane.shows("\u{25be} not running");
     pane.press("?");
     pane.shows("these keys; ? or esc closes");
     pane.press("\u{1b}");
     pane.shows("? keys");
 
-    pane.press("jj");
-    pane.shows("\u{203a} dev");
+    pane.press("1dev\r");
+    pane.shows("\u{2606} dev \u{25be} not running");
     pane.press("r");
     pane.shows("listening on ");
-    pane.shows("dev [running :");
+    pane.shows("dev \u{25be} [running :");
     let (_, status) = daemon.collie("t:p2", &["status"]);
     assert_eq!(status["processes"][0]["target"], "dev", "the scratch daemon runs it: {status}");
     assert_eq!(status["processes"][0]["holder"], "t:p1", "for the pane's holder: {status}");
 
     pane.press("s");
-    pane.shows("dev not running");
+    pane.shows("dev \u{25be} not running");
 
     pane.press("q");
     until("the terminal is restored", || {
@@ -101,4 +101,26 @@ fn the_pane_runs_a_target_in_a_real_terminal() {
     let (_, stopped) = daemon.collie("t:p2", &["status"]);
     drop(daemon);
     assert_eq!(stopped["processes"], json!([]), "s stopped the server: {stopped}");
+}
+
+#[test]
+fn the_target_list_finds_a_target_and_starts_nothing() {
+    let daemon = Daemon::new("pane-targets");
+    let pane = Pane::open(&daemon);
+    pane.shows("\u{25be} not running");
+    pane.press("1");
+    pane.shows("type to filter");
+    pane.press("lint");
+    pane.shows("lint\u{258f} 1 of ");
+    pane.press("\r");
+    pane.shows("\u{2606} lint \u{25be} not running");
+    let (_, status) = daemon.collie("t:p2", &["status"]);
+    assert_eq!(status["processes"], json!([]), "choosing starts nothing: {status}");
+
+    let (ok, reply) = daemon.collie_in(&daemon.0.join("work/shop"), &["pin", "lint"]);
+    assert!(ok, "{reply}");
+    pane.shows("\u{2605} lint \u{25be} not running");
+    pane.press("P");
+    pane.shows("\u{2606} lint \u{25be} not running");
+    drop(daemon);
 }

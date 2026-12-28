@@ -9,7 +9,6 @@ use ratatui_core::style::{Style, Stylize as _};
 use ratatui_core::terminal::Frame;
 use ratatui_core::text::{Line, Span};
 use ratatui_widgets::block::Block;
-use ratatui_widgets::paragraph::{Paragraph, Wrap};
 use serde_json::Value;
 use std::fs;
 use std::fs::DirEntry;
@@ -135,12 +134,9 @@ impl App {
                 Focus::Tests if failed > 0 => {
                     (format!(" \u{2717}{failed}"), level_style(Level::Error))
                 }
-                Focus::Dibs
-                | Focus::Tests
-                | Focus::Running
-                | Focus::Targets
-                | Focus::History
-                | Focus::Logs => (String::new(), Style::new()),
+                Focus::Dibs | Focus::Tests | Focus::Running | Focus::History | Focus::Logs => {
+                    (String::new(), Style::new())
+                }
             };
             TABS.iter()
                 .map(|&(tab, label, short_label)| {
@@ -164,56 +160,7 @@ impl App {
             Focus::History => self.draw_history(frame, inner),
             Focus::Dibs => self.draw_leases(frame, inner),
             Focus::Tests => self.draw_tests(frame, inner),
-            Focus::Running | Focus::Targets | Focus::Logs => self.draw_targets(frame, inner),
-        }
-    }
-
-    /// This worktree's targets; the window follows the selection. Without any, why.
-    fn draw_targets(&mut self, frame: &mut Frame<'_>, inner: Rect) {
-        let height = usize::from(inner.height);
-        if self.items.is_empty() {
-            let why = Paragraph::new(format!(" {}", self.no_targets)).wrap(Wrap { trim: false });
-            frame.render_widget(why.dim(), inner);
-            return;
-        }
-        let first = self.sel.saturating_add(1).saturating_sub(height);
-        for i in (first..self.items.len()).take(height) {
-            let row = Rect::new(
-                inner.x,
-                inner
-                    .y
-                    .saturating_add(u16::try_from(i.saturating_sub(first)).unwrap_or(u16::MAX)),
-                inner.width,
-                1,
-            );
-            let Some(it) = self.items.get(i) else {
-                continue;
-            };
-            let mut spans = vec![Span::raw(format!(
-                "{} {}",
-                if i == self.sel { "\u{203a}" } else { " " },
-                it.name
-            ))];
-            if self.only_builds(it) {
-                spans.push(" build".dim());
-            }
-            if let Some(proc) = self.proc_of(it) {
-                spans.push(" ".into());
-                spans.push(badge(proc));
-                if let Some(progress) = progress_text(&proc["progress"], inner.width < 40) {
-                    spans.push(format!(" {progress}").dim());
-                }
-            }
-            let line = Line::from(spans);
-            frame.render_widget(
-                if i == self.sel && self.run.is_none() {
-                    line.reversed()
-                } else {
-                    line
-                },
-                row,
-            );
-            self.hits.push((row, Act::Select(i)));
+            Focus::Running | Focus::Logs => {}
         }
     }
 
@@ -378,19 +325,42 @@ pub(super) fn heads(secs: &[&str], i: usize) -> bool {
 /// duration first.
 fn run_badge(run: &Value, now: u64) -> [Span<'static>; 2] {
     let end = run["ended_at"].as_u64().unwrap_or(now);
-    let when = format!("{} ago", ago(now.saturating_sub(end)));
-    let outcome = match (text(&run["state"]), run["code"].as_i64(), run["signal"].as_i64()) {
-        ("exited", ..) => format!("\u{2713} {when}").green(),
-        ("timed-out", ..) => format!("\u{23f1} {when}").red(),
-        ("stopped", ..) => format!("\u{25a0} {when}").dim(),
-        (_, Some(code), _) => format!("\u{2717} {code} {when}").red(),
-        (_, None, Some(signal)) => format!("\u{2717} sig {signal} {when}").red(),
-        (state, None, None) => format!("\u{2717} {state} {when}").red(),
-    };
+    let mark = outcome(run);
     [
-        outcome,
+        Span::styled(format!("{} {} ago", mark.content, ago(now.saturating_sub(end))), mark.style),
         format!("{SEP}{}", ago(end.saturating_sub(run["since"].as_u64().unwrap_or(end)))).dim(),
     ]
+}
+
+/// How an ended run ended: `✓`, `✗ 65`, `✗ sig 9`, `⏱` timed out, `■` stopped.
+fn outcome(run: &Value) -> Span<'static> {
+    match (text(&run["state"]), run["code"].as_i64(), run["signal"].as_i64()) {
+        ("exited", ..) => "\u{2713}".green(),
+        ("timed-out", ..) => "\u{23f1}".red(),
+        ("stopped", ..) => "\u{25a0}".dim(),
+        (_, Some(code), _) => format!("\u{2717} {code}").red(),
+        (_, None, Some(signal)) => format!("\u{2717} sig {signal}").red(),
+        (state, None, None) => format!("\u{2717} {state}").red(),
+    }
+}
+
+/// A target's `last` run in the target list, and its age: `running · 12m`, `✗ 2 failed · 4m`,
+/// `✓ built · 1d` when it only `builds`; `never run` for null.
+pub(super) fn last_run(last: &Value, builds: bool, now: u64) -> Span<'static> {
+    if last.is_null() {
+        return "never run".dim();
+    }
+    let failed = last.at("tests").at("failed").as_u64().unwrap_or_default();
+    let state = text(&last["state"]);
+    let (what, since) = match last["ended_at"].as_u64() {
+        None => (state.to_owned().dim(), &last["since"]),
+        Some(_) if failed > 0 => (format!("\u{2717} {failed} failed").red(), &last["ended_at"]),
+        Some(_) if state == "exited" && builds => ("\u{2713} built".dim(), &last["ended_at"]),
+        Some(_) if state == "exited" => ("\u{2713}".dim(), &last["ended_at"]),
+        Some(_) => (outcome(last), &last["ended_at"]),
+    };
+    let age = ago(now.saturating_sub(since.as_u64().unwrap_or(now)));
+    Span::styled(format!("{}{SEP}{age}", what.content), what.style)
 }
 
 /// The `[remote]`'s slots from `builds.remote`, e.g. `macmini: 1 of 2 slots free`, or why it takes
@@ -465,8 +435,8 @@ pub(crate) fn quiet_text(proc: &Value, now: u64) -> Option<String> {
         .then(|| format!("quiet {}", ago(silent)))
 }
 
-/// What the targets tab says when `targets` found none in `dir`, `err` being what it answered
-/// with instead (empty for nothing): that error, else a Tuist manifest still to generate.
+/// What the header and the target list say when `targets` found none in `dir`, `err` being what it
+/// answered with instead (empty for nothing): that error, else a Tuist manifest still to generate.
 pub(super) fn no_targets(dir: &Path, err: &str) -> String {
     if !err.is_empty() {
         return format!("no targets found in {}: {err}", dir.display());
@@ -569,6 +539,29 @@ mod tests {
             format!("no targets found in {shown}"),
             "generated, but without schemes"
         );
+    }
+
+    #[test]
+    fn a_last_run_is_red_only_when_it_failed() {
+        let min = 60_000;
+        let shown = |run: Value, builds: bool| {
+            let span = last_run(&run, builds, 10 * min);
+            (span.content.to_string(), span.style.fg == Some(Color::Red))
+        };
+        let ended = |state: &str, signal: Option<i32>| -> Value {
+            json!({"state": state, "signal": signal, "since": 0_i32, "ended_at": 6 * min})
+        };
+        assert_eq!(shown(ended("timed-out", None), false), ("\u{23f1} \u{b7} 4m".into(), true));
+        assert_eq!(
+            shown(ended("crashed", Some(9_i32)), false),
+            ("\u{2717} sig 9 \u{b7} 4m".into(), true)
+        );
+        assert_eq!(
+            shown(ended("stopped", Some(15_i32)), false),
+            ("\u{25a0} \u{b7} 4m".into(), false)
+        );
+        assert_eq!(shown(ended("exited", None), false), ("\u{2713} \u{b7} 4m".into(), false));
+        assert_eq!(shown(ended("exited", None), true), ("\u{2713} built \u{b7} 4m".into(), false));
     }
 
     #[test]

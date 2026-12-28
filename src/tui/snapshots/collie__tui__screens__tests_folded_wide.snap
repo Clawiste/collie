@@ -2,7 +2,7 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌ targets  tests  history  dibs ───┐api [running :3001]  t1:p1  up 12m                                                  "
+"┌ tests ✗2  history  dibs 4 ───────┐☆ api ▾ [running :3001]  t1:p1  up 12m                                              "
 "│▸ shop-tests                 ✗ 2/6│ ⟳ restart (r)   ■ stop (s)   ↗ open (o)   ⚑ mark (m)                               "
 "│▸ e2e       not run · r to run all│┌ logs  problems ✗1 ⚠2 (+2) ────────────────────────────────────────────────── api ┐"
 "│                                  ││filter   search    level all  err  warn  info  source all  build  out  err    meta│"
@@ -26,7 +26,7 @@ expression: terminal.backend()
 "└──────────────────────────────────┘│                                                                                  │"
 "┌running 5─────────────────────────┐│                                                                                  │"
 "│yours                             ││                                                                                  │"
-"│  api [running :3001] t1:p1 12m   ││                                                                                  │"
+"│› api [running :3001] t1:p1 12m   ││                                                                                  │"
 "│  lint [running] (exec) quiet 7m t││                                                                                  │"
 "│agents                            ││                                                                                  │"
 "│  ShopApp [building collie-1] 42/1││                                                                                  │"

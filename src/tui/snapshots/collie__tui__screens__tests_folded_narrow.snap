@@ -2,9 +2,9 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌ targets  tests  history  dibs ┐┌running 5────────────────┐"
+"┌ tests ✗2  history  dibs 4 ────┐┌running 5────────────────┐"
 "│▸ shop-tests              ✗ 2/6││yours                    │"
-"│▸ e2e    not run · r to run all││  api [running :3001] t1:│"
+"│▸ e2e    not run · r to run all││› api [running :3001] t1:│"
 "│                               ││  lint [running] (exec) q│"
 "│                               ││agents                   │"
 "│                               ││  ShopApp [building colli│"
@@ -13,7 +13,7 @@ expression: terminal.backend()
 "│                               ││other projects           │"
 "│                               ││  site-tests [queued] cla│"
 "└───────────────────────────────┘└─────────────────────────┘"
-"api [running :3001]  t1:p1  up 12m                          "
+"☆ api ▾ [running :3001]  t1:p1  up 12m                      "
 " ⟳   ■   ↗   ⚑                                              "
 "┌ logs  problems ✗1 ⚠2 (+2) ────────────────────────── api ┐"
 "│filter   search                                           │"

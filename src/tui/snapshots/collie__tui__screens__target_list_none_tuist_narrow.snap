@@ -2,15 +2,15 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌ targets  tests  history  dibs ───────────────────────────┐"
-"│ no targets found in /w/shop                              │"
+"┌ tests  history  dibs ────────────────────────────────────┐"
+"│ no ended runs                                            │"
 "│                                                          │"
 "│                                                          │"
 "└──────────────────────────────────────────────────────────┘"
-"                                                            "
-"                                                            "
-"┌ logs  problems ──────────────────────────────────── logs ┐"
-"│filter   search                                           │"
+"Project.swift found, run `tuist generate` ▾                 "
+"┌ ▏ 0 of 0 ────────────────────────────────────────────────┐"
+"│ Project.swift found, run `tuist generate`                │"
+"└──────────────────────────────────────────────────────────┘"
 "│level all  err  warn  info  source all  build  out  err   │"
 "│                                                          │"
 "│                                                          │"
@@ -35,4 +35,4 @@ expression: terminal.backend()
 "│                                                          │"
 "│                                                          │"
 "└──────────────────────────────────────────────────────────┘"
-"↑/↓ select  r run  s stop  o open  tab next           ? keys"
+"type to filter  enter choose  esc close                     "

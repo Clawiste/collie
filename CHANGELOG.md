@@ -7,6 +7,9 @@ together: restart the daemon after an upgrade.
 
 - `collie pin <target>` pins a target for every worktree of the repo (`--rm` unpins it), and
   `collie targets` says on each target whether it is `pinned`.
+- In `collie tui`, a searchable list behind the target's name in the header replaces the Targets tab:
+  `1` or a click opens it, pinned targets first, each with its latest result. A click on a star, or
+  `P`, pins a target.
 
 ## 0.2.0 — 2026-12-26
 

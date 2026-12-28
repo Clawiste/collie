@@ -2,6 +2,7 @@ use super::fmt::{SEP, text};
 use super::sidebar::no_targets;
 use super::{App, Focus, Input, Item, SECTIONS, VIEW_CAP};
 use crate::daemon::At as _;
+use crate::daemon::Coded;
 use crate::daemon::pick;
 use crate::eco::Target;
 use crate::logs::Record;
@@ -62,9 +63,19 @@ fn on_sim(target: &Value) -> bool {
         .is_some_and(|n| n.iter().any(|need| need["kind"] == "simulator"))
 }
 
+/// What to tell the person when `pin.set` failed with `err`. The bottom line cuts it at its end,
+/// after its warning of an older daemon.
+pub(super) fn pin_error(err: &anyhow::Error) -> String {
+    if err.downcast_ref::<Coded>().is_some_and(|coded| coded.0 == "unknown_method") {
+        "restart it to pin: stops every process it runs (`collie daemon stop`)".into()
+    } else {
+        format!("{err:#}")
+    }
+}
+
 impl App {
-    fn selected(&self) -> Option<&Item> {
-        self.items.get(self.sel)
+    const fn selected(&self) -> Option<&Item> {
+        self.sel.as_ref()
     }
 
     /// Whether `it` is a target that only builds (kind `build`: an Xcode framework's scheme), so
@@ -140,13 +151,37 @@ impl App {
         }
     }
 
-    /// This worktree's targets, keeping the selection on the same row. Also rebuilds `running` and
-    /// `runs`.
-    fn rebuild_items(&mut self) {
-        let keep = self.selected().map(|i| (i.name.clone(), i.dir.clone()));
-        // Build-only targets (an Xcode workspace's framework schemes, dozens) last.
+    /// Pins `it`, or unpins it.
+    pub(super) fn set_pin(&mut self, it: Item) {
+        let pinned = !self.pins.contains(&it);
+        match Self::req("pin.set", &it, json!({"pinned": pinned})) {
+            Ok(_) => {
+                self.msg = format!("{} {}", if pinned { "pinned" } else { "unpinned" }, it.name);
+                if pinned {
+                    self.pins.push(it);
+                } else {
+                    self.pins.retain(|pin| *pin != it);
+                }
+                self.rebuild_items();
+            }
+            Err(err) => self.msg = pin_error(&err),
+        }
+    }
+
+    /// This worktree's targets. While none is chosen, once the status is known, chooses the first
+    /// live run's here, else the first. Also rebuilds `running`, `runs` and the open target list.
+    pub(super) fn rebuild_items(&mut self) {
+        // Pinned ones first, build-only ones (an Xcode workspace's framework schemes, dozens) last.
         let mut local: Vec<&Target> = self.local.iter().collect();
-        local.sort_by_key(|target| target.kind == "build");
+        local.sort_by_key(|target| {
+            if self.pins.iter().any(|pin| pin.name == target.name && pin.dir == target.dir) {
+                0_u8
+            } else if target.kind == "build" {
+                2
+            } else {
+                1
+            }
+        });
         self.items = local
             .into_iter()
             .map(|target| Item {
@@ -160,12 +195,27 @@ impl App {
         if self.picked().is_none() {
             self.run = None;
         }
-        if let Some(i) =
-            keep.and_then(|(n, dir)| self.items.iter().position(|i| i.name == n && i.dir == dir))
-        {
-            self.sel = i;
+        if self.sel.is_none() && self.status.at("processes").is_array() {
+            let live = self
+                .running
+                .iter()
+                .find(|(section, _)| matches!(*section, "yours" | "agents"))
+                .map(|(_, proc)| proc);
+            self.sel = live.and_then(|proc| {
+                let runs = |it: &&Item| {
+                    it.name == text(&proc["target"]) && it.dir == Path::new(text(&proc["dir"]))
+                };
+                self.items.iter().find(runs).cloned()
+            });
+            let id = live.map(|proc| text(&proc["id"]).to_owned());
+            if self.sel.is_some() {
+                self.run = self.run.take().filter(|run| id.as_ref() != Some(run));
+            } else {
+                self.run = self.run.take().or(id);
+                self.sel = self.items.first().cloned();
+            }
         }
-        self.sel = self.sel.min(self.items.len().saturating_sub(1));
+        self.find_targets();
     }
 
     /// Every live process (`ended_at` null: an ended `collie exec` command stays in `status`),
@@ -190,8 +240,11 @@ impl App {
             .collect();
         running.sort_by_key(|(section, _)| SECTIONS.iter().position(|x| x == section));
         self.running = running;
-        if self.focus == Focus::Running && self.live_row().is_none() {
-            self.focus = self.tab;
+        if self.focus == Focus::Running
+            && self.running.is_empty()
+            && self.status.at("processes").is_array()
+        {
+            self.focus_on(Focus::Logs);
         }
     }
 
@@ -433,14 +486,37 @@ impl App {
         self.load_report();
     }
 
+    /// Asks the daemon for the simulator runtimes and the devices, in the background.
+    fn fetch_sims(&self) {
+        let tx = self.tx.clone();
+        let sims = move || match request_with("sims", json!({}), false) {
+            Ok(reply) => tx.send(json!({"event": "sims", "data": reply})),
+            Err(err) => tx.send(json!({"event": "sims", "error": format!("simulators: {err:#}")})),
+        };
+        drop(thread::spawn(sims));
+    }
+
     pub(super) fn on_event(&mut self, frame: &Value) {
         match frame.at("event").as_str() {
             Some("status") => self.on_status(frame),
             Some("targets") => {
                 let ts = frame.at("data").as_array().cloned().unwrap_or_default();
-                self.local = ts
+                let local: Vec<Target> = ts
                     .iter()
                     .filter_map(|target| serde_json::from_value(target.clone()).ok())
+                    .collect();
+                // An event that only pins or unpins leaves the history and the problems alone. The
+                // status is unknown on (re)connect.
+                let reload = local != self.local || !self.status.at("processes").is_array();
+                self.local = local;
+                self.pins = ts
+                    .iter()
+                    .filter(|target| target["pinned"] == true)
+                    .map(|target| Item {
+                        name: text(&target["name"]).into(),
+                        dir: text(&target["dir"]).into(),
+                        local: true,
+                    })
                     .collect();
                 self.sim = ts
                     .iter()
@@ -450,14 +526,7 @@ impl App {
                 // Here rather than at startup: simulator targets may first arrive after a reconnect
                 // (a fixed collie.toml).
                 if self.runtimes.is_none() && !self.sim.is_empty() {
-                    let tx = self.tx.clone();
-                    let sims = move || match request_with("sims", json!({}), false) {
-                        Ok(reply) => tx.send(json!({"event": "sims", "data": reply})),
-                        Err(err) => tx.send(
-                            json!({"event": "sims", "error": format!("simulators: {err:#}")}),
-                        ),
-                    };
-                    drop(thread::spawn(sims));
+                    self.fetch_sims();
                 }
                 self.msg = text(frame.at("msg")).into();
                 self.no_targets = if self.local.is_empty() {
@@ -468,13 +537,15 @@ impl App {
                 };
                 // With `targets` because both come on (re)connect; runs ending later arrive in
                 // `status`.
-                if let Ok(reply) = request_with("history", json!({}), false) {
+                if reload && let Ok(reply) = request_with("history", json!({}), false) {
                     self.history = reply.at("runs").as_array().cloned().unwrap_or_default();
                 }
                 self.rebuild_items();
                 self.refresh_tests();
                 // For the tab's count; on (re)connect, like the history.
-                self.fetch_problems(false);
+                if reload {
+                    self.fetch_problems(false);
+                }
                 self.sync();
             }
             Some("gone") => self.status = Value::Null,
@@ -537,7 +608,7 @@ impl App {
 
     /// `on_event` for a `status` frame: the new status, and the history when a process left it.
     fn on_status(&mut self, frame: &Value) {
-        let before = self.selected().map(|i| (i.name.clone(), i.dir.clone()));
+        let before = self.selected().cloned();
         let ids = |status: &Value| {
             status["processes"]
                 .as_array()
@@ -557,7 +628,9 @@ impl App {
         self.rebuild_items();
         self.refresh_tests();
         self.refresh_problems();
-        if self.list_open() && self.selected().map(|i| (i.name.clone(), i.dir.clone())) != before {
+        if matches!(self.input, Some(Input::Runtime | Input::Device))
+            && self.selected() != before.as_ref()
+        {
             self.input = None;
         }
         // `subscribe` skipped log events to catch up: reload the tail, keeping the place unless
@@ -578,6 +651,7 @@ impl App {
 mod tests {
     use super::*;
     use ratatui_core::text::Line;
+    use ratatui_crossterm::crossterm::event::KeyCode;
     use std::mem;
     use std::os::unix::fs::symlink;
     use std::sync::mpsc;
@@ -764,5 +838,75 @@ mod tests {
         drop(app.history.pop());
         app.rebuild_items();
         assert_eq!(app.run, None);
+    }
+
+    #[test]
+    fn nothing_chosen_shows_the_first_live_run_then_the_first_pin_then_the_first_target() {
+        let targets = json!(["api", "web", "docs"].map(|name| {
+            json!({
+                "name": name, "ecosystem": "cargo", "dir": "/w", "kind": "binary",
+                "package": null, "needs_port": false, "port": null, "target_dir": null
+            })
+        }));
+        let live = |id: &str, name: &str, kind: &str| {
+            json!({"processes": [{
+                "id": id, "target": name, "dir": "/w", "kind": kind, "holder": "w1:p1",
+                "state": "running", "since": 1_i32, "ended_at": null
+            }]})
+        };
+        let shown = |status: Value, pinned: &str, status_first: bool| {
+            let mut app = App::new(mpsc::channel().0, "/w".into());
+            if status_first {
+                app.status = status.clone();
+                app.rebuild_items();
+            }
+            app.local = serde_json::from_value(targets.clone()).unwrap();
+            app.pins = vec![Item {
+                name: pinned.into(),
+                dir: "/w".into(),
+                local: true,
+            }];
+            app.rebuild_items();
+            app.status = status;
+            app.rebuild_items();
+            (app.current().unwrap().name, app.run)
+        };
+        for status_first in [true, false] {
+            let run = shown(live("1", "web", "binary"), "docs", status_first);
+            assert_eq!(run, ("web".into(), None), "the live run's target, whatever its run");
+            let command = shown(live("2", "lint", "exec"), "docs", status_first);
+            assert_eq!(command, ("lint".into(), Some("2".into())), "a live command");
+            let pin = shown(json!({"processes": []}), "docs", status_first);
+            assert_eq!(pin, ("docs".into(), None), "the first pin");
+            let first = shown(json!({"processes": []}), "", status_first);
+            assert_eq!(first, ("api".into(), None), "the first target");
+        }
+    }
+
+    #[test]
+    fn a_chosen_target_stays_chosen_while_the_list_is_empty() {
+        let targets = json!(["api", "web"].map(|name| {
+            json!({
+                "name": name, "ecosystem": "cargo", "dir": "/w", "kind": "binary",
+                "package": null, "needs_port": false, "port": null, "target_dir": null
+            })
+        }));
+        let mut app = App::new(mpsc::channel().0, "/w".into());
+        app.status = json!({"processes": [{
+            "id": "1", "target": "web", "dir": "/w", "kind": "binary", "holder": "w1:p1",
+            "agent": "claude", "state": "running", "since": 1_i32, "ended_at": null
+        }]});
+        app.local = serde_json::from_value(targets.clone()).unwrap();
+        app.rebuild_items();
+        assert_eq!(app.current().unwrap().name, "web", "the default is the live run's target");
+        for ch in "1api".chars() {
+            _ = app.key(KeyCode::Char(ch));
+        }
+        _ = app.key(KeyCode::Enter);
+        for (local, when) in [(json!([]), "gone"), (targets, "back")] {
+            app.local = serde_json::from_value(local).unwrap();
+            app.rebuild_items();
+            assert_eq!(app.current().unwrap().name, "api", "chosen, with the list {when}");
+        }
     }
 }

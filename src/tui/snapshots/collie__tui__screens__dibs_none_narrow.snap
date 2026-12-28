@@ -2,12 +2,12 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌ targets  tests  history  dibs ───────────────────────────┐"
+"┌ tests  history  dibs ────────────────────────────────────┐"
 "│ no dibs                                                  │"
 "│                                                          │"
 "│                                                          │"
 "└──────────────────────────────────────────────────────────┘"
-"no targets found in /w/shop                                 "
+"no targets found in /w/shop ▾                               "
 "                                                            "
 "┌ logs  problems ──────────────────────────────────── logs ┐"
 "│filter   search                                           │"

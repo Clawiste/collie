@@ -29,12 +29,6 @@ impl App {
                 self.run = Some(id);
                 self.sync_picked();
             }
-            (Act::Select(i), _) => {
-                (self.focus, self.tab) = (Focus::Targets, Focus::Targets);
-                self.run = None;
-                self.sel = i;
-                self.sync_picked();
-            }
             (Act::Tab(tab), _) => {
                 if !self.sidebar {
                     self.act(Act::Sidebar);
@@ -85,7 +79,9 @@ impl App {
                 }
             }
             (
-                input_act @ (Act::Edit(_)
+                input_act @ (Act::Targets
+                | Act::Pin(_)
+                | Act::Edit(_)
                 | Act::Pick(_)
                 | Act::Runtime(_)
                 | Act::Head(_)
@@ -102,7 +98,7 @@ impl App {
         }
     }
 
-    /// `sync` after the user picked a process in the running block, the history or the targets;
+    /// `sync` after the user picked a process in the running block, the history or the target list;
     /// when `leaves_problems`, the problems tab is left for what `report_on` shows, the problem
     /// preview's hold on its logs (`logs_for`) let go.
     fn sync_picked(&mut self) {
@@ -121,8 +117,8 @@ impl App {
                 let rows = self.tree_rows();
                 let Some(row) = rows.get(i) else { return };
                 let name = row.key.split('\t').next().unwrap_or_default();
-                if let Some(index) = self.items.iter().position(|it| it.name == name) {
-                    self.sel = index;
+                if let Some(it) = self.items.iter().find(|it| it.name == name) {
+                    self.sel = Some(it.clone());
                 }
                 (self.test_sel, self.focus, self.tab, self.run) =
                     (i, Focus::Tests, Focus::Tests, None);
@@ -157,7 +153,8 @@ impl App {
                     self.level = Some(Level::Error);
                 }
             }
-            Act::Select(_)
+            Act::Targets
+            | Act::Pin(_)
             | Act::Run(_)
             | Act::Take(_)
             | Act::Stop
@@ -239,7 +236,8 @@ impl App {
                     0,
                 );
             }
-            Act::Select(_)
+            Act::Targets
+            | Act::Pin(_)
             | Act::Run(_)
             | Act::Take(_)
             | Act::Stop
@@ -380,7 +378,8 @@ impl App {
                     Err(err) => format!("{err:#}"),
                 }
             }
-            Act::Select(_)
+            Act::Targets
+            | Act::Pin(_)
             | Act::Run(_)
             | Act::Take(_)
             | Act::Stop
@@ -412,10 +411,12 @@ impl App {
         }
     }
 
-    /// `act` for the inputs: opening one, picking from the open list, and the simulator and
+    /// `act` for the inputs: opening one, picking from the open list, and the pin, simulator and
     /// metadata toggles.
     fn act_input(&mut self, act: Act) {
         match act {
+            Act::Targets => self.open_targets(),
+            Act::Pin(it) => self.set_pin(it),
             // The destination list still opens with physical devices when no runtime is installed.
             Act::Edit(i @ (Input::Runtime | Input::Device))
                 if self.runtimes.as_ref().is_none_or(|runtimes| {
@@ -488,8 +489,7 @@ impl App {
                     self.msg = format!("couldn't save the metadata choice: {err}");
                 }
             }
-            Act::Select(_)
-            | Act::Run(_)
+            Act::Run(_)
             | Act::Take(_)
             | Act::Stop
             | Act::Mark
@@ -517,9 +517,23 @@ impl App {
         }
     }
 
-    /// Picks row `i` of the open runtime or device list.
+    /// Picks row `i` of the open target, runtime or device list.
     fn pick_row(&mut self, i: usize) {
-        match (self.input, self.sim_choice()) {
+        if let Some(Input::Targets { search, rows, .. }) = &self.input {
+            let Some((it, _)) = rows.get(i) else {
+                self.msg = if self.items.is_empty() {
+                    self.no_targets.clone()
+                } else {
+                    format!("no target matching \"{search}\"")
+                };
+                return;
+            };
+            self.sel = Some(it.clone());
+            (self.input, self.run, self.report_sel) = (None, None, None);
+            self.focus_on(Focus::Logs);
+            return self.sync_picked();
+        }
+        match (&self.input, self.sim_choice()) {
             (Some(Input::Runtime), Some((it, _)))
                 if let Some(device) = self.physical_row(i).cloned() =>
             {
@@ -615,7 +629,7 @@ mod tests {
         }]});
         app.act(Act::Problems(true));
         app.proc_id = Some("x".into());
-        app.act(Act::Select(0));
+        app.sync_picked();
         assert!(app.container == ContainerTab::Problems, "another process, no failed run: open");
         // t1 already loaded, as the preview leaves it, so no pick below asks a daemon for its log.
         (app.run, app.proc_id) = (Some("t1".into()), Some("t1".into()));
@@ -624,7 +638,7 @@ mod tests {
         assert!(app.container == ContainerTab::Problems, "the preview stays");
         assert_eq!(app.logs_for.as_deref(), Some("t1"));
         _ = app.key(KeyCode::Tab);
-        assert!(app.focus == Focus::History, "tab re-picks t1 in the history");
+        assert!(app.focus == Focus::History, "tab: the history, t1 still picked");
         assert!(app.container == ContainerTab::Problems, "the same run: still open");
     }
 }

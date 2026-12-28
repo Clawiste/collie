@@ -67,7 +67,6 @@ impl App {
             (running, tabs, right)
         } else {
             let tab_rows = u16::try_from(match self.tab {
-                Focus::Targets => self.items.len(),
                 Focus::History => self.runs.len(),
                 Focus::Dibs => self
                     .leases()
@@ -126,14 +125,14 @@ impl App {
             first.push(("  ".into(), None));
         }
         let Some(it) = self.current() else {
-            if !self.sidebar || self.tab != Focus::Targets {
-                first.push((self.no_targets.clone().dim(), None));
-            }
+            first.push((self.no_targets.clone().dim(), Some(Act::Targets)));
+            first.push((" \u{25be}".blue(), Some(Act::Targets)));
             self.strip(frame, Rect { height: 1, ..area }, first);
             return;
         };
         let shown = self.picked().or_else(|| self.proc_of(&it)).cloned();
-        let mut info = vec![it.name.clone().bold(), " ".into()];
+        first.extend(self.target_button(&it));
+        let mut info = vec![" ".into()];
         match &shown {
             Some(proc) => {
                 info.push(badge(proc));
@@ -212,6 +211,22 @@ impl App {
         if let Some((_, cur)) = self.sim_choice().filter(|_| area.height > 2) {
             self.draw_sim(frame, Rect { y: y2, height: 1, ..area }, narrow, &cur, shown.as_ref());
         }
+    }
+
+    /// The header's name of `it`, which opens the target list, after the star of a target here.
+    fn target_button(&self, it: &Item) -> Vec<(Span<'static>, Option<Act>)> {
+        let mut spans = vec![];
+        if it.local {
+            let star = if self.pins.contains(it) {
+                "\u{2605} ".yellow()
+            } else {
+                "\u{2606} ".dim()
+            };
+            spans.push((star, Some(Act::Pin(it.clone()))));
+        }
+        spans.push((it.name.clone().bold(), Some(Act::Targets)));
+        spans.push((" \u{25be}".blue(), Some(Act::Targets)));
+        spans
     }
 
     /// The header's button line for `it`, whose shown process is `current`.
@@ -526,9 +541,11 @@ impl App {
         let run = match (self.shown_exec(), builds) {
             (true, _) => "",
             (false, true) => "r build  ",
-            (false, false) => "r run  ",
+            (false, false) if self.marked().is_empty() => "r run  ",
+            (false, false) => "r run marked  ",
         };
         match self.input {
+            Some(Input::Targets { .. }) => "type to filter  enter choose  esc close".into(),
             Some(Input::Runtime) => "\u{2191}/\u{2193} move  enter pick  esc close".into(),
             Some(Input::Device) => {
                 "type to filter  \u{2191}/\u{2193} move  enter pick  esc close".into()
@@ -539,19 +556,16 @@ impl App {
                 "\u{2191}/\u{2193} move  enter edit  b all/new  u rescan  p back".into()
             }
             _ if self.focus == Focus::Logs && self.report_on() => {
-                let rerun = if self.report_failures().is_empty() {
-                    run
-                } else {
+                let rerun = if self.report_failure().is_some() {
                     "r rerun it  "
+                } else {
+                    run
                 };
                 format!("\u{2191}/\u{2193} failure  enter open in logs  {rerun}t logs  s stop")
             }
             _ if self.focus == Focus::Logs => {
                 let back = if self.sidebar { "esc back" } else { "z sidebar" };
                 format!("\u{2191}/\u{2193} line  enter expand  {run}s stop  {back}")
-            }
-            _ if self.focus == Focus::Running => {
-                format!("\u{2191}/\u{2193} select  {run}s stop  o open  tab next")
             }
             _ if self.focus == Focus::History => {
                 format!("\u{2191}/\u{2193} run  \u{2190}/\u{2192} section  {run}tab next")
@@ -573,7 +587,7 @@ impl App {
                         "i destination  tab next"
                     }
                     Some(_) => "d device  i runtime",
-                    None => "o open  tab next",
+                    None => "1 target  tab next",
                 };
                 format!("\u{2191}/\u{2193} select  {run}s stop  {sim}")
             }
@@ -691,7 +705,7 @@ mod tests {
     }
 
     #[test]
-    fn the_header_says_why_there_are_no_targets_unless_the_targets_tab_does() {
+    fn the_header_says_why_there_are_no_targets() {
         let mut app = App::new(mpsc::channel().0, "/w".into());
         app.no_targets = "Project.swift found, run `tuist generate`".into();
         let mut term = Terminal::new(TestBackend::new(100, 2)).unwrap();
@@ -699,10 +713,8 @@ mod tests {
             _ = term.draw(|frame| pane.draw_header(frame, frame.area(), false)).unwrap();
             (0..100).map(|x| term.backend().buffer()[(x, 0)].symbol()).collect::<String>()
         };
-        assert!(!header(&mut app).contains("Project.swift"), "the targets tab says it");
-        app.tab = Focus::History;
-        assert!(header(&mut app).contains("Project.swift found"), "another tab is open");
-        (app.tab, app.sidebar) = (Focus::Targets, false);
+        assert!(header(&mut app).contains("Project.swift found"), "with the sidebar");
+        app.sidebar = false;
         assert!(header(&mut app).contains("Project.swift found"), "the sidebar is hidden");
     }
 
@@ -719,7 +731,7 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(100, 2)).unwrap();
         _ = term.draw(|frame| app.draw_header(frame, frame.area(), false)).unwrap();
         let line: String = (0..100).map(|x| term.backend().buffer()[(x, 0)].symbol()).collect();
-        assert!(line.starts_with("app [building] (build only) quiet 12m  "), "{line}");
+        assert!(line.starts_with("app \u{25be} [building] (build only) quiet 12m  "), "{line}");
     }
 
     #[test]
@@ -727,7 +739,6 @@ mod tests {
         let mut app = App::new(mpsc::channel().0, "/w".into());
         for focus in [
             Focus::Running,
-            Focus::Targets,
             Focus::Tests,
             Focus::History,
             Focus::Dibs,

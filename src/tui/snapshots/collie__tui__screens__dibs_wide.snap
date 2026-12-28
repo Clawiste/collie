@@ -2,7 +2,7 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌ targets  tests  history  dibs ───┐api [running :3001]  t1:p1  up 12m                                                  "
+"┌ tests ✗2  history  dibs 4 ───────┐☆ api ▾ [running :3001]  t1:p1  up 12m                                              "
 "│postgres :54320 t1:p1 20m         │ ⟳ restart (r)   ■ stop (s)   ↗ open (o)   ⚑ mark (m)                               "
 "│collie-1 t1:p2 (claude) 2m        │┌ logs  problems ✗1 ⚠2 (+2) ────────────────────────────────────────────────── api ┐"
 "│  iPhone 17 · iOS 26.1            ││filter   search    level all  err  warn  info  source all  build  out  err    meta│"
@@ -26,7 +26,7 @@ expression: terminal.backend()
 "└──────────────────────────────────┘│                                                                                  │"
 "┌running 5─────────────────────────┐│                                                                                  │"
 "│yours                             ││                                                                                  │"
-"│  api [running :3001] t1:p1 12m   ││                                                                                  │"
+"│› api [running :3001] t1:p1 12m   ││                                                                                  │"
 "│  lint [running] (exec) quiet 7m t││                                                                                  │"
 "│agents                            ││                                                                                  │"
 "│  ShopApp [building collie-1] 42/1││                                                                                  │"
