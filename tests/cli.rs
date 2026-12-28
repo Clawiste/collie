@@ -27,6 +27,8 @@ mod harness;
 mod history;
 #[path = "cli/logs.rs"]
 mod logs;
+#[path = "cli/pins.rs"]
+mod pins;
 #[path = "cli/problems.rs"]
 mod problems;
 #[path = "cli/remote.rs"]

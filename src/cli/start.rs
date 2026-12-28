@@ -65,6 +65,7 @@ pub(crate) fn cmd_start(json: bool, cmd: &Cmd, started: Instant) -> Result<i32> 
         Cmd::Daemon { .. }
         | Cmd::Targets
         | Cmd::Sims { .. }
+        | Cmd::Pin { .. }
         | Cmd::Stop { .. }
         | Cmd::Status { .. }
         | Cmd::Events { .. }
