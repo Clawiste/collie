@@ -96,67 +96,12 @@ impl App {
         self.runtimes.as_ref()?.iter().find(|runtime| &runtime["id"] == id)
     }
 
-    /// Devices of the chosen runtime whose name contains the typed text, in simctl's order.
-    pub(super) fn matches(&self) -> Vec<Value> {
-        let Some((_, cur)) = self.sim_choice() else {
-            return vec![];
-        };
-        let needle = self.device.to_lowercase();
-        let devices = self
-            .runtime(cur.at("runtime"))
-            .and_then(|runtime| runtime["devices"].as_array())
-            .cloned()
-            .unwrap_or_default();
-        devices
-            .into_iter()
-            .filter(|device| text(&device["name"]).to_lowercase().contains(&needle))
-            .collect()
-    }
-
-    /// The open list's row labels, and the row holding the current value.
-    pub(super) fn list(&self) -> (Vec<String>, Option<usize>) {
-        let Some((_, cur)) = self.sim_choice() else {
-            return (vec![], None);
-        };
-        let row = |device: &Value| (text(&device["name"]).to_owned(), device["id"].clone());
-        let ((labels, ids), now): ((Vec<_>, Vec<_>), _) = match self.input {
-            Some(Input::Runtime) => {
-                let mut rows: (Vec<_>, Vec<_>) = self.runtimes.iter().flatten().map(row).unzip();
-                for device in &self.physical {
-                    rows.0.push(format!(
-                        "{}{SEP}{}{SEP}{}",
-                        text(&device["name"]),
-                        text(&device["os"]),
-                        text(&device["state"])
-                    ));
-                    rows.1.push(device["udid"].clone());
-                }
-                (
-                    rows,
-                    if cur.at("physical").is_object() {
-                        cur.at("physical").at("udid")
-                    } else {
-                        cur.at("runtime")
-                    },
-                )
-            }
-            Some(Input::Device) => (self.matches().iter().map(row).unzip(), cur.at("device")),
-            _ => return (vec![], None),
-        };
-        let at = ids.iter().position(|id| id == now);
-        (labels, at)
-    }
-
     /// The physical device on row `i` of the open destination list, if that row is one.
     pub(super) fn physical_row(&self, i: usize) -> Option<&Value> {
         let rts = self.runtimes.as_ref().map_or(0, Vec::len);
         self.physical
             .get(i.checked_sub(rts)?)
             .filter(|_| self.input == Some(Input::Runtime))
-    }
-
-    pub(super) const fn list_open(&self) -> bool {
-        matches!(self.input, Some(Input::Runtime | Input::Device))
     }
 
     /// Stores the choice in the daemon; it applies to the next run.

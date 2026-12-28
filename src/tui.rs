@@ -33,6 +33,7 @@ mod fmt;
 mod help;
 mod input;
 mod log_view;
+mod picker;
 mod problems;
 #[cfg(test)]
 mod screens;
