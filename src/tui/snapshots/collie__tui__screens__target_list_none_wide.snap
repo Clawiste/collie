@@ -2,10 +2,10 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌ targets  tests  history  dibs ───┐                                                                                    "
-"│ no targets found in /w/shop      │                                                                                    "
-"│                                  │┌ logs  problems ──────────────────────────────────────────────────────────── logs ┐"
-"│                                  ││filter   search    level all  err  warn  info  source all  build  out  err    meta│"
+"┌ tests  history  dibs ────────────┐no targets found in /w/shop ▾                                                       "
+"│ no ended runs                    │┌ ▏ 0 of 0 ────────────────────────────────────────────────┐                        "
+"│                                  ││ no targets found in /w/shop                              │───────────────── logs ┐"
+"│                                  │└──────────────────────────────────────────────────────────┘build  out  err    meta│"
 "│                                  ││                                                                                  │"
 "│                                  ││                                                                                  │"
 "│                                  ││                                                                                  │"
@@ -35,4 +35,4 @@ expression: terminal.backend()
 "│                                  ││                                                                                  │"
 "│                                  ││                                                                                  │"
 "└──────────────────────────────────┘└──────────────────────────────────────────────────────────────────────────────────┘"
-"↑/↓ select  r run  s stop  o open  tab next                                                                       ? keys"
+"type to filter  enter choose  esc close                                                                                 "

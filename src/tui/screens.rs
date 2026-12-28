@@ -1,11 +1,14 @@
 use super::sidebar::no_targets;
-use super::{App, ContainerTab, Expanded, Focus, Input, Item, Meta, Prompt};
+use super::state::pin_error;
+use super::{Act, App, ContainerTab, Expanded, Focus, Input, Item, Meta, Prompt};
 use crate::STALE;
-use crate::daemon::{At as _, now_ms};
+use crate::daemon::{At as _, coded, now_ms};
 use crate::eco::Level;
 use insta::assert_snapshot;
 use ratatui_core::backend::TestBackend;
+use ratatui_core::layout::Position;
 use ratatui_core::terminal::Terminal;
+use ratatui_crossterm::crossterm::event::KeyCode;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::env;
@@ -253,7 +256,7 @@ fn with_sim(choice: Value) -> App {
         json!({"udid": "u1", "name": "Test iPhone", "os": "iOS 26.1", "state": "connected"}),
         json!({"udid": "u2", "name": "Old iPad", "os": "iOS 18.6", "state": "unavailable"}),
     ];
-    app.sel = 2;
+    app.sel = app.items.get(2).cloned();
     drop(app.sim.insert("ShopApp".into(), choice));
     app
 }
@@ -264,12 +267,179 @@ fn iphone() -> Value {
 }
 
 #[test]
-fn the_targets_tab() {
-    check("targets", &mut shop("api1"), HEIGHT);
-    check("targets_none", &mut empty(), HEIGHT);
-    let mut tuist = empty();
-    tuist.no_targets = "Project.swift found, run `tuist generate`".into();
-    check("targets_none_tuist", &mut tuist, HEIGHT);
+fn the_target_list() {
+    let mut app = shop("api1");
+    app.pins = ["ShopApp", "api"]
+        .map(|name| Item {
+            name: name.into(),
+            dir: ROOT.into(),
+            local: true,
+        })
+        .into();
+    app.rebuild_items();
+    _ = app.key(KeyCode::Char('1'));
+    check("target_list", &mut app, HEIGHT);
+    for ch in "op".chars() {
+        _ = app.key(KeyCode::Char(ch));
+    }
+    check("target_list_filtered", &mut app, HEIGHT);
+    _ = app.key(KeyCode::Char('j'));
+    check("target_list_no_match", &mut app, HEIGHT);
+}
+
+#[test]
+fn the_target_list_without_targets() {
+    let mut app = empty();
+    _ = app.key(KeyCode::Char('1'));
+    check("target_list_none", &mut app, HEIGHT);
+    app.no_targets = "Project.swift found, run `tuist generate`".into();
+    check("target_list_none_tuist", &mut app, HEIGHT);
+    _ = app.key(KeyCode::Enter);
+    assert_eq!(app.msg, app.no_targets, "enter gives the reason the list shows");
+}
+
+#[test]
+fn only_a_chosen_target_replaces_the_run_on_show() {
+    let mut app = shop("web0");
+    let shown = |pane: &App| (pane.run.clone(), pane.current().unwrap().name);
+    let before = shown(&app);
+    for code in [
+        KeyCode::Char('1'),
+        KeyCode::Char('e'),
+        KeyCode::Down,
+        KeyCode::Esc,
+    ] {
+        _ = app.key(code);
+        assert_eq!(shown(&app), before, "{code:?} keeps the run on show");
+    }
+    assert!(app.input.is_none(), "esc closes the list");
+    for digit in ['2', '3', '4'] {
+        _ = app.key(KeyCode::Char(digit));
+        assert_eq!(shown(&app), before, "{digit} keeps the run on show");
+    }
+
+    for ch in "1E2E".chars() {
+        _ = app.key(KeyCode::Char(ch));
+    }
+    _ = app.key(KeyCode::Enter);
+    assert_eq!(shown(&app), (None, "e2e".into()), "enter shows the target");
+    assert!(app.input.is_none(), "enter closes the list");
+    assert_eq!(app.msg, "", "the pane asked the daemon for nothing");
+}
+
+#[test]
+fn the_highlight_stays_on_its_target_when_the_list_is_read_again() {
+    let mut app = shop("api1");
+    _ = app.key(KeyCode::Char('1'));
+    _ = app.key(KeyCode::Down);
+    let highlighted = |pane: &App| match &pane.input {
+        Some(Input::Targets { rows, pick: Some(pick), .. }) => (*pick, rows[*pick].0.name.clone()),
+        _ => panic!("no highlighted target"),
+    };
+    assert_eq!(highlighted(&app), (1, "web".into()));
+    app.pins = vec![Item {
+        name: "ShopApp".into(),
+        dir: ROOT.into(),
+        local: true,
+    }];
+    app.rebuild_items();
+    assert_eq!(highlighted(&app), (2, "web".into()), "a pin moved a row above it");
+}
+
+#[test]
+fn enter_chooses_nothing_once_the_highlighted_target_is_gone() {
+    let mut app = shop("api1");
+    _ = app.key(KeyCode::Char('1'));
+    _ = app.key(KeyCode::Down);
+    app.local.retain(|target| target.name != "web");
+    app.rebuild_items();
+    assert_eq!(app.highlighted(), None, "not the row that took its place");
+    _ = app.key(KeyCode::Enter);
+    assert!(app.list_open(), "enter leaves the list open");
+    assert_eq!(app.current().unwrap().name, "api", "enter chose nothing");
+    assert!(app.msg.contains("is gone"), "enter says why: {}", app.msg);
+    _ = app.key(KeyCode::Down);
+    assert_eq!(app.highlighted(), Some(0), "moving highlights a row again");
+}
+
+#[test]
+fn enter_says_no_match_once_the_only_match_is_gone() {
+    let mut app = shop("api1");
+    for ch in "1web".chars() {
+        _ = app.key(KeyCode::Char(ch));
+    }
+    app.local.retain(|target| target.name != "web");
+    app.rebuild_items();
+    _ = app.key(KeyCode::Enter);
+    assert!(app.list_open(), "enter leaves the list open");
+    assert_eq!(app.msg, "no target matching \"web\"");
+}
+
+#[test]
+fn choosing_a_target_leaves_the_test_of_another() {
+    let mut app = shop("api1");
+    (app.tab, app.focus, app.test_sel) = (Focus::Tests, Focus::Tests, 1);
+    _ = app.open.insert("shop-tests".into());
+    for ch in "1api".chars() {
+        _ = app.key(KeyCode::Char(ch));
+    }
+    _ = app.key(KeyCode::Enter);
+    assert_eq!(app.current().unwrap().name, "api");
+    assert!(app.focus != Focus::Tests, "r would run the test of shop-tests on api");
+    assert_eq!(app.msg, "", "the pane asked the daemon for nothing");
+}
+
+#[test]
+fn a_chosen_test_target_reruns_whole_until_a_failure_is_selected() {
+    let failed = json!({"kind": "test", "state": "failed", "code": 101_i32,
+        "tests": {"passed": 3_i32, "failed": 2_i32}});
+    let mut app = shop_showing(&run("rust1", "shop-tests", 35, 2, &failed));
+    (app.focus, app.report_sel) = (Focus::Logs, Some(1));
+    let screen = |pane: &mut App| {
+        let mut terminal = Terminal::new(TestBackend::new(120, HEIGHT)).unwrap();
+        _ = terminal.draw(|frame| pane.draw(frame)).unwrap();
+        terminal.backend().to_string()
+    };
+    assert!(screen(&mut app).contains("r rerun it"), "a failure is selected");
+    for ch in "1shop-t".chars() {
+        _ = app.key(KeyCode::Char(ch));
+    }
+    _ = app.key(KeyCode::Enter);
+    assert!(app.report_on(), "its report opens");
+    assert_eq!(app.report_failure(), None, "r runs the whole target");
+    assert!(screen(&mut app).contains("r run  t logs"), "the bottom line says so");
+    _ = app.marks.insert("shop-tests\tcart::totals::adds_tax".into());
+    assert!(screen(&mut app).contains("r run marked  t logs"), "r runs only the marked test");
+    _ = app.key(KeyCode::Down);
+    assert!(app.report_failure().is_some(), "moving into the report selects a failure");
+    assert!(screen(&mut app).contains("r rerun it"), "the bottom line says so");
+    assert_eq!(app.msg, "", "the pane asked the daemon for nothing");
+}
+
+#[test]
+fn a_pin_read_again_fetches_nothing_else() {
+    let mut app = shop("api1");
+    let mut targets = serde_json::to_value(&app.local).unwrap();
+    *targets[0].at_mut("pinned") = json!(true);
+    app.on_event(&json!({"event": "targets", "data": targets}));
+    assert!(app.pins.iter().any(|it| it.name == "api"), "the pin shows");
+    assert!(!app.fetching, "the problems aren't fetched again");
+    assert_eq!(app.msg, "", "the pane asked the daemon for nothing");
+}
+
+#[test]
+fn a_star_is_a_click_area_of_its_own() {
+    let mut app = shop("api1");
+    _ = app.key(KeyCode::Char('1'));
+    let mut terminal = Terminal::new(TestBackend::new(120, HEIGHT)).unwrap();
+    _ = terminal.draw(|frame| app.draw(frame)).unwrap();
+    let row = app.hits.iter().find(|(_, act)| matches!(act, Act::Pick(1))).unwrap().0;
+    let clicked = |x: u16| {
+        let at = Position::new(x, row.y);
+        app.hits.iter().rev().find(|(rect, _)| rect.contains(at)).map(|(_, act)| act)
+    };
+    assert!(matches!(clicked(row.x), Some(Act::Pin(it)) if it.name == "web"), "the star");
+    assert!(matches!(clicked(row.x + 4), Some(Act::Pick(1))), "the name");
 }
 
 #[test]
@@ -453,7 +623,7 @@ fn the_simulator_lists() {
 #[test]
 fn a_test_run_report() {
     let mut app = shop("rust1");
-    app.focus = Focus::Logs;
+    (app.focus, app.report_sel) = (Focus::Logs, Some(0));
     check("report", &mut app, HEIGHT);
     let failed = json!({"kind": "test", "state": "failed", "code": 101_i32, "ended_at": ago(0)});
     let counts = json!({"passed": 11_i32, "failed": 1_i32});
@@ -537,7 +707,15 @@ fn a_daemon_of_an_older_build() {
         return;
     }
     *STALE.lock().unwrap() = Some((String::new(), 0));
-    check("daemon_older_build", &mut shop("api1"), HEIGHT);
+    let mut app = shop("api1");
+    check("daemon_older_build", &mut app, HEIGHT);
+    app.msg = pin_error(&coded("unknown_method", "unknown method pin.set"));
+    let whole = "restart it to pin: stops every process it runs (`collie daemon stop`)";
+    for (width, said) in [(60, "restart it to pin"), (120, whole)] {
+        let mut terminal = Terminal::new(TestBackend::new(width, HEIGHT)).unwrap();
+        _ = terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert!(terminal.backend().to_string().contains(said), "{width} columns: {said}");
+    }
 }
 
 #[test]

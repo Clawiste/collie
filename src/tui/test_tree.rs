@@ -44,6 +44,11 @@ impl App {
         tests.filter(|test| test["status"] == "failed").cloned().collect()
     }
 
+    /// The failed test selected in the report, which `r` reruns.
+    pub(super) fn report_failure(&self) -> Option<Value> {
+        self.report_failures().get(self.report_sel?).cloned()
+    }
+
     /// Fetches the shown process's results once it is an ended test run.
     pub(super) fn load_report(&mut self) {
         let Some(id) = self.proc_id.clone() else {
@@ -56,7 +61,7 @@ impl App {
             return;
         }
         let results = request("tests", json!({"process": id})).unwrap_or_default();
-        (self.report_data, self.report_sel) = (Some((id, results)), 0);
+        (self.report_data, self.report_sel) = (Some((id, results)), None);
     }
 
     /// Refetches a local test target's results once a newer run of it has ended, unfolding the
@@ -310,7 +315,7 @@ impl App {
             }
         });
         let failures = self.report_failures();
-        self.report_sel = self.report_sel.min(failures.len().saturating_sub(1));
+        self.report_sel = self.report_sel.map(|sel| sel.min(failures.len().saturating_sub(1)));
         let at = self.failure_rows(&failures, focused, &mut rows);
         let mut timed: Vec<&Value> = self
             .report_data
@@ -370,7 +375,7 @@ impl App {
             let took = test["duration_ms"]
                 .as_u64()
                 .map_or(String::new(), |ms| format!("  {}", secs(ms)));
-            if i == self.report_sel {
+            if Some(i) == self.report_sel {
                 at = rows.len().saturating_add(1);
             }
             let name = Line::from(vec![
@@ -378,7 +383,7 @@ impl App {
                 took.dim(),
             ]);
             rows.push((
-                if focused && i == self.report_sel {
+                if focused && Some(i) == self.report_sel {
                     name.reversed()
                 } else {
                     name

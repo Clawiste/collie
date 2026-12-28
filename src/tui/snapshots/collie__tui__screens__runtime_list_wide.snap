@@ -2,13 +2,13 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌ targets  tests  history  dibs ───┐ShopApp [building collie-1] target 3/7 · 42/130 files  t1:p2 (claude)  up 2m        "
-"│  api [running :3001]             │ ⟳ restart (r)   ■ stop (s)   ↗ open (o)   ⚑ mark (m)                               "
-"│  web                             │sim  iOS 26.1 ▾  iPhone 17 ▾ default  head off  on   slim off  on  except maps   (d "
-"│› ShopApp [building collie-1] 42/1│┌ log┌──────────────────────────────────────┐───────────────────────────── ShopApp ┐"
-"│  shop-tests                      ││filt│ • iOS 26.1                           │o  source all  build  out  err    meta│"
-"│  e2e                             ││    │   iOS 18.6                           │                                      │"
-"│  Core build                      ││    │   Test iPhone · iOS 26.1 · connected │                                      │"
+"┌ tests ✗2  history  dibs 4 ───────┐☆ ShopApp ▾ [building collie-1] target 3/7 · 42/130 files  t1:p2 (claude)  up 2m    "
+"│  fmt ✓ 9m ago · 0s               │ ⟳ restart (r)   ■ stop (s)   ↗ open (o)   ⚑ mark (m)                               "
+"│  shop-tests ✗ 101 35m ago · 2m (o│sim  iOS 26.1 ▾  iPhone 17 ▾ default  head off  on   slim off  on  except maps   (d "
+"│  Core ✗ 65 3h0m ago · 3m (build o│┌ log┌──────────────────────────────────────┐───────────────────────────── ShopApp ┐"
+"│  web ■ 2d2h ago · 45m · shop-fix ││filt│ • iOS 26.1                           │o  source all  build  out  err    meta│"
+"│                                  ││    │   iOS 18.6                           │                                      │"
+"│                                  ││    │   Test iPhone · iOS 26.1 · connected │                                      │"
 "│                                  ││    │   Old iPad · iOS 18.6 · unavailable  │                                      │"
 "│                                  ││    └──────────────────────────────────────┘                                      │"
 "│                                  ││                                                                                  │"

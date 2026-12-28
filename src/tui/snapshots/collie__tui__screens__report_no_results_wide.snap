@@ -2,13 +2,13 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌ targets  tests  history  dibs ───┐one-tests [failed(101)]  t1:p1  took 1m  /w/shop                                    "
-"│› api                             │ ▶ run (r)   ⚑ mark (m)                                                             "
-"│  web                             │┌ logs  report  problems ✗1 ⚠2 (+2) ───────────────────────────── one-tests report ┐"
-"│  ShopApp                         ││no test results: see the logs (t)                                                 │"
-"│  shop-tests                      ││                                                                                  │"
-"│  e2e                             ││                                                                                  │"
-"│  Core build                      ││                                                                                  │"
+"┌ tests ✗2  history  dibs 4 ───────┐one-tests ▾ [failed(101)]  t1:p1  took 1m  /w/shop                                  "
+"│› one-tests ✗ 101 1s ago · 1m     │ ▶ run (r)   ⚑ mark (m)                                                             "
+"│  fmt ✓ 9m ago · 0s               │┌ logs  report  problems ✗1 ⚠2 (+2) ───────────────────────────── one-tests report ┐"
+"│  shop-tests ✗ 101 35m ago · 2m (o││no test results: see the logs (t)                                                 │"
+"│  Core ✗ 65 3h0m ago · 3m (build o││                                                                                  │"
+"│  web ■ 2d2h ago · 45m · shop-fix ││                                                                                  │"
+"│                                  ││                                                                                  │"
 "│                                  ││                                                                                  │"
 "│                                  ││                                                                                  │"
 "│                                  ││                                                                                  │"
@@ -35,4 +35,4 @@ expression: terminal.backend()
 "│                                  ││                                                                                  │"
 "│                                  ││                                                                                  │"
 "└──────────────────────────────────┘└──────────────────────────────────────────────────────────────────────────────────┘"
-"↑/↓ select  r run  s stop  o open  tab next                                                                       ? keys"
+"↑/↓ failure  enter open in logs  r run  t logs  s stop                                                            ? keys"

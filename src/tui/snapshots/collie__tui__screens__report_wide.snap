@@ -2,13 +2,13 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌ targets  tests  history  dibs ───┐shop-tests [failed(101)]  t1:p1  took 2m                                            "
-"│› api [running :3001]             │ ▶ run (r)   ⚑ mark (m)                                                             "
-"│  web                             │┌ logs  report ✗2  problems ✗1 ⚠2 (+2) ───────────────────────── shop-tests report ┐"
-"│  ShopApp [building collie-1] 42/1││✗ 2  ✓ 3  ⊘ 1 · 1.8s · ended 35m ago                                              │"
-"│  shop-tests                      ││✗ cart::totals::adds_tax  320ms                                                   │"
-"│  e2e                             ││  cart.rs:88  assertion `left == right` failed   left: 119  right: 121            │"
-"│  Core build                      ││✗ login::rejects_an_expired_token  1.5s                                           │"
+"┌ tests ✗2  history  dibs 4 ───────┐☆ shop-tests ▾ [failed(101)]  t1:p1  took 2m                                        "
+"│  fmt ✓ 9m ago · 0s               │ ▶ run (r)   ⚑ mark (m)                                                             "
+"│› shop-tests ✗ 101 35m ago · 2m (o│┌ logs  report ✗2  problems ✗1 ⚠2 (+2) ───────────────────────── shop-tests report ┐"
+"│  Core ✗ 65 3h0m ago · 3m (build o││✗ 2  ✓ 3  ⊘ 1 · 1.8s · ended 35m ago                                              │"
+"│  web ■ 2d2h ago · 45m · shop-fix ││✗ cart::totals::adds_tax  320ms                                                   │"
+"│                                  ││  cart.rs:88  assertion `left == right` failed   left: 119  right: 121            │"
+"│                                  ││✗ login::rejects_an_expired_token  1.5s                                           │"
 "│                                  ││  called `Option::unwrap()` on a `None` value                                     │"
 "│                                  ││slowest                                                                           │"
 "│                                  ││     1.5s  login::rejects_an_expired_token                                        │"

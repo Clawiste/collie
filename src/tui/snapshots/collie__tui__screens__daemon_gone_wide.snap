@@ -2,13 +2,13 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌ targets  tests ✗2  history  dibs ┐api not running                                                                     "
-"│› api                             │ ▶ run (r)   ⚑ mark (m)                                                             "
-"│  web                             │┌ logs  problems ✗1 ⚠2 (+2) ────────────────────────────────────────────────── api ┐"
-"│  ShopApp                         ││filter   search    level all  err  warn  info  source all  build  out  err    meta│"
-"│  shop-tests                      ││   Compiling shop v0.4.0 (/w/shop)                                                │"
-"│  e2e                             ││  12:34:00.000 · I · build                                                        │"
-"│  Core build                      ││warning: unused variable: `currency` ▸ +3 lines                                   │"
+"┌ tests ✗2  history  dibs ─────────┐☆ api ▾ not running                                                                 "
+"│  fmt ✓ 9m ago · 0s               │ ▶ run (r)   ⚑ mark (m)                                                             "
+"│  shop-tests ✗ 101 35m ago · 2m (o│┌ logs  problems ✗1 ⚠2 (+2) ────────────────────────────────────────────────── api ┐"
+"│  Core ✗ 65 3h0m ago · 3m (build o││filter   search    level all  err  warn  info  source all  build  out  err    meta│"
+"│  web ■ 2d2h ago · 45m · shop-fix ││   Compiling shop v0.4.0 (/w/shop)                                                │"
+"│                                  ││  12:34:00.000 · I · build                                                        │"
+"│                                  ││warning: unused variable: `currency` ▸ +3 lines                                   │"
 "│                                  ││  12:34:01.000 · W · build                                                        │"
 "│                                  ││listening on 127.0.0.1:3001                                                       │"
 "│                                  ││  12:34:03.000 · I · out                                                          │"
@@ -35,4 +35,4 @@ expression: terminal.backend()
 "│other projects                    ││                                                                                  │"
 "│  site-tests [queued] claude:s1 · ││                                                                                  │"
 "└──────────────────────────────────┘└──────────────────────────────────────────────────────────────────────────────────┘"
-"daemon gone — reconnecting…  │  ↑/↓ select  r run  s stop  o open  tab next                                       ? keys"
+"daemon gone — reconnecting…  │  ↑/↓ select  r run  s stop  1 target  tab next                                     ? keys"

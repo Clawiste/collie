@@ -2,13 +2,13 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌ targets  tests  history  dibs ───┐ShopApp [building collie-1] target 3/7 · 42/130 files  t1:p2 (claude)  up 2m        "
-"│  api [running :3001]             │ ⟳ restart (r)   ■ stop (s)   ↗ open (o)   ⚑ mark (m)                               "
-"│  web                             │sim  iOS 26.1 ▾  iPhone 17 ▾ default  head off  on   slim off  on  except maps   (d "
-"│› ShopApp [building collie-1] 42/1│┌ logs  problems ✗1 ⚠2 (+2) ────────────────────────────────────────────── ShopApp ┐"
-"│  shop-tests                      ││filter   search    level all  err  warn  info  source all  build  out  err    meta│"
-"│  e2e                             ││                                                                                  │"
-"│  Core build                      ││                                                                                  │"
+"┌ tests ✗2  history  dibs 4 ───────┐☆ ShopApp ▾ [building collie-1] target 3/7 · 42/130 files  t1:p2 (claude)  up 2m    "
+"│  fmt ✓ 9m ago · 0s               │ ⟳ restart (r)   ■ stop (s)   ↗ open (o)   ⚑ mark (m)                               "
+"│  shop-tests ✗ 101 35m ago · 2m (o│sim  iOS 26.1 ▾  iPhone 17 ▾ default  head off  on   slim off  on  except maps   (d "
+"│  Core ✗ 65 3h0m ago · 3m (build o│┌ logs  problems ✗1 ⚠2 (+2) ────────────────────────────────────────────── ShopApp ┐"
+"│  web ■ 2d2h ago · 45m · shop-fix ││filter   search    level all  err  warn  info  source all  build  out  err    meta│"
+"│                                  ││                                                                                  │"
+"│                                  ││                                                                                  │"
 "│                                  ││                                                                                  │"
 "│                                  ││                                                                                  │"
 "│                                  ││                                                                                  │"

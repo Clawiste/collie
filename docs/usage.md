@@ -51,5 +51,9 @@ collie pin api       # `collie targets` now says pinned=true on api
 collie pin api --rm  # unpin it
 ```
 
+In `collie tui`, `1` or a click on the target's name in the header opens the list of targets, pinned
+ones first. Type to filter it; enter shows the target and starts nothing. A click on a star pins or
+unpins that target, and `P` the one on show.
+
 All worktrees of the repo share the pin. A pin belongs to the target's folder, so same-named
 binaries in one cargo workspace, which has one folder for all of them, share a pin.
