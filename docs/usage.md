@@ -43,3 +43,13 @@ collie tests "cargo test"                       # newest result per test
 collie run "cargo test" --only tests::parses    # one test, or a group (`tests::dates::`)
 collie run ListCoreTests --runtime 26.5 --device "iPhone 17 Pro Max"
 ```
+
+## Pins
+
+```sh
+collie pin api       # `collie targets` now says pinned=true on api
+collie pin api --rm  # unpin it
+```
+
+All worktrees of the repo share the pin. A pin belongs to the target's folder, so same-named
+binaries in one cargo workspace, which has one folder for all of them, share a pin.

@@ -23,6 +23,7 @@ collie logs --since "$cursor" --level warn      # only what happened since, only
 - [Logs without re-reading](docs/usage.md#logs-without-re-reading)
 - [Waiting](docs/usage.md#waiting)
 - [Tests](docs/usage.md#tests)
+- [Pins](docs/usage.md#pins)
 - [iOS](docs/ios.md)
 - [Dibs](docs/dibs.md)
 - [Who owns what](docs/dibs.md#who-owns-what)

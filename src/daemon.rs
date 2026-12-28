@@ -37,6 +37,7 @@ mod leases;
 mod lifecycle;
 mod methods;
 mod output;
+mod pins;
 mod prepare;
 mod problems;
 mod profiles;
@@ -498,8 +499,8 @@ async fn detect(cwd: &Path) -> Result<Vec<Target>> {
     task::spawn_blocking(move || eco::detect_all(&dir)).await?
 }
 
-/// The repo a simulator choice is stored under: its git common dir, so all worktrees of a repo
-/// share it.
+/// The repo a simulator choice or a pin is stored under: its git common dir, so all worktrees of a
+/// repo share it.
 fn repo_of(dir: &Path) -> String {
     git(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"])
         .unwrap_or_else(|| dir.to_string_lossy().into())

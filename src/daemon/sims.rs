@@ -1,3 +1,4 @@
+use super::pins;
 use super::{At as _, Shared, coded, detect, repo_of};
 use crate::eco::{self, Platform, Resource, Sim, SimKind, Target};
 use anyhow::{Context as _, Result, bail};
@@ -246,13 +247,17 @@ pub(super) async fn destination(
     .await?
 }
 
-/// `targets`: the targets in `cwd`, each with what it needs, the profiles its `collie.toml` defines
-/// and, unless `params["sims"]` is false, its simulator choice.
+/// `targets`: the targets in `cwd`, each with what it needs, whether it is pinned, the profiles its
+/// `collie.toml` defines and, unless `params["sims"]` is false, its simulator choice.
 pub(super) async fn targets(daemon: &Shared, cwd: &Path, params: &Value) -> Result<Value> {
     let detected = detect(cwd).await?;
     let path = daemon.dir.join("sims.json");
     let sims = params["sims"] != false;
+    let pins_path = daemon.dir.join("pins.json");
     let ts = task::spawn_blocking(move || {
+        let pinned = pins::read(&pins_path).unwrap_or_default();
+        // Each folder's place in `pins.json`, asked of git once and only when something is pinned.
+        let mut places = HashMap::new();
         // Each platform's lists, read once.
         let (mut rts, mut phys) = (HashMap::new(), HashMap::new());
         // Each collie.toml's profile names, read once.
@@ -281,6 +286,16 @@ pub(super) async fn targets(daemon: &Shared, cwd: &Path, params: &Value) -> Resu
                     }
                 }
                 *shown.at_mut("needs") = json!(needs);
+                *shown.at_mut("pinned") = (!pinned.is_empty() && {
+                    let (repo, folder) = places
+                        .entry(target.dir.clone())
+                        .or_insert_with(|| pins::place(&target.dir));
+                    pinned
+                        .get(repo)
+                        .and_then(|folders| folders.get(folder))
+                        .is_some_and(|names| names.contains(&target.name))
+                })
+                .into();
                 let names = match profiles.entry(target.dir.clone()) {
                     Entry::Occupied(known) => known.into_mut(),
                     Entry::Vacant(slot) => slot.insert(

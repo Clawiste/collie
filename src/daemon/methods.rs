@@ -1,6 +1,7 @@
 use super::dibs::{acquire, release};
 use super::feed::events;
 use super::history::{follow, history, read_logs};
+use super::pins::set_pin;
 use super::problems::problems;
 use super::remote_copy::prune_dir;
 use super::results::tests;
@@ -60,6 +61,7 @@ pub(super) async fn call(daemon: &Shared, method: &str, params: &Value) -> Resul
         "sims" => sims(daemon).await,
         "sim.template" => template(daemon, &cwd, target, holder, params).await,
         "sim.set" => set_sim(daemon, &cwd, target, params).await,
+        "pin.set" => set_pin(daemon, &cwd, target, params).await,
         "run" => run(daemon, &cwd, target.context("missing target")?, holder, params, false).await,
         "build" => run(daemon, &cwd, target.context("missing target")?, holder, params, true).await,
         "exec" => run_exec(daemon, &cwd, holder, params).await,

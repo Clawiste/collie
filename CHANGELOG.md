@@ -3,6 +3,11 @@
 Every release of collie, newest first. The CLI, the daemon and the files collie saves change
 together: restart the daemon after an upgrade.
 
+## 0.3.0 — Unreleased
+
+- `collie pin <target>` pins a target for every worktree of the repo (`--rm` unpins it), and
+  `collie targets` says on each target whether it is `pinned`.
+
 ## 0.2.0 — 2026-12-26
 
 - `collie events` prints what changed since a cursor, processes, dibs, build slots and log records,

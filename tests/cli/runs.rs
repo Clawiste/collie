@@ -90,6 +90,7 @@ fn a_profile_runs_only_where_its_keys_apply() {
         .iter()
         .find(|target| target["name"] == "dev");
     assert_eq!(dev.unwrap()["profiles"], serde_json::json!(["german", "plain"]), "{targets}");
+    assert_eq!(dev.unwrap()["pinned"], false, "{targets}");
     let logs = || fs::read_dir(daemon.0.join("logs")).map_or(0, Iterator::count);
     let before = logs();
     let (german_ok, german) = daemon.collie_in(&repo, &["run", "dev", "--profile", "german"]);

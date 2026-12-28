@@ -70,7 +70,12 @@ collie status                    # this worktree's processes, your dibs, the bui
 collie status --all              # every worktree's, and everyone's dibs
 collie status --json             # the whole snapshot: every process and dibs, who holds it, slots
 collie stop [<target>…]          # default: everything you hold
+collie pin <target> [--rm]       # pin or unpin it for the user, in every worktree of this repo
 ```
+
+`targets --json` says `pinned: true` or `false` on every target. A pin belongs to the target's
+folder, so to pin one of two same-named targets of packages in different folders, run `collie pin`
+in its folder. Same-named binaries in one cargo workspace share one folder, so they share a pin.
 
 `stop`, `wait` and `logs` take target names or process ids: a name finds this worktree's
 processes, an id any worktree's. When nothing here has that name, they fail with `not_found`

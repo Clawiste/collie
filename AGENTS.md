@@ -36,7 +36,7 @@ or `ADMIN` for them. When it says anything else, or you can't tell, follow
 | Part | Owns |
 | --- | --- |
 | `src/main.rs`, `src/cli/` | the clap definitions, the dispatch, the daemon client; each command's text output |
-| `src/daemon.rs`, `src/daemon/` | the per-user daemon on a Unix socket: every process, dib, simulator, build slot and log, and offload to a remote Mac (`remote*.rs`) |
+| `src/daemon.rs`, `src/daemon/` | the per-user daemon on a Unix socket: every process, dib, simulator, pin, build slot and log, and offload to a remote Mac (`remote*.rs`) |
 | `src/tui.rs`, `src/tui/` | the Collie pane |
 | `src/eco.rs`, `src/eco/` | ecosystems (cargo, node, Xcode, `collie.toml` tasks), device platforms, the Xcode launch scripts |
 | `src/builds.rs`, `src/logs.rs` | build slots and pressure; log records |
@@ -56,7 +56,7 @@ or `ADMIN` for them. When it says anything else, or you can't tell, follow
   `eco/diagnostics.rs`; device platforms one per file beside `eco/platform.rs`, registered in
   `PLATFORMS`.
 - Daemon: a new socket method is one arm in `daemon/methods.rs` `call`, which parses `params` and
-  calls a fn in its domain file (`dibs`, `run`, `sims`, `problems`, `results`, `remote`, …);
+  calls a fn in its domain file (`dibs`, `run`, `sims`, `pins`, `problems`, `results`, `remote`, …);
   `Proc`/`State`/`Daemon` and their fields stay in `src/daemon.rs`.
 - TUI: a view (sidebar tab, pane) is one file in `src/tui/` holding its `draw_*` and the `impl App`
   methods that build its rows; key and mouse handling stay in `tui/input.rs`, `act` and its
@@ -314,9 +314,9 @@ the same change.
 - The CLI, the daemon, wire JSON and saved state change together, with no compatibility for older
   collie versions: no aliases, old formats or old-daemon fallbacks, and no `#[serde(default)]` added
   only for files written by an older build. Picking up a new daemon is the user's restart.
-- Saved state lives in the state dir: `leases.json`, `devices.json`, `sims.json`, `history.jsonl`,
-  `prepared.json`, `stale-warned.json`, `desktop.json`, and the pane's `tui.json`. Change a shape
-  there and in its readers in the same commit.
+- Saved state lives in the state dir: `leases.json`, `devices.json`, `sims.json`, `pins.json`,
+  `history.jsonl`, `prepared.json`, `stale-warned.json`, `desktop.json`, and the pane's `tui.json`.
+  Change a shape there and in its readers in the same commit.
 - Two such reads predate this rule: `Sim.slim` and `Sim.platform` in `eco/platform.rs`.
   `platform`'s default also serves its current `skip_serializing_if = "is_ios"`, so it isn't purely
   back-compat. Don't add more.

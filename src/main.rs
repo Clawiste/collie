@@ -11,8 +11,8 @@ mod tui;
 use anyhow::{Context as _, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use cli::{
-    cmd_events, cmd_history, cmd_lease, cmd_logs, cmd_problems, cmd_sims, cmd_start, cmd_status,
-    cmd_tests, cmd_wait, print,
+    cmd_events, cmd_history, cmd_lease, cmd_logs, cmd_pin, cmd_problems, cmd_sims, cmd_start,
+    cmd_status, cmd_tests, cmd_wait, print,
 };
 use daemon::{At as _, Coded, coded};
 #[cfg(test)]
@@ -215,6 +215,15 @@ enum Cmd {
     Sims {
         #[command(subcommand)]
         cmd: Option<SimsCmd>,
+    },
+    #[command(
+        about = "Pin <target>, for every worktree of this repo; `targets` shows it as pinned"
+    )]
+    Pin {
+        target: String,
+        /// Unpin it instead.
+        #[arg(long)]
+        rm: bool,
     },
     #[command(about = "Stop each <target>, or every process held by this caller")]
     Stop { targets: Vec<String> },
@@ -577,6 +586,7 @@ fn run(cli: &Cli) -> Result<i32> {
         Cmd::Targets => out(request("targets", json!({}))?),
         Cmd::Run { .. } | Cmd::Exec { .. } => return cmd_start(cli.json, &cli.cmd, started),
         Cmd::Sims { cmd } => cmd_sims(cli.json, cmd.as_ref())?,
+        Cmd::Pin { target, rm } => out(cmd_pin(target, *rm)?),
         Cmd::Stop { targets } => {
             let mut unique: Vec<&String> = vec![];
             for target in targets {
