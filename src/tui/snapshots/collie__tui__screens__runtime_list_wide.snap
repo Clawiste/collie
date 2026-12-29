@@ -2,7 +2,7 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌ tests ✗2  history  dibs 4 ───────┐☆ ShopApp ▾ [building collie-1] target 3/7 · 42/130 files  t1:p2 (claude)  up 2m    "
+"┌ history  dibs 4 ─────────────────┐☆ ShopApp ▾ [building collie-1] target 3/7 · 42/130 files  t1:p2 (claude)  up 2m    "
 "│  fmt ✓ 9m ago · 0s               │ ⟳ restart (r)   ■ stop (s)   ↗ open (o)   ⚑ mark (m)                               "
 "│  shop-tests ✗ 101 35m ago · 2m (o│sim  iOS 26.1 ▾  iPhone 17 ▾ default  head off  on   slim off  on  except maps   (d "
 "│  Core ✗ 65 3h0m ago · 3m (build o│┌ log┌──────────────────────────────────────┐───────────────────────────── ShopApp ┐"

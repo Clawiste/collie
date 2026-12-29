@@ -23,6 +23,7 @@ use std::io;
 use std::mem;
 use std::panic;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -62,10 +63,9 @@ const NARROW: u16 = 70;
 /// `elsewhere` for the last two; `place` splits it.
 const SECTIONS: [&str; 4] = ["yours", "agents", "other worktrees", "other projects"];
 
-/// The sidebar's tabs, in strip order (keys `2`–`4`), with a label and a short one for a narrow
+/// The sidebar's tabs, in strip order (keys `3` and `4`), with a label and a short one for a narrow
 /// strip.
-const TABS: [(Focus, &str, &str); 3] = [
-    (Focus::Tests, "tests", "test"),
+const TABS: [(Focus, &str, &str); 2] = [
     (Focus::History, "history", "hist"),
     (Focus::Dibs, "dibs", "dibs"),
 ];
@@ -101,22 +101,43 @@ enum Input {
     Help,
 }
 
-/// The running block, one of the `TABS`, or the container (its logs, report or problems tab).
+/// The running block, one of the `TABS`, or the container (its logs, problems or tests tab).
 #[derive(Clone, Copy, PartialEq)]
 enum Focus {
     Running,
-    Tests,
     History,
     Dibs,
     Logs,
 }
 
-/// The container's tab: the shown process's (its logs, or its report by `report_on`), or this
-/// worktree's problems.
+/// The container's tab: the shown process's logs, this worktree's problems, or the test results of
+/// the target on show (only while it `has_tests`).
 #[derive(Clone, Copy, PartialEq)]
 enum ContainerTab {
-    Process,
-    Problems,
+    Logs,
+    /// `from_tests`: `p` goes back to the tests, else to the logs.
+    Problems {
+        from_tests: bool,
+    },
+    Tests,
+}
+
+/// What a failed test run that comes on show does to the container: the person's last choice
+/// between a target's logs and its tests (`t`, `2` or a click on a tab), for the session.
+#[derive(Clone, Copy, PartialEq)]
+enum OnFailure {
+    OpenTests,
+    StayOnLogs,
+}
+
+/// A row of the tests tab, by its `TreeRow::key`. A failed test is listed above the tree and again
+/// in it, and a test can have the key of the group beside it. Several tests of a run can share a
+/// key, so theirs has which of them it is, counted from 1.
+#[derive(Clone, PartialEq)]
+enum TestRow {
+    Failure(String, usize),
+    Test(String, usize),
+    Group(String),
 }
 
 #[derive(
@@ -233,37 +254,44 @@ enum Act {
     Tab(Focus),
     /// Hide or show the sidebar.
     Sidebar,
-    /// Select row `i` of the tests tab.
-    Test(usize),
-    /// Mark or unmark row `i` of the tests tab.
-    Check(usize),
+    /// Select this row of the tests tab.
+    Test(TestRow),
+    /// Mark or unmark this row of the tests tab.
+    Check(TestRow),
     /// Select row `i` of the problems tab.
     Problem(usize),
     /// Show only the problems this branch added (true), or all.
     ProblemsNew(bool),
     /// Show only problems of this kind; again, all.
     ProblemsKind(&'static str),
-    /// Show the report (true) or the logs of a test run, leaving the problems tab.
-    View(bool),
-    /// Open the problems tab (true), or leave it for the logs or the report.
-    Problems(bool),
+    /// Open this tab of the container.
+    View(ContainerTab),
     /// Open a test failure of this process in its logs at this cursor; without one, its error
     /// records.
     Failure(String, Option<String>),
 }
 
-/// A row of the tests tab (a test target at depth 0, a group of its tests, or a test) or of the
-/// problems tab (a file, or a problem in it).
+/// A row of the tests tab (a group of tests, or a test) or of the problems tab (a file, or a
+/// problem in it).
 struct TreeRow {
     depth: usize,
-    /// The target's name; for a group or test the target's name, a tab, and its path joined by the
-    /// results' `sep`. A problems row's starts `problems\t`.
+    /// The target's name, a tab, and the group's or test's path joined by the results' `sep`. A
+    /// problems row's starts `problems\t`.
     key: String,
     label: String,
     /// On a test's or a problem's row.
     item: Option<Value>,
     failed: usize,
     total: usize,
+}
+
+/// `test_rows()`'s last answer with what it read, so it is built again when one of those changes.
+/// Results are the same only as the very same `Rc`: a run fetched twice may answer differently.
+struct TestRows {
+    target: String,
+    results: Option<Rc<Value>>,
+    open: HashSet<String>,
+    rows: Rc<[(TestRow, TreeRow)]>,
 }
 
 struct App {
@@ -287,6 +315,9 @@ struct App {
     pick: usize,
     /// This worktree's targets, as the target list orders them: see `rebuild_items`.
     items: Vec<Item>,
+    /// The test ones of `items`, as of the last list that wasn't empty: `targets` is empty for a
+    /// moment while a manifest is rewritten.
+    test_targets: Vec<Item>,
     status: Value,
     /// The chosen target, kept while `items` lacks it; None until `rebuild_items` sets the default.
     sel: Option<Item>,
@@ -344,25 +375,20 @@ struct App {
     run: Option<String>,
     /// Each local test target's results (`tests`' target form, null for none), by name, with the
     /// newest ended run they were fetched after.
-    results: HashMap<String, (String, Value)>,
+    results: HashMap<String, (String, Rc<Value>)>,
     /// The tests tab's unfolded rows, by `TreeRow::key`.
     open: HashSet<String>,
+    tests_built: RefCell<Option<TestRows>>,
     /// Marked tests and groups as `<target>\t<test or group id>` (`row_id`), all of one target.
     marks: HashSet<String>,
-    test_sel: usize,
-    /// The choice between the report and the logs of a test run (`t`, or a click on their tab),
-    /// for the session; None: `report_on`'s default.
-    report: Option<bool>,
-    /// The container's tab; the problems stay open as other processes are picked, until one is an
-    /// ended test run with failures (`sync_picked`).
+    /// The selected row of the tests tab; None until the person moves into it.
+    test_sel: Option<TestRow>,
+    /// The container's tab; it stays open as other processes are picked, until one is an ended test
+    /// run with failures (`sync_picked`).
     container: ContainerTab,
+    on_failure: OnFailure,
     /// The shown process's results (`tests`' process form, null for none), by its id.
-    report_data: Option<(String, Value)>,
-    /// The selected failure in the report; None until the person moves into it.
-    report_sel: Option<usize>,
-    /// The process whose failure was opened in its logs: they show instead of its report, leaving
-    /// `report` as it is.
-    logs_for: Option<String>,
+    report_data: Option<(String, Rc<Value>)>,
     /// `problems`' last answer for this worktree (null before the first), and whether a request is
     /// out.
     problems: Value,
@@ -612,6 +638,7 @@ impl App {
             device: String::new(),
             pick: 0,
             items: vec![],
+            test_targets: vec![],
             status: json!({}),
             sel: None,
             view: vec![],
@@ -648,13 +675,12 @@ impl App {
             run: None,
             results: HashMap::new(),
             open: HashSet::new(),
+            tests_built: RefCell::default(),
             marks: HashSet::new(),
-            test_sel: 0,
-            report: None,
-            container: ContainerTab::Process,
+            test_sel: None,
+            container: ContainerTab::Logs,
+            on_failure: OnFailure::OpenTests,
             report_data: None,
-            report_sel: None,
-            logs_for: None,
             problems: Value::Null,
             fetching: false,
             problems_new: false,

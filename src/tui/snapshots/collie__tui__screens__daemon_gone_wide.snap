@@ -2,7 +2,7 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌ tests ✗2  history  dibs ─────────┐☆ api ▾ not running                                                                 "
+"┌ history  dibs ───────────────────┐☆ api ▾ not running                                                                 "
 "│  fmt ✓ 9m ago · 0s               │ ▶ run (r)   ⚑ mark (m)                                                             "
 "│  shop-tests ✗ 101 35m ago · 2m (o│┌ logs  problems ✗1 ⚠2 (+2) ────────────────────────────────────────────────── api ┐"
 "│  Core ✗ 65 3h0m ago · 3m (build o││filter   search    level all  err  warn  info  source all  build  out  err    meta│"
