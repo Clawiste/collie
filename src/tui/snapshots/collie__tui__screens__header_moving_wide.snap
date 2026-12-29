@@ -2,9 +2,9 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌ tests ✗2  history  dibs 4 ───────┐one ▾ [building → macmini] quiet 9m  t1:p1  up 9m  moving to macmini  /w/shop       "
+"┌ history  dibs 4 ─────────────────┐one ▾ [building → macmini] quiet 9m  t1:p1  up 9m  moving to macmini  /w/shop       "
 "│  fmt ✓ 9m ago · 0s               │ ⟳ restart (r)   ■ stop (s)   ⚑ mark (m)                                            "
-"│  shop-tests ✗ 101 35m ago · 2m (o│┌ logs  report  problems ✗1 ⚠2 (+2) ────────────────────────────────────────── one ┐"
+"│  shop-tests ✗ 101 35m ago · 2m (o│┌ logs  problems ✗1 ⚠2 (+2)  tests ─────────────────────────────────────────── one ┐"
 "│  Core ✗ 65 3h0m ago · 3m (build o││filter   search    level all  err  warn  info  source all  build  out  err    meta│"
 "│  web ■ 2d2h ago · 45m · shop-fix ││                                                                                  │"
 "│                                  ││                                                                                  │"
@@ -35,4 +35,4 @@ expression: terminal.backend()
 "┌running 1─────────────────────────┐│                                                                                  │"
 "│› one [building → macmini] quiet 9││                                                                                  │"
 "└──────────────────────────────────┘└──────────────────────────────────────────────────────────────────────────────────┘"
-"↑/↓ select  r run  s stop  1 target  tab next                                                                     ? keys"
+"↑/↓ select  r restart  s stop  1 target  tab next                                                                 ? keys"

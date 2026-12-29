@@ -1,5 +1,5 @@
 use super::fmt::text;
-use super::{Act, App, Col, ContainerTab, Expanded, Focus, Input, Prompt, TABS};
+use super::{Act, App, Col, ContainerTab, Expanded, Focus, Input, Prompt, TABS, TestRow};
 use crate::daemon::At as _;
 use ratatui_core::layout::Position;
 use ratatui_core::style::Modifier;
@@ -8,12 +8,13 @@ use std::collections::HashSet;
 
 /// Every key and mouse action as the help screen (`?`) lists them: where it works, the key, what
 /// it does. Here, beside `key`, so a key added to one is added to the other.
-pub(super) const KEYS: [(&str, &str, &str); 57] = [
+pub(super) const KEYS: [(&str, &str, &str); 56] = [
     ("anywhere", "q", "quit"),
     ("anywhere", "?", "these keys; ? or esc closes"),
     ("anywhere", "tab \u{21e7}tab", "next / previous block"),
     ("anywhere", "1", "choose a target"),
-    ("anywhere", "2-4", "tests, history, dibs"),
+    ("anywhere", "2", "the target's tests"),
+    ("anywhere", "3-4", "history, dibs"),
     ("anywhere", "P", "pin / unpin the target"),
     ("anywhere", "z", "hide / show the sidebar"),
     ("anywhere", "j/k \u{2191}/\u{2193}", "move in the focused list"),
@@ -21,7 +22,7 @@ pub(super) const KEYS: [(&str, &str, &str); 57] = [
     ("anywhere", "F", "rerun the failed tests"),
     ("anywhere", "s", "stop"),
     ("anywhere", "o", "open its port or simulator"),
-    ("anywhere", "t", "report / logs"),
+    ("anywhere", "t", "tests / logs"),
     ("anywhere", "p", "problems / back"),
     ("anywhere", "f", "filter the logs"),
     ("anywhere", "/", "search the logs"),
@@ -37,14 +38,12 @@ pub(super) const KEYS: [(&str, &str, &str); 57] = [
     ("logs, from anywhere", "c", "clear"),
     ("logs, from anywhere", "g G", "top / end (home end)"),
     ("logs, from anywhere", "pgup pgdn", "a page up / down"),
-    ("report", "j/k \u{2191}/\u{2193}", "select a failure"),
-    ("report", "enter", "open it in the logs"),
-    ("report", "r", "rerun the selected failure"),
-    ("tests tab", "enter", "fold / open a failure"),
-    ("tests tab", "\u{2190}/\u{2192}", "fold / unfold"),
-    ("tests tab", "space", "mark a test or group"),
-    ("tests tab", "r", "run it, or the marked"),
-    ("tests tab", "esc", "unmark all"),
+    ("tests", "j/k \u{2191}/\u{2193}", "select a test or group"),
+    ("tests", "enter", "open a failure / fold"),
+    ("tests", "\u{2190}/\u{2192}", "fold / unfold"),
+    ("tests", "space", "mark a test or group"),
+    ("tests", "r", "the marked, else it, else all"),
+    ("tests", "esc", "unmark all / back"),
     ("problems", "enter", "edit at the line / fold"),
     ("problems", "\u{2190}/\u{2192}", "fold / unfold"),
     ("problems", "b", "new only / all"),
@@ -105,13 +104,24 @@ impl App {
             KeyCode::Char('?') => self.act(Act::Edit(Input::Help)),
             KeyCode::Char('z') => self.act(Act::Sidebar),
             KeyCode::Char('1') => self.act(Act::Targets),
-            KeyCode::Char(digit @ '2'..='4') => {
-                if let Some(&(tab, ..)) = TABS.get("234".find(digit).unwrap_or_default()) {
+            KeyCode::Char('t') if self.container == ContainerTab::Tests => {
+                self.act(Act::View(ContainerTab::Logs));
+            }
+            KeyCode::Char('2' | 't') => self.act(Act::View(ContainerTab::Tests)),
+            KeyCode::Char(digit @ '3'..='4') => {
+                if let Some(&(tab, ..)) = TABS.get("34".find(digit).unwrap_or_default()) {
                     self.act(Act::Tab(tab));
                 }
             }
             KeyCode::Tab if self.sidebar => self.cycle_focus(false),
             KeyCode::BackTab if self.sidebar => self.cycle_focus(true),
+            KeyCode::Esc
+                if self.focus == Focus::Logs
+                    && self.container == ContainerTab::Tests
+                    && !self.marked().is_empty() =>
+            {
+                self.marks.clear();
+            }
             KeyCode::Esc if self.focus == Focus::Logs && self.sidebar => {
                 self.focus = match (self.live_row(), &self.run) {
                     (Some(_), _) => Focus::Running,
@@ -122,16 +132,15 @@ impl App {
                     self.tab = Focus::History;
                 }
             }
-            KeyCode::Char('t')
-                if self
-                    .shown()
-                    .is_some_and(|proc| proc["kind"] == "test" || !proc["tests"].is_null()) =>
-            {
-                self.act(Act::View(!self.report_on()));
-            }
-            KeyCode::Char('p') => {
-                self.act(Act::Problems(self.container != ContainerTab::Problems));
-            }
+            KeyCode::Char('p') => match self.container {
+                ContainerTab::Problems { from_tests: true } if self.has_tests() => {
+                    self.act(Act::View(ContainerTab::Tests));
+                }
+                ContainerTab::Problems { .. } => self.container = ContainerTab::Logs,
+                ContainerTab::Logs | ContainerTab::Tests => {
+                    self.act(Act::View(self.problems_tab()));
+                }
+            },
             KeyCode::Backspace
             | KeyCode::Enter
             | KeyCode::Left
@@ -163,37 +172,13 @@ impl App {
         true
     }
 
-    /// `key` in the focused logs, a test run's report or the dibs tab; any other key, and every
-    /// key on the problems tab, goes on to `key_tabs`.
+    /// `key` in the focused logs or the dibs tab; any other key, and every key on the problems or
+    /// the tests tab, goes on to `key_tabs`.
     fn key_focused(&mut self, code: KeyCode) {
-        if self.focus == Focus::Logs && self.container == ContainerTab::Problems {
+        if self.focus == Focus::Logs && self.container != ContainerTab::Logs {
             return self.key_tabs(code);
         }
         match code {
-            KeyCode::Char('j') | KeyCode::Down if self.focus == Focus::Logs && self.report_on() => {
-                let last = self.report_failures().len().saturating_sub(1);
-                self.report_sel =
-                    Some(self.report_sel.map_or(0, |sel| sel.saturating_add(1)).min(last));
-            }
-            KeyCode::Char('k') | KeyCode::Up if self.focus == Focus::Logs && self.report_on() => {
-                self.report_sel = Some(self.report_sel.unwrap_or_default().saturating_sub(1));
-            }
-            KeyCode::Enter if self.focus == Focus::Logs && self.report_on() => {
-                let sel = self.report_sel.unwrap_or_default();
-                let failure = self.report_failures().get(sel).map(|test| {
-                    (
-                        text(test.at("process")).to_owned(),
-                        test.at("failure").at("cursor").as_str().map(String::from),
-                    )
-                });
-                let build = self
-                    .shown()
-                    .filter(|proc| proc["stage"] == "unbuilt" && !proc["ended_at"].is_null())
-                    .map(|proc| (text(&proc["id"]).to_owned(), None));
-                if let Some((id, cursor)) = failure.or(build) {
-                    self.act(Act::Failure(id, cursor));
-                }
-            }
             KeyCode::Char('j') | KeyCode::Down if self.focus == Focus::Logs => {
                 self.step_record(true);
             }
@@ -345,7 +330,8 @@ impl App {
 
     /// `key` in the problems tab; any other key goes on to `key_tests`.
     fn key_tabs(&mut self, code: KeyCode) {
-        let problems = self.focus == Focus::Logs && self.container == ContainerTab::Problems;
+        let problems =
+            self.focus == Focus::Logs && matches!(self.container, ContainerTab::Problems { .. });
         match code {
             KeyCode::Enter | KeyCode::Left | KeyCode::Right if problems => {
                 let rows = self.problem_rows();
@@ -429,37 +415,42 @@ impl App {
 
     /// `key` in the tests tab; any other key goes on to `key_actions`.
     fn key_tests(&mut self, code: KeyCode) {
+        let on_tests = self.focus == Focus::Logs && self.container == ContainerTab::Tests;
         match code {
-            KeyCode::Enter if self.focus == Focus::Tests => {
-                let rows = self.tree_rows();
-                let Some(row) = rows.get(self.test_sel) else {
-                    return;
-                };
-                match &row.item {
-                    Some(test) if test.at("status") == "failed" => self.act(Act::Failure(
-                        text(test.at("process")).into(),
-                        test.at("failure").at("cursor").as_str().map(String::from),
-                    )),
-                    None if !self.open.remove(&row.key) => _ = self.open.insert(row.key.clone()),
-                    _ => {}
+            KeyCode::Enter if on_tests => {
+                let rows = self.test_rows();
+                let selected = self.test_at(&rows).and_then(|at| rows.get(at));
+                match (self.enter_opens(&rows), selected) {
+                    (Some(act), _) => self.act(act),
+                    (None, Some((TestRow::Group(key), _))) => {
+                        _ = self.open.remove(key) || self.open.insert(key.clone());
+                    }
+                    (None, Some(_)) => self.msg = "only a failed test opens in the logs".into(),
+                    (None, None) => self.msg = "no failed test to open".into(),
                 }
             }
-            KeyCode::Left if self.focus == Focus::Tests => {
-                let rows = self.tree_rows();
-                let Some(row) = rows.get(self.test_sel) else {
+            KeyCode::Left if on_tests => {
+                let rows = self.test_rows();
+                let Some((at, (_, row))) =
+                    self.test_at(&rows).and_then(|at| Some((at, rows.get(at)?)))
+                else {
                     return;
                 };
                 if row.item.is_some() || !self.open.remove(&row.key) {
-                    let above = rows.get(..self.test_sel).unwrap_or_default();
-                    let parent = above.iter().rposition(|candidate| candidate.depth < row.depth);
-                    self.test_sel = parent.unwrap_or(self.test_sel);
+                    let above = rows.get(..at).unwrap_or_default();
+                    if let Some((name, _)) =
+                        above.iter().rfind(|(_, candidate)| candidate.depth < row.depth)
+                    {
+                        self.test_sel = Some(name.clone());
+                    }
                 }
             }
-            KeyCode::Right if self.focus == Focus::Tests => {
-                if let Some(row) =
-                    self.tree_rows().get(self.test_sel).filter(|candidate| candidate.item.is_none())
+            KeyCode::Right if on_tests => {
+                let rows = self.test_rows();
+                if let Some((TestRow::Group(key), _)) =
+                    self.test_at(&rows).and_then(|at| rows.get(at))
                 {
-                    _ = self.open.insert(row.key.clone());
+                    _ = self.open.insert(key.clone());
                 }
             }
             KeyCode::Backspace
@@ -496,11 +487,8 @@ impl App {
     /// on to `key_logs`. The filter, the search and the metadata columns open the logs tab, where
     /// their chips are.
     fn key_actions(&mut self, code: KeyCode) {
-        if matches!(code, KeyCode::Char('f' | '/' | 'v'))
-            && (self.container == ContainerTab::Problems || self.report_on())
-        {
-            (self.container, self.logs_for) =
-                (ContainerTab::Process, self.shown().map(|proc| text(&proc["id"]).to_owned()));
+        if matches!(code, KeyCode::Char('f' | '/' | 'v')) {
+            self.container = ContainerTab::Logs;
         }
         match code {
             KeyCode::Left => self.section_jump(false),
@@ -508,25 +496,26 @@ impl App {
             KeyCode::Char('v') => self.act(Act::Edit(Input::Meta)),
             KeyCode::Char('j') | KeyCode::Down => self.step(true),
             KeyCode::Char('k') | KeyCode::Up => self.step(false),
-            KeyCode::Char('r' | 'R')
-                if self.focus == Focus::Logs
-                    && self.report_on()
-                    && self.report_failure().is_some() =>
-            {
-                let id =
-                    self.report_failure().and_then(|test| test.at("id").as_str().map(String::from));
-                self.act(Act::Run(id.into_iter().collect()));
+            KeyCode::Char('r' | 'R') => {
+                let (_, only) = self.r_runs().unwrap_or_default();
+                self.act(Act::Run(only));
             }
-            KeyCode::Char('r' | 'R') if self.focus == Focus::Tests && self.marked().is_empty() => {
-                let id = self.tree_rows().get(self.test_sel).and_then(|row| self.row_id(row));
-                self.act(Act::Run(id.into_iter().collect()));
-            }
-            KeyCode::Char('r' | 'R') => self.act(Act::Run(self.marked())),
             KeyCode::Char('F') if !self.failed_ids().is_empty() => {
-                self.act(Act::Run(self.failed_ids()));
+                if self.live() && !self.shown_exec() {
+                    self.msg = "this run isn't over: F reruns the failed tests once it is".into();
+                } else {
+                    self.act(Act::Run(self.failed_ids()));
+                }
             }
-            KeyCode::Char(' ') if self.focus == Focus::Tests => self.act(Act::Check(self.test_sel)),
-            KeyCode::Esc if self.focus == Focus::Tests => self.marks.clear(),
+            KeyCode::Char(' ')
+                if self.focus == Focus::Logs && self.container == ContainerTab::Tests =>
+            {
+                let rows = self.test_rows();
+                match self.test_at(&rows).and_then(|at| rows.get(at)) {
+                    Some((row, _)) => self.act(Act::Check(row.clone())),
+                    None => self.msg = "no test selected to mark".into(),
+                }
+            }
             KeyCode::Char('s') => self.act(Act::Stop),
             KeyCode::Char('o') => self.act(Act::Open),
             KeyCode::Char('P') => match self.current() {
@@ -684,7 +673,7 @@ impl App {
                 self.step(mouse.kind == MouseEventKind::ScrollDown);
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-                if self.container == ContainerTab::Problems && self.logs_area.contains(at) =>
+                if self.container != ContainerTab::Logs && self.logs_area.contains(at) =>
             {
                 self.focus = Focus::Logs;
                 self.step(mouse.kind == MouseEventKind::ScrollDown);
@@ -749,12 +738,9 @@ impl App {
                 Focus::Running => self.running.is_empty(),
                 Focus::History => self.runs.is_empty(),
                 Focus::Dibs => self.leases() == 0,
-                Focus::Tests | Focus::Logs => false,
+                Focus::Logs => false,
             };
             if !empty {
-                if next == Focus::Logs {
-                    self.report_sel = self.report_sel.or(Some(0));
-                }
                 return self.focus_on(next);
             }
         }
@@ -772,11 +758,18 @@ impl App {
             Focus::Running => self.act(Act::Live(to(self.live_row(), self.running.len()))),
             Focus::History => self.act(Act::Past(to(self.run_row(), self.runs.len()))),
             Focus::Dibs => self.dibs_sel = to(Some(self.dibs_sel), self.leases()),
-            Focus::Tests => self.act(Act::Test(to(Some(self.test_sel), self.tree_rows().len()))),
-            Focus::Logs if self.container == ContainerTab::Problems => {
-                self.act(Act::Problem(to(Some(self.problems_sel), self.problem_rows().len())));
-            }
-            Focus::Logs => {}
+            Focus::Logs => match self.container {
+                ContainerTab::Problems { .. } => {
+                    self.act(Act::Problem(to(Some(self.problems_sel), self.problem_rows().len())));
+                }
+                ContainerTab::Tests => {
+                    let rows = self.test_rows();
+                    if let Some((row, _)) = rows.get(to(self.test_at(&rows), rows.len())) {
+                        self.act(Act::Test(row.clone()));
+                    }
+                }
+                ContainerTab::Logs => {}
+            },
         }
     }
 
@@ -792,7 +785,7 @@ impl App {
                 self.runs.iter().map(|run| self.run_place(run)).collect(),
                 self.run_row().unwrap_or(0),
             ),
-            Focus::Tests | Focus::Dibs | Focus::Logs => return,
+            Focus::Dibs | Focus::Logs => return,
         };
         let Some(&cur) = secs.get(at) else { return };
         let sec = |i: usize| secs.get(i).copied();
@@ -826,22 +819,31 @@ mod tests {
         let mut app = App::new(mpsc::channel().0, "/w".into());
         app.problems = json!({});
         _ = app.key(KeyCode::Char('p'));
-        assert!(app.container == ContainerTab::Problems && app.focus == Focus::Logs);
+        assert!(app.container == ContainerTab::Problems { from_tests: false });
+        assert!(app.focus == Focus::Logs);
         _ = app.key(KeyCode::Char('p'));
-        assert!(app.container == ContainerTab::Process && app.focus == Focus::Logs);
+        assert!(app.container == ContainerTab::Logs && app.focus == Focus::Logs);
     }
 
     #[test]
-    fn t_goes_from_the_problems_to_a_test_runs_report() {
+    fn t_goes_to_the_tests_and_p_comes_back_to_them() {
         let mut app = App::new(mpsc::channel().0, "/w".into());
         app.runs = vec![json!({
             "id": "t1", "target": "app-tests", "dir": "/w", "kind": "test", "state": "exited",
             "since": 0_i32, "ended_at": 1_i32, "tests": {"failed": 0_i32}
         })];
-        (app.run, app.container) = (Some("t1".into()), ContainerTab::Problems);
+        app.run = Some("t1".into());
+        app.container = ContainerTab::Problems { from_tests: false };
+        app.problems = json!({});
         _ = app.key(KeyCode::Char('t'));
-        assert!(app.report_on() && app.container == ContainerTab::Process);
+        assert!(app.container == ContainerTab::Tests && app.focus == Focus::Logs);
+        _ = app.key(KeyCode::Char('p'));
+        assert!(app.container == ContainerTab::Problems { from_tests: true }, "p: the problems");
+        _ = app.key(KeyCode::Char('p'));
+        assert!(app.container == ContainerTab::Tests, "p again: where it came from");
         _ = app.key(KeyCode::Char('t'));
-        assert!(!app.report_on(), "t again: the logs");
+        assert!(app.container == ContainerTab::Logs, "t again: the logs");
+        _ = app.key(KeyCode::Char('2'));
+        assert!(app.container == ContainerTab::Tests, "2: the tests");
     }
 }

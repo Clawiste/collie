@@ -2,7 +2,7 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌ tests ✗2  history  dibs 4 ────┐┌running 5────────────────┐"
+"┌ history  dibs 4 ──────────────┐┌running 5────────────────┐"
 "│  fmt ✓ 9m ago · 0s            ││yours                    │"
 "│  shop-tests ✗ 101 35m ago · 2m││› api [running :3001] t1:│"
 "│  Core ✗ 65 3h0m ago · 3m (buil││  lint [running] (exec) q│"
@@ -35,4 +35,4 @@ expression: terminal.backend()
 "│                                                          │"
 "│                                                          │"
 "└──────────────────────────────────────────────────────────┘"
-"↑/↓ line  enter expand  r run  s stop  esc back             "
+"↑/↓ line  enter expand  r restart  s stop  esc back         "

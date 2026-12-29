@@ -104,6 +104,54 @@ fn the_pane_runs_a_target_in_a_real_terminal() {
 }
 
 #[test]
+fn a_failed_test_run_opens_its_results_by_itself() {
+    let daemon = Daemon::new("pane-tests");
+    let pane = Pane::open(&daemon);
+    pane.shows("\u{25be} not running");
+    pane.press("1test\u{1b}[B\r");
+    pane.shows("\u{2606} test \u{25be} not running");
+    pane.press("r");
+    pane.shows("\u{2717} 1 failed  \u{2713} 1");
+    pane.shows("all tests");
+    pane.press("t");
+    pane.shows("esc back");
+    pane.press("2");
+    pane.shows("all tests");
+    drop(daemon);
+}
+
+#[test]
+fn a_failed_test_run_leaves_the_logs_that_the_person_chose() {
+    let daemon = Daemon::new("pane-logs");
+    let pane = Pane::open(&daemon);
+    pane.shows("\u{25be} not running");
+    pane.press("1test\u{1b}[B\r");
+    pane.shows("\u{2606} test \u{25be} not running");
+    pane.press("r");
+    pane.shows("all tests");
+    pane.press("t");
+    pane.shows("esc back");
+    pane.press("r3");
+    let shown = || pane.terminal.lock().unwrap().screen().contents();
+    until("the history lists both failed runs", || {
+        shown().matches("test \u{2717}").count() == 2
+    });
+    let ended = shown();
+    for (keys, picked) in [("kj", 1), ("k", 0)] {
+        pane.press(keys);
+        until("the history marks the picked run", || {
+            let screen = shown();
+            let row = screen.lines().filter(|line| line.contains("test \u{2717}")).nth(picked);
+            row.is_some_and(|line| line.contains("\u{203a} test"))
+        });
+    }
+    let chosen = shown();
+    drop(daemon);
+    assert!(!ended.contains("all tests"), "the logs stay on show:\n{ended}");
+    assert!(!chosen.contains("all tests"), "a run picked from the history too:\n{chosen}");
+}
+
+#[test]
 fn the_target_list_finds_a_target_and_starts_nothing() {
     let daemon = Daemon::new("pane-targets");
     let pane = Pane::open(&daemon);

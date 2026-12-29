@@ -1,6 +1,6 @@
 use super::sidebar::no_targets;
 use super::state::pin_error;
-use super::{Act, App, ContainerTab, Expanded, Focus, Input, Item, Meta, Prompt};
+use super::{Act, App, ContainerTab, Expanded, Focus, Input, Item, Meta, Prompt, TestRow};
 use crate::STALE;
 use crate::daemon::{At as _, coded, now_ms};
 use crate::eco::Level;
@@ -12,8 +12,10 @@ use ratatui_crossterm::crossterm::event::KeyCode;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::env;
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 use std::sync::{LazyLock, mpsc};
 
 const ROOT: &str = "/w/shop";
@@ -27,6 +29,12 @@ fn check(name: &str, app: &mut App, height: u16) {
         _ = terminal.draw(|frame| app.draw(frame)).unwrap();
         assert_snapshot!(format!("{name}_{size}"), terminal.backend());
     }
+}
+
+fn screen(app: &mut App) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(120, HEIGHT)).unwrap();
+    _ = terminal.draw(|frame| app.draw(frame)).unwrap();
+    terminal.backend().to_string()
 }
 
 fn ago(minutes: u64) -> u64 {
@@ -120,21 +128,24 @@ fn history() -> Vec<Value> {
 
 fn results() -> Value {
     json!({"sep": "::", "tests": [
-        {"name": "cart::totals::adds_tax", "path": ["cart", "totals", "adds_tax"],
-            "status": "failed", "duration_ms": 320_i32, "process": "rust1", "failure": {
+        {"id": "cart::totals::adds_tax", "name": "adds_tax",
+            "path": ["cart", "totals", "adds_tax"], "status": "failed", "duration_ms": 320_i32,
+            "process": "rust1", "failure": {
                 "message": "assertion `left == right` failed\n  left: 119\n right: 121",
                 "file": "/w/shop/src/cart.rs", "line": 88_i32, "cursor": "rust1@10"}},
-        {"name": "cart::totals::rounds_half_up", "path": ["cart", "totals", "rounds_half_up"],
+        {"id": "cart::totals::rounds_half_up", "name": "rounds_half_up",
+            "path": ["cart", "totals", "rounds_half_up"],
             "status": "passed", "duration_ms": 12_i32, "process": "rust1"},
-        {"name": "cart::empties", "path": ["cart", "empties"],
+        {"id": "cart::empties", "name": "empties", "path": ["cart", "empties"],
             "status": "passed", "duration_ms": 4_i32, "process": "rust1"},
-        {"name": "login::rejects_an_expired_token", "path": ["login", "rejects_an_expired_token"],
+        {"id": "login::rejects_an_expired_token", "name": "rejects_an_expired_token",
+            "path": ["login", "rejects_an_expired_token"],
             "status": "failed", "duration_ms": 1500_i32, "process": "rust1",
             "failure": {"message": "called `Option::unwrap()` on a `None` value"}},
-        {"name": "login::accepts", "path": ["login", "accepts"], "status": "passed",
-            "process": "rust1"},
-        {"name": "money::parses", "path": ["money", "parses"], "status": "skipped",
-            "process": "rust1"},
+        {"id": "login::accepts", "name": "accepts", "path": ["login", "accepts"],
+            "status": "passed", "process": "rust1"},
+        {"id": "money::parses", "name": "parses", "path": ["money", "parses"],
+            "status": "skipped", "process": "rust1"},
     ]})
 }
 
@@ -187,8 +198,9 @@ fn shop_with(shown: &str, status: &Value) -> App {
         ("/w/blog".into(), git("/w/blog")),
     ]);
     app.history = history();
-    drop(app.results.insert("shop-tests".into(), ("rust1".into(), results())));
-    app.report_data = Some((shown.into(), if shown == "rust1" { results() } else { Value::Null }));
+    drop(app.results.insert("shop-tests".into(), ("rust1".into(), results().into())));
+    let own = if shown == "rust1" { results() } else { Value::Null };
+    app.report_data = Some((shown.into(), own.into()));
     app.problems = problems();
     app.fetching = true;
     app.proc_id = Some(shown.into());
@@ -317,6 +329,7 @@ fn only_a_chosen_target_replaces_the_run_on_show() {
         _ = app.key(KeyCode::Char(digit));
         assert_eq!(shown(&app), before, "{digit} keeps the run on show");
     }
+    assert_eq!(mem::take(&mut app.msg), "web has no tests", "2 says why it opens nothing");
 
     for ch in "1E2E".chars() {
         _ = app.key(KeyCode::Char(ch));
@@ -377,43 +390,191 @@ fn enter_says_no_match_once_the_only_match_is_gone() {
 
 #[test]
 fn choosing_a_target_leaves_the_test_of_another() {
-    let mut app = shop("api1");
-    (app.tab, app.focus, app.test_sel) = (Focus::Tests, Focus::Tests, 1);
-    _ = app.open.insert("shop-tests".into());
-    for ch in "1api".chars() {
+    let mut app = shop("rust1");
+    for code in [KeyCode::Char('2'), KeyCode::Down] {
+        _ = app.key(code);
+    }
+    assert_eq!(app.r_runs().unwrap().1, ["cart::totals::adds_tax"]);
+    for ch in "1web".chars() {
         _ = app.key(KeyCode::Char(ch));
     }
     _ = app.key(KeyCode::Enter);
-    assert_eq!(app.current().unwrap().name, "api");
-    assert!(app.focus != Focus::Tests, "r would run the test of shop-tests on api");
+    assert_eq!(app.current().unwrap().name, "web");
+    assert!(app.container == ContainerTab::Logs, "web has no tests");
+    let only = app.r_runs().unwrap().1;
+    assert_eq!(only, Vec::<String>::new(), "r would run the test of shop-tests on web");
     assert_eq!(app.msg, "", "the pane asked the daemon for nothing");
 }
 
 #[test]
-fn a_chosen_test_target_reruns_whole_until_a_failure_is_selected() {
+fn r_runs_the_marked_tests_else_the_selected_failure_else_the_whole_target() {
     let failed = json!({"kind": "test", "state": "failed", "code": 101_i32,
         "tests": {"passed": 3_i32, "failed": 2_i32}});
     let mut app = shop_showing(&run("rust1", "shop-tests", 35, 2, &failed));
-    (app.focus, app.report_sel) = (Focus::Logs, Some(1));
-    let screen = |pane: &mut App| {
-        let mut terminal = Terminal::new(TestBackend::new(120, HEIGHT)).unwrap();
-        _ = terminal.draw(|frame| pane.draw(frame)).unwrap();
-        terminal.backend().to_string()
-    };
-    assert!(screen(&mut app).contains("r rerun it"), "a failure is selected");
+    for code in [KeyCode::Char('2'), KeyCode::Down, KeyCode::Down] {
+        _ = app.key(code);
+    }
+    let selected = screen(&mut app);
+    assert!(selected.contains(" rerun it (r) "), "the button reruns the failure: {selected}");
+    assert!(selected.contains("r rerun it  t logs"), "so does the bottom line: {selected}");
     for ch in "1shop-t".chars() {
         _ = app.key(KeyCode::Char(ch));
     }
     _ = app.key(KeyCode::Enter);
-    assert!(app.report_on(), "its report opens");
-    assert_eq!(app.report_failure(), None, "r runs the whole target");
-    assert!(screen(&mut app).contains("r run  t logs"), "the bottom line says so");
-    _ = app.marks.insert("shop-tests\tcart::totals::adds_tax".into());
-    assert!(screen(&mut app).contains("r run marked  t logs"), "r runs only the marked test");
-    _ = app.key(KeyCode::Down);
-    assert!(app.report_failure().is_some(), "moving into the report selects a failure");
-    assert!(screen(&mut app).contains("r rerun it"), "the bottom line says so");
+    assert!(app.container == ContainerTab::Tests, "its results open");
+    assert_eq!(app.r_runs(), Some(("run".into(), vec![])), "r runs the whole target");
+    let whole = screen(&mut app);
+    assert!(whole.contains(" run (r) "), "the button says so: {whole}");
+    assert!(
+        whole.contains("r run  F rerun failed  t logs"),
+        "so does the bottom line: {whole}"
+    );
+    let mark = "login::rejects_an_expired_token";
+    _ = app.marks.insert(format!("shop-tests\t{mark}"));
+    for on_test in [false, true] {
+        let marked = screen(&mut app);
+        assert_eq!(app.r_runs().unwrap().1, [mark], "a failure selected: {on_test}");
+        assert!(marked.contains(" run 1 marked (r) "), "the button says so: {marked}");
+        assert!(marked.contains("r run 1 marked  "), "the bottom line says so: {marked}");
+        _ = app.key(KeyCode::Down);
+    }
     assert_eq!(app.msg, "", "the pane asked the daemon for nothing");
+}
+
+#[test]
+fn a_live_run_is_restarted_by_r_and_left_alone_by_shift_f() {
+    let mut app = shop_showing(&proc("rust2", "shop-tests", 1, &json!({"kind": "test"})));
+    _ = app.key(KeyCode::Char('2'));
+    for (key, words) in [
+        (KeyCode::Null, "restart"),
+        (KeyCode::Down, "restart with it"),
+        (KeyCode::Char(' '), "restart with 1 marked"),
+    ] {
+        _ = app.key(key);
+        let shown = screen(&mut app);
+        assert!(shown.contains(&format!(" {words} (r) ")), "the button, {words}: {shown}");
+        assert!(shown.contains(&format!("  r {words}  ")), "the bottom line, {words}: {shown}");
+        assert!(!shown.contains("(F)") && !shown.contains("F rerun"), "no F: {shown}");
+        assert!(!shown.contains("enter open"), "the failures are of another run: {shown}");
+    }
+    _ = app.key(KeyCode::Char('F'));
+    assert_eq!(app.msg, "this run isn't over: F reruns the failed tests once it is");
+}
+
+#[test]
+fn the_tests_of_a_collie_exec_command_offer_no_rerun() {
+    let failed = json!({"kind": "exec", "state": "failed", "code": 101_i32,
+        "tests": {"passed": 3_i32, "failed": 2_i32}});
+    let mut app = shop_showing(&run("one1", "one", 5, 1, &failed));
+    app.report_data = Some(("one1".into(), results().into()));
+    for code in [KeyCode::Char('2'), KeyCode::Down] {
+        _ = app.key(code);
+    }
+    let shown = screen(&mut app);
+    assert!(shown.contains("space mark  t logs"), "a failure is selected: {shown}");
+    assert!(!shown.contains("(r)") && !shown.contains("(F)"), "no button reruns: {shown}");
+}
+
+#[test]
+fn the_bottom_line_offers_enter_only_where_it_opens_something() {
+    let mut app = shop("rust1");
+    _ = app.key(KeyCode::Char('2'));
+    _ = app.key(KeyCode::Char(' '));
+    assert_eq!(mem::take(&mut app.msg), "no test selected to mark", "space says why");
+    _ = app.open.insert("shop-tests\tcart".into());
+    let failure = TestRow::Failure("shop-tests\tcart::totals::adds_tax".into(), 1);
+    for (row, offered) in [
+        (failure, "  enter open in logs"),
+        (TestRow::Group("shop-tests\tcart".into()), "  enter fold"),
+        (TestRow::Test("shop-tests\tcart::empties".into(), 1), ""),
+    ] {
+        app.test_sel = Some(row);
+        let shown = screen(&mut app);
+        assert!(shown.contains(&format!(" test{offered}  space mark")), "{offered}: {shown}");
+    }
+}
+
+#[test]
+fn an_empty_list_of_targets_keeps_the_tests_tab() {
+    let mut app = shop("api1");
+    for ch in "1e2e".chars() {
+        _ = app.key(KeyCode::Char(ch));
+    }
+    for code in [KeyCode::Enter, KeyCode::Char('2')] {
+        _ = app.key(code);
+    }
+    app.local.clear();
+    app.rebuild_items();
+    app.sync();
+    assert!(app.container == ContainerTab::Tests, "the tab stays open");
+    for code in [KeyCode::Char('t'), KeyCode::Char('2')] {
+        _ = app.key(code);
+    }
+    assert!(app.container == ContainerTab::Tests, "2 opens it again");
+    assert_eq!(app.msg, "", "and doesn't say that e2e has no tests");
+}
+
+#[test]
+fn moving_through_the_whole_test_tree_keeps_the_header_and_what_s_stops() {
+    let mut app = shop_showing(&proc("rust2", "shop-tests", 1, &json!({"kind": "test"})));
+    let on_show = |pane: &mut App| {
+        let header = screen(pane).lines().next().map(String::from);
+        (header, pane.run.clone(), pane.proc_id.clone(), pane.current().unwrap().name)
+    };
+    let before = on_show(&mut app);
+    _ = app.key(KeyCode::Char('2'));
+    let mut rows = 0_usize;
+    loop {
+        let last = app.test_sel.clone();
+        _ = app.key(KeyCode::Down);
+        if app.test_sel == last {
+            break;
+        }
+        rows = rows.saturating_add(1);
+        _ = app.key(KeyCode::Right);
+        assert_eq!(on_show(&mut app), before, "row {rows} keeps the run on show");
+    }
+    assert_eq!(rows, 12, "two failures, four groups and six tests");
+}
+
+#[test]
+fn a_failure_of_another_run_leaves_the_run_on_show() {
+    let mut app = shop_showing(&proc("rust2", "shop-tests", 1, &json!({"kind": "test"})));
+    for code in [KeyCode::Char('2'), KeyCode::Down, KeyCode::Enter] {
+        _ = app.key(code);
+    }
+    assert_eq!(app.proc_id.as_deref(), Some("rust2"), "the live run stays");
+    assert!(app.container == ContainerTab::Tests, "the tests stay");
+    assert!(app.msg.contains("another run"), "enter says why: {}", app.msg);
+}
+
+#[test]
+fn marks_and_rerun_failed_are_of_the_target_on_show() {
+    let mut app = shop("rust1");
+    let other = json!({"sep": "/", "tests": [{"id": "logs_in", "name": "logs_in",
+        "path": ["logs_in"], "status": "failed", "process": "e2e1"}]});
+    drop(app.results.insert("e2e".into(), ("e2e1".into(), other.into())));
+    _ = app.marks.insert("e2e\tlogs_in".into());
+    assert_eq!(app.marked(), Vec::<String>::new(), "a mark of e2e isn't one of shop-tests");
+    let failed = ["cart::totals::adds_tax", "login::rejects_an_expired_token"];
+    assert_eq!(app.failed_ids(), failed, "F reruns the failed tests of shop-tests");
+    for code in [KeyCode::Char('2'), KeyCode::Down, KeyCode::Char(' ')] {
+        _ = app.key(code);
+    }
+    assert_eq!(app.marked(), ["cart::totals::adds_tax"], "space marks the selected failure");
+    _ = app.key(KeyCode::Esc);
+    assert_eq!(app.marked(), Vec::<String>::new(), "esc unmarks it");
+    assert!(app.focus == Focus::Logs, "and stays on the tests");
+}
+
+#[test]
+fn a_target_without_tests_keeps_its_logs_on_2_and_t() {
+    for key in ['2', 't'] {
+        let mut app = shop("api1");
+        _ = app.key(KeyCode::Char(key));
+        assert!(app.container == ContainerTab::Logs, "{key} stays on the logs");
+        assert_eq!(app.msg, "api has no tests", "{key} says why");
+    }
 }
 
 #[test]
@@ -455,31 +616,126 @@ fn a_hidden_sidebar() {
 
 #[test]
 fn the_tests_tab() {
-    let mut app = shop("api1");
-    (app.tab, app.focus) = (Focus::Tests, Focus::Tests);
-    check("tests_folded", &mut app, HEIGHT);
-    let keys = ["", "\tcart", "\tcart::totals", "\tlogin"];
-    app.open.extend(keys.map(|key| format!("shop-tests{key}")));
-    app.test_sel = 3;
+    let mut app = shop("rust1");
+    for code in [KeyCode::Char('2'), KeyCode::Down] {
+        _ = app.key(code);
+    }
     check("tests", &mut app, HEIGHT);
+    let keys = ["cart", "cart::totals", "login"];
+    app.open.extend(keys.map(|key| format!("shop-tests\t{key}")));
+    app.test_sel = Some(TestRow::Group("shop-tests\tcart::totals".into()));
+    check("tests_open", &mut app, HEIGHT);
     _ = app.marks.insert("shop-tests\tcart::totals::adds_tax".into());
     check("tests_marked", &mut app, HEIGHT);
 }
 
+/// The keys of the test rows stored by a draw, which may be older than what `test_rows` gives.
+fn drawn_rows(app: &mut App) -> Vec<String> {
+    drop(screen(app));
+    let built = app.tests_built.borrow();
+    let rows = &built.as_ref().expect("a draw stores its rows").rows;
+    rows.iter().map(|(_, row)| row.key.replace('\t', " ")).collect()
+}
+
+fn one_test(name: &str) -> Value {
+    json!({"sep": "::", "tests": [{"id": name, "name": name, "path": [name],
+        "status": "passed", "process": "rust1"}]})
+}
+
+#[test]
+fn the_test_rows_follow_each_of_their_inputs_on_the_next_draw() {
+    let mut app = shop("rust1");
+    _ = app.key(KeyCode::Char('2'));
+    let folded = [
+        "shop-tests cart::totals::adds_tax",
+        "shop-tests login::rejects_an_expired_token",
+        "shop-tests cart",
+        "shop-tests login",
+        "shop-tests money",
+    ];
+    assert_eq!(drawn_rows(&mut app), folded);
+    app.act(Act::Test(TestRow::Group("shop-tests\tlogin".into())));
+    _ = app.key(KeyCode::Enter);
+    let mut unfolded = folded.to_vec();
+    drop(unfolded.splice(4..4, [folded[1], "shop-tests login::accepts"]));
+    assert_eq!(drawn_rows(&mut app), unfolded, "enter opens a group");
+    _ = app.key(KeyCode::Left);
+    assert_eq!(drawn_rows(&mut app), folded, "left folds it");
+
+    app.report_data = Some(("rust1".into(), one_test("again").into()));
+    assert_eq!(drawn_rows(&mut app), ["shop-tests again"], "the same run, fetched again");
+
+    let shared: Rc<Value> = one_test("newest").into();
+    for name in ["shop-tests", "e2e"] {
+        drop(app.results.insert(name.into(), ("rust1".into(), Rc::clone(&shared))));
+    }
+    assert_eq!(drawn_rows(&mut app), ["shop-tests again"], "the shown run keeps its own");
+    (app.run, app.proc_id) = (None, None);
+    for name in ["shop-tests", "e2e"] {
+        app.sel = app.items.iter().find(|it| it.name == name).cloned();
+        assert_eq!(drawn_rows(&mut app), [format!("{name} newest")], "{name} on show");
+    }
+    assert_eq!(app.msg, "", "the pane asked the daemon for nothing");
+}
+
+#[test]
+fn a_live_run_and_its_log_leave_the_test_rows_as_built_until_it_ends() {
+    let showing = |extra: &Value| {
+        let shown = proc("rust2", "shop-tests", 1, &with(json!({"kind": "test"}), extra));
+        json!({"event": "status", "data": with(status(), &json!({"processes": [shown]}))})
+    };
+    let mut app = shop_showing(&proc("rust2", "shop-tests", 1, &json!({"kind": "test"})));
+    _ = app.key(KeyCode::Char('2'));
+    _ = app.key(KeyCode::Down);
+    let before = drawn_rows(&mut app);
+    let built = app.test_rows();
+    log(&mut app, 1, "stdout", "info", "test cart::empties ... ok");
+    drop(screen(&mut app));
+    assert_eq!(app.view.len(), 1, "the line is of the run on show");
+    assert!(Rc::ptr_eq(&built, &app.test_rows()), "a log line builds no rows");
+    app.fetching = true;
+    app.on_event(&showing(&json!({"tests": {"passed": 1_i32, "failed": 0_i32}})));
+    assert!(screen(&mut app).contains("1 done"), "the counts are live");
+    assert!(Rc::ptr_eq(&built, &app.test_rows()), "live counts build no rows");
+
+    // Stored as `load_report` and `refresh_tests` do, so the end below asks no daemon for them.
+    let ended: Rc<Value> = one_test("empties").into();
+    app.report_data = Some(("rust2".into(), Rc::clone(&ended)));
+    drop(app.results.insert("shop-tests".into(), ("rust2".into(), ended)));
+    app.on_event(&showing(&json!({"ended_at": ago(0), "state": "exited", "code": 0_i32,
+        "tests": {"passed": 1_i32, "failed": 0_i32}})));
+    let after = drawn_rows(&mut app);
+    assert!(before != after && after == ["shop-tests empties"], "its results: {after:?}");
+    assert_eq!(app.msg, "", "the pane asked the daemon for nothing");
+}
+
 #[test]
 fn the_tests_tab_while_a_target_runs_again() {
-    let again = proc("rust2", "shop-tests", 1, &json!({"kind": "test"}));
-    let mut app = shop_showing(&again);
-    (app.tab, app.focus) = (Focus::Tests, Focus::Tests);
-    _ = app.open.insert("shop-tests".into());
+    let counts = json!({"kind": "test", "tests": {"passed": 2_i32, "failed": 1_i32}});
+    let mut app = shop_showing(&proc("rust2", "shop-tests", 1, &counts));
+    _ = app.key(KeyCode::Char('2'));
     check("tests_running", &mut app, HEIGHT);
 }
 
 #[test]
-fn the_tests_tab_without_test_targets() {
-    let mut app = empty();
-    (app.tab, app.focus) = (Focus::Tests, Focus::Tests);
-    check("tests_none", &mut app, HEIGHT);
+fn the_tests_tab_without_results() {
+    let mut app = shop("api1");
+    for ch in "1e2e".chars() {
+        _ = app.key(KeyCode::Char(ch));
+    }
+    for code in [KeyCode::Enter, KeyCode::Char('2')] {
+        _ = app.key(code);
+    }
+    check("tests_not_run", &mut app, HEIGHT);
+    let failed = json!({"kind": "test", "state": "failed", "code": 101_i32, "ended_at": ago(5)});
+    for (name, shown) in [
+        ("unbuilt", with(failed.clone(), &json!({"stage": "unbuilt"}))),
+        ("no_results", failed),
+    ] {
+        let mut ended = shop_showing(&proc("one1", "one-tests", 6, &shown));
+        _ = ended.key(KeyCode::Char('2'));
+        check(&format!("tests_{name}"), &mut ended, HEIGHT);
+    }
 }
 
 #[test]
@@ -621,27 +877,10 @@ fn the_simulator_lists() {
 }
 
 #[test]
-fn a_test_run_report() {
-    let mut app = shop("rust1");
-    (app.focus, app.report_sel) = (Focus::Logs, Some(0));
-    check("report", &mut app, HEIGHT);
-    let failed = json!({"kind": "test", "state": "failed", "code": 101_i32, "ended_at": ago(0)});
-    let counts = json!({"passed": 11_i32, "failed": 1_i32});
-    for (name, shown) in [
-        ("running", json!({"kind": "test", "tests": counts})),
-        ("unbuilt", with(failed.clone(), &json!({"stage": "unbuilt"}))),
-        ("no_results", failed),
-    ] {
-        let mut report = shop_showing(&proc("one1", "one-tests", 1, &shown));
-        report.report = Some(true);
-        check(&format!("report_{name}"), &mut report, HEIGHT);
-    }
-}
-
-#[test]
 fn the_problems_tab() {
     let mut app = shop("api1");
-    (app.container, app.focus, app.problems_sel) = (ContainerTab::Problems, Focus::Logs, 2);
+    app.container = ContainerTab::Problems { from_tests: false };
+    (app.focus, app.problems_sel) = (Focus::Logs, 2);
     check("problems", &mut app, HEIGHT);
     app.problems_new = true;
     check("problems_new", &mut app, HEIGHT);
@@ -653,7 +892,7 @@ fn the_problems_tab() {
 #[test]
 fn the_problems_tab_without_problems() {
     let mut app = shop("api1");
-    app.container = ContainerTab::Problems;
+    app.container = ContainerTab::Problems { from_tests: false };
     app.problems = Value::Null;
     check("problems_no_builds", &mut app, HEIGHT);
     app.problems = json!({

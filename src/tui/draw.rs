@@ -1,6 +1,6 @@
 use super::fmt::{SEP, ago, level_style, text};
 use super::sidebar::{badge, heads, queue_note, quiet_text};
-use super::{Act, App, ContainerTab, Focus, Input, Item, MSG_FOR, NARROW, Prompt, WIDE};
+use super::{Act, App, ContainerTab, Focus, Input, Item, MSG_FOR, NARROW, Prompt, TestRow, WIDE};
 use crate::daemon::{At as _, now_ms, who};
 use crate::eco::{Level, Source};
 use ratatui_core::layout::{Constraint, Layout, Rect};
@@ -71,7 +71,7 @@ impl App {
                 Focus::Dibs => self
                     .leases()
                     .saturating_add(self.status.at("queue").as_array().map_or(0, Vec::len)),
-                Focus::Running | Focus::Tests | Focus::Logs => 1,
+                Focus::Running | Focus::Logs => 1,
             })
             .unwrap_or(u16::MAX);
             let band = running_rows
@@ -205,7 +205,7 @@ impl App {
         first.extend(info.into_iter().map(|span| (span, None)));
         self.strip(frame, Rect { height: 1, ..area }, first);
 
-        let buttons = self.header_buttons(&it, shown.as_ref(), narrow);
+        let buttons = self.header_buttons(shown.as_ref(), narrow);
         let (y1, y2) = (area.y.saturating_add(1), area.y.saturating_add(2));
         self.strip(frame, Rect { y: y1, height: 1, ..area }, buttons);
         if let Some((_, cur)) = self.sim_choice().filter(|_| area.height > 2) {
@@ -229,15 +229,13 @@ impl App {
         spans
     }
 
-    /// The header's button line for `it`, whose shown process is `current`.
+    /// The header's button line; the shown process is `current`.
     fn header_buttons(
         &self,
-        it: &Item,
         current: Option<&Value>,
         narrow: bool,
     ) -> Vec<(Span<'static>, Option<Act>)> {
-        let running = current
-            .is_some_and(|proc| matches!(text(&proc["state"]), "running" | "building" | "queued"));
+        let running = self.live();
         let has_port = current.is_some_and(|proc| proc["port"].is_u64());
         let button = |icon: &str, word: &str, key: &str| {
             let label = if narrow {
@@ -248,24 +246,13 @@ impl App {
             Span::styled(label, Style::new().reversed())
         };
         let mut buttons = vec![];
-        let marked = self.marked();
-        if !marked.is_empty() {
-            buttons.push((
-                button("\u{25b6}", &format!("run {} marked", marked.len()), "r"),
-                Some(Act::Run(marked)),
-            ));
-            buttons.push((" ".into(), None));
-        } else if current.is_none_or(|proc| proc["kind"] != "exec") {
-            let (icon, word) = match (running, self.only_builds(it)) {
-                (true, _) => ("\u{27f3}", "restart"),
-                (false, true) => ("\u{25b6}", "build"),
-                (false, false) => ("\u{25b6}", "run"),
-            };
-            buttons.push((button(icon, word, "r"), Some(Act::Run(vec![]))));
+        if let Some((words, only)) = self.r_runs() {
+            let icon = if running { "\u{27f3}" } else { "\u{25b6}" };
+            buttons.push((button(icon, &words, "r"), Some(Act::Run(only))));
             buttons.push((" ".into(), None));
         }
-        let failed = self.failed_ids();
-        if !failed.is_empty() && !running {
+        let failed = self.f_reruns();
+        if !failed.is_empty() {
             buttons.push((button("\u{21bb}", "failed", "F"), Some(Act::Run(failed))));
             buttons.push((" ".into(), None));
         }
@@ -482,6 +469,7 @@ impl App {
             _ => self.msg_since = Some((self.msg.clone(), Instant::now())),
         }
         let key = |label: &str| Span::styled(format!(" {label} "), Style::new().reversed());
+        let keys: Span<'static> = "  ? keys".dim();
         let spans: Vec<(Span<'static>, Option<Act>)> = match &self.prompt {
             Some(Prompt::Take(it, by, only)) => vec![
                 (format!("{} is held by {by}. Take it over? ", it.name).yellow(), None),
@@ -507,16 +495,16 @@ impl App {
                 let gone = self.status.is_null().then(|| {
                     ("daemon gone \u{2014} reconnecting\u{2026}  \u{2502}  ".yellow(), None)
                 });
-                gone.into_iter()
-                    .chain(stale)
-                    .chain(msg)
-                    .chain([(self.hint().dim(), None)])
-                    .collect()
+                let notes: Vec<(Span<'static>, Option<Act>)> =
+                    gone.into_iter().chain(stale).chain(msg).collect();
+                let taken: usize = notes.iter().map(|(note, _)| note.width()).sum();
+                let used = taken.saturating_add(keys.width());
+                let hint = self.hint(usize::from(area.width).saturating_sub(used));
+                notes.into_iter().chain([(hint.dim(), None)]).collect()
             }
         };
         let mut line = area;
         if self.prompt.is_none() && self.input.is_none() {
-            let keys: Span<'static> = "  ? keys".dim();
             let w = u16::try_from(keys.width()).unwrap_or(u16::MAX).min(area.width);
             line.width = line.width.saturating_sub(w);
             let at = Rect { x: line.right(), width: w, ..area };
@@ -536,14 +524,9 @@ impl App {
     }
 
     /// The bottom line's keys for where the focus is: the five most used there; `?` lists all.
-    fn hint(&self) -> String {
-        let builds = self.current().is_some_and(|it| self.only_builds(&it));
-        let run = match (self.shown_exec(), builds) {
-            (true, _) => "",
-            (false, true) => "r build  ",
-            (false, false) if self.marked().is_empty() => "r run  ",
-            (false, false) => "r run marked  ",
-        };
+    /// `width` is the room they have.
+    fn hint(&self, width: usize) -> String {
+        let run = self.r_runs().map_or(String::new(), |(words, _)| format!("r {words}  "));
         match self.input {
             Some(Input::Targets { .. }) => "type to filter  enter choose  esc close".into(),
             Some(Input::Runtime) => "\u{2191}/\u{2193} move  enter pick  esc close".into(),
@@ -552,16 +535,42 @@ impl App {
             }
             Some(Input::Meta) => "\u{2191}/\u{2193} move  space toggle  esc close".into(),
             Some(Input::Help) => "\u{2191}/\u{2193} scroll  ? / esc close".into(),
-            _ if self.focus == Focus::Logs && self.container == ContainerTab::Problems => {
+            _ if self.focus == Focus::Logs
+                && matches!(self.container, ContainerTab::Problems { .. }) =>
+            {
                 "\u{2191}/\u{2193} move  enter edit  b all/new  u rescan  p back".into()
             }
-            _ if self.focus == Focus::Logs && self.report_on() => {
-                let rerun = if self.report_failure().is_some() {
-                    "r rerun it  "
-                } else {
-                    run
+            _ if self.focus == Focus::Logs && self.container == ContainerTab::Tests => {
+                let rows = self.test_rows();
+                let selected = self.test_at(&rows).and_then(|at| rows.get(at));
+                let enter = match (self.enter_opens(&rows), selected) {
+                    (Some(Act::Failure(id, _)), _) if self.proc_id.as_ref() == Some(&id) => {
+                        "enter open in logs"
+                    }
+                    (_, Some((TestRow::Group(_), _))) => "enter fold",
+                    _ => "",
                 };
-                format!("\u{2191}/\u{2193} failure  enter open in logs  {rerun}t logs  s stop")
+                let keys: Vec<&str> = [
+                    if rows.is_empty() { "" } else { "\u{2191}/\u{2193} test" },
+                    enter,
+                    if selected.is_some() { "space mark" } else { "" },
+                    run.trim_end(),
+                ]
+                .into_iter()
+                .filter(|key| !key.is_empty())
+                .collect();
+                let line = keys.join("  ");
+                let with_failed = format!("{line}  F rerun failed  t logs");
+                if keys.len() < 4
+                    && !self.f_reruns().is_empty()
+                    && Span::raw(&with_failed).width() <= width
+                {
+                    with_failed
+                } else if keys.is_empty() {
+                    "t logs".into()
+                } else {
+                    format!("{line}  t logs")
+                }
             }
             _ if self.focus == Focus::Logs => {
                 let back = if self.sidebar { "esc back" } else { "z sidebar" };
@@ -572,14 +581,6 @@ impl App {
             }
             _ if self.focus == Focus::Dibs => {
                 "\u{2191}/\u{2193} select  enter release/renew  tab next".into()
-            }
-            _ if self.focus == Focus::Tests => {
-                let rerun = if self.marked().is_empty() {
-                    "r run it  F rerun failed"
-                } else {
-                    "r run marked  esc unmark"
-                };
-                format!("\u{2191}/\u{2193} select  enter fold/open failure  space mark  {rerun}")
             }
             _ => {
                 let sim = match self.sim_choice() {
@@ -737,19 +738,16 @@ mod tests {
     #[test]
     fn the_hint_line_shows_at_most_five_keys() {
         let mut app = App::new(mpsc::channel().0, "/w".into());
-        for focus in [
-            Focus::Running,
-            Focus::Tests,
-            Focus::History,
-            Focus::Dibs,
-            Focus::Logs,
-        ] {
+        for focus in [Focus::Running, Focus::History, Focus::Dibs, Focus::Logs] {
             app.focus = focus;
-            let hint = app.hint();
+            let hint = app.hint(112);
             assert!(hint.split("  ").count() <= 5, "{hint}");
         }
-        app.container = ContainerTab::Problems;
-        let problems = app.hint();
+        app.container = ContainerTab::Problems { from_tests: false };
+        let problems = app.hint(112);
         assert!(problems.split("  ").count() <= 5 && problems.ends_with("p back"), "{problems}");
+        app.container = ContainerTab::Tests;
+        let tests = app.hint(112);
+        assert!(tests.split("  ").count() <= 5 && tests.ends_with("t logs"), "{tests}");
     }
 }

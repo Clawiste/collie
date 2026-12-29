@@ -2,7 +2,7 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌ tests ✗2  history  dibs 4 ────┐┌running 5────────────────┐"
+"┌ history  dibs 4 ──────────────┐┌running 5────────────────┐"
 "│postgres :54320 t1:p1 20m      ││yours                    │"
 "│collie-1 t1:p2 (claude) 2m     ││› api [running :3001] t1:│"
 "│  iPhone 17 · iOS 26.1         ││  lint [running] (exec) q│"

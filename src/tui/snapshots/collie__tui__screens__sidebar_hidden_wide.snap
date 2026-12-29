@@ -35,4 +35,4 @@ expression: terminal.backend()
 "│                                                                                                                      │"
 "│                                                                                                                      │"
 "└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘"
-"↑/↓ line  enter expand  r run  s stop  z sidebar                                                                  ? keys"
+"↑/↓ line  enter expand  r restart  s stop  z sidebar                                                              ? keys"

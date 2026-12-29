@@ -1,5 +1,5 @@
 use super::draw::{chip, fit_tabs};
-use super::fmt::{SEP, clock, level_style, line_text, text, text_form, wrap};
+use super::fmt::{SEP, clock, level_style, line_text, text_form, wrap};
 use super::{Act, App, Col, ContainerTab, Expanded, Focus, Input, RowsKey};
 use crate::daemon::At as _;
 use crate::eco::{Level, Source};
@@ -171,9 +171,9 @@ impl App {
         (filter, words.join(" ").to_lowercase())
     }
 
-    /// The box that shows the logs, the report of a test run or this worktree's problems, a tab
-    /// each: the tabs on its top border, the shown one's title right-aligned there (dropped first
-    /// when they don't fit), then that tab inside, the logs under their filter chips.
+    /// The box that shows the logs, this worktree's problems or the target's tests, a tab each: the
+    /// tabs on its top border, the shown one's title right-aligned there (dropped first when they
+    /// don't fit), then that tab inside, the logs under their filter chips.
     pub(super) fn draw_container(&mut self, frame: &mut Frame<'_>, area: Rect, narrow: bool) {
         let block = Block::bordered().border_style(if self.focus == Focus::Logs {
             Style::new().cyan()
@@ -182,23 +182,28 @@ impl App {
         });
         let inner = block.inner(area);
         frame.render_widget(block, area);
-        let label = if self.container == ContainerTab::Problems {
-            self.draw_problems(frame, inner);
-            "this worktree".to_owned()
-        } else if self.report_on() {
-            self.draw_report(frame, inner);
-            format!("{} report", self.shown().map_or("", |proc| text(proc.at("target"))))
-        } else {
-            let chip_rows = if narrow { 2 } else { 1 };
-            let [chips, rows] =
-                Layout::vertical([Constraint::Length(chip_rows), Constraint::Min(0)]).areas(inner);
-            self.draw_chips(frame, chips, narrow);
-            self.draw_logs(frame, rows);
-            let name = self.current().map_or_else(|| "logs".into(), |i| i.name);
-            if self.scroll > 0 {
-                format!("{name} \u{2191}{} (G to follow)", self.scroll)
-            } else {
+        let name = self.current().map_or_else(|| "logs".into(), |i| i.name);
+        let label = match self.container {
+            ContainerTab::Problems { .. } => {
+                self.draw_problems(frame, inner);
+                "this worktree".to_owned()
+            }
+            ContainerTab::Tests => {
+                self.draw_tests(frame, inner);
                 name
+            }
+            ContainerTab::Logs => {
+                let chip_rows = if narrow { 2 } else { 1 };
+                let [chips, rows] =
+                    Layout::vertical([Constraint::Length(chip_rows), Constraint::Min(0)])
+                        .areas(inner);
+                self.draw_chips(frame, chips, narrow);
+                self.draw_logs(frame, rows);
+                if self.scroll > 0 {
+                    format!("{name} \u{2191}{} (G to follow)", self.scroll)
+                } else {
+                    name
+                }
             }
         };
         let line = Rect {
@@ -216,13 +221,19 @@ impl App {
         }
     }
 
-    /// The container's tabs as chips: logs, a test run's report with its failed tests, and the
-    /// problems with this worktree's errors and warnings and how many of them this branch added,
-    /// coloured by the worst new one; `short` labels, and `counts` or not.
+    /// The problems tab as it is opened from the tab on show; itself while it is that tab.
+    pub(super) const fn problems_tab(&self) -> ContainerTab {
+        match self.container {
+            open @ ContainerTab::Problems { .. } => open,
+            ContainerTab::Tests => ContainerTab::Problems { from_tests: true },
+            ContainerTab::Logs => ContainerTab::Problems { from_tests: false },
+        }
+    }
+
+    /// The container's tabs as chips: logs, the problems with this worktree's errors and warnings
+    /// and how many of them this branch added, coloured by the worst new one, and, for a target
+    /// with tests, those with how many failed; `short` labels, and `counts` or not.
     fn tab_chips(&self, counts: bool, short: bool) -> Vec<(Span<'static>, Option<Act>)> {
-        let test_run =
-            self.shown().filter(|proc| proc["kind"] == "test" || !proc["tests"].is_null());
-        let report_on = self.report_on();
         let total = |key: &str| self.problems.at("totals").at(key).as_u64().unwrap_or_default();
         let (errors, warnings) = (total("error"), total("warning"));
         let added = self.problems.at("new_totals").as_object();
@@ -247,42 +258,34 @@ impl App {
         } else {
             Style::new()
         };
-        let tab = |(label, short_label): (&str, &str), on, act, count: &str, style| {
+        let tab = |(label, short_label): (&str, &str), view, count: &str, style| {
             let (span, hit) = chip(
                 &format!(
                     "{}{}",
                     if short { short_label } else { label },
                     if counts { count } else { "" }
                 ),
-                on,
-                act,
+                self.container == view,
+                Act::View(view),
             );
             (span.patch_style(style), hit)
         };
-        let logs_act = if test_run.is_some() {
-            Act::View(false)
-        } else {
-            Act::Problems(false)
-        };
-        let problems = self.container == ContainerTab::Problems;
-        let logs_on = !problems && !report_on;
-        let mut chips = vec![tab(("logs", "logs"), logs_on, logs_act, "", Style::new())];
-        if let Some(proc) = test_run {
-            let failed = proc.at("tests").at("failed").as_u64().unwrap_or_default();
+        let mut chips = vec![
+            tab(("logs", "logs"), ContainerTab::Logs, "", Style::new()),
+            tab(("problems", "prob"), self.problems_tab(), &problems_count, problems_style),
+        ];
+        if self.has_tests() {
+            let failed = self
+                .shown()
+                .and_then(|proc| proc.at("tests").at("failed").as_u64())
+                .unwrap_or_else(|| u64::try_from(self.failed_ids().len()).unwrap_or_default());
             let (count, style) = if failed > 0 {
                 (format!(" \u{2717}{failed}"), level_style(Level::Error))
             } else {
                 (String::new(), Style::new())
             };
-            chips.push(tab(("report", "rep"), report_on, Act::View(true), &count, style));
+            chips.push(tab(("tests", "test"), ContainerTab::Tests, &count, style));
         }
-        chips.push(tab(
-            ("problems", "prob"),
-            problems,
-            Act::Problems(true),
-            &problems_count,
-            problems_style,
-        ));
         chips
     }
 
@@ -544,21 +547,25 @@ mod tests {
         let (run, run_on) = top(&mut app, 80);
         assert!(
             run.starts_with(
-                "\u{250c} logs  report \u{2717}4  problems \u{2717}3 \u{26a0}12 (+2) \u{2500}"
-            ) && run.ends_with("\u{2500} app-tests report \u{2510}"),
+                "\u{250c} logs  problems \u{2717}3 \u{26a0}12 (+2)  tests \u{2717}4 \u{2500}"
+            ) && run.ends_with("\u{2500} app-tests \u{2510}"),
             "{run}"
         );
-        assert_eq!(run_on, " report \u{2717}4 ", "an ended run with failures opens on its report");
-        app.container = ContainerTab::Problems;
+        assert_eq!(run_on, " logs ");
+        app.container = ContainerTab::Tests;
+        let (tests, tests_on) = top(&mut app, 80);
+        assert!(tests.ends_with("\u{2500} app-tests \u{2510}"), "{tests}");
+        assert_eq!(tests_on, " tests \u{2717}4 ");
+        app.container = ContainerTab::Problems { from_tests: false };
         let (problems, problems_on) = top(&mut app, 80);
         assert!(problems.ends_with("\u{2500} this worktree \u{2510}"), "{problems}");
         assert_eq!(problems_on, " problems \u{2717}3 \u{26a0}12 (+2) ");
-        (app.runs, app.run, app.container) = (vec![], None, ContainerTab::Process);
+        (app.runs, app.run, app.container) = (vec![], None, ContainerTab::Logs);
         let (none, none_on) = top(&mut app, 80);
         assert!(
             none.starts_with("\u{250c} logs  problems \u{2717}3")
                 && none.ends_with(" logs \u{2510}"),
-            "no test run, no report tab: {none}"
+            "nothing with tests, no tests tab: {none}"
         );
         assert_eq!(none_on, " logs ");
     }
@@ -576,11 +583,11 @@ mod tests {
         };
         assert_eq!(
             tabs(42),
-            " logs  report \u{2717}4  problems \u{2717}3 \u{26a0}12 (+2) ",
+            " logs  problems \u{2717}3 \u{26a0}12 (+2)  tests \u{2717}4 ",
             "no title"
         );
-        assert_eq!(tabs(30), " logs  report  problems ");
-        assert_eq!(tabs(20), " logs  rep  prob ");
+        assert_eq!(tabs(30), " logs  problems  tests ");
+        assert_eq!(tabs(21), " logs  prob  test ");
     }
 
     #[test]

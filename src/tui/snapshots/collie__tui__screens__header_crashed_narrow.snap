@@ -2,7 +2,7 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌ tests ✗2  history  dibs 4 ───────────────────────────────┐"
+"┌ history  dibs 4 ─────────────────────────────────────────┐"
 "│› one ✗ 101 5m ago · 4m                                   │"
 "│  fmt ✓ 9m ago · 0s                                       │"
 "│  shop-tests ✗ 101 35m ago · 2m (only)                    │"

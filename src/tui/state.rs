@@ -1,6 +1,6 @@
 use super::fmt::{SEP, text};
 use super::sidebar::no_targets;
-use super::{App, Focus, Input, Item, SECTIONS, VIEW_CAP};
+use super::{App, ContainerTab, Focus, Input, Item, SECTIONS, VIEW_CAP};
 use crate::daemon::At as _;
 use crate::daemon::Coded;
 use crate::daemon::pick;
@@ -190,6 +190,18 @@ impl App {
                 local: true,
             })
             .collect();
+        if !self.local.is_empty() {
+            self.test_targets = self
+                .local
+                .iter()
+                .filter(|target| target.kind == "test")
+                .map(|target| Item {
+                    name: target.name.clone(),
+                    dir: target.dir.clone(),
+                    local: true,
+                })
+                .collect();
+        }
         self.rebuild_running();
         self.rebuild_runs();
         if self.picked().is_none() {
@@ -310,6 +322,12 @@ impl App {
     /// Whether the shown run is a `collie exec` command, which can't be rerun by name.
     pub(super) fn shown_exec(&self) -> bool {
         self.shown().is_some_and(|proc| proc["kind"] == "exec")
+    }
+
+    /// Whether the shown run is waiting, building or running.
+    pub(super) fn live(&self) -> bool {
+        self.shown()
+            .is_some_and(|proc| matches!(text(&proc["state"]), "running" | "building" | "queued"))
     }
 
     /// Picks process `id` and, given a `cursor`, loads its log from there, that record on top: the
@@ -447,13 +465,16 @@ impl App {
     }
 
     /// Reloads the stream when the shown process changed, and its results once it is an ended test
-    /// run.
+    /// run; leaves the tests tab when what is on show has none.
     pub(super) fn sync(&mut self) {
         let current = self.shown();
         let (id, pid) = (
             current.map(|proc| text(&proc["id"]).to_owned()),
             current.and_then(|proc| proc["pid"].as_u64()),
         );
+        if self.container == ContainerTab::Tests && !self.has_tests() {
+            self.container = ContainerTab::Logs;
+        }
         if id == self.proc_id {
             self.pid = pid.or(self.pid);
             return self.load_report();

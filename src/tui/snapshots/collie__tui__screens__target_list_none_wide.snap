@@ -2,7 +2,7 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌ tests  history  dibs ────────────┐no targets found in /w/shop ▾                                                       "
+"┌ history  dibs ───────────────────┐no targets found in /w/shop ▾                                                       "
 "│ no ended runs                    │┌ ▏ 0 of 0 ────────────────────────────────────────────────┐                        "
 "│                                  ││ no targets found in /w/shop                              │───────────────── logs ┐"
 "│                                  │└──────────────────────────────────────────────────────────┘build  out  err    meta│"
