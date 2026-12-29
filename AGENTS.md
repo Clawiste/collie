@@ -221,8 +221,9 @@ A behaviour change comes with a test of it that fails without the change.
   printed, never from hand-written lines; `classify` through `classified` in `eco/testkit.rs`.
 - Name a test for the behaviour, as a sentence, with no `test_` prefix. Give an `assert!` a message
   that says what should hold.
-- Skip, don't fail, when an external tool is missing: return early with
-  `eprintln!("skipped: no python3")`.
+- Fail, don't skip, when an external tool is missing, and name the tool:
+  `.expect("this test needs lsof")`. CI installs what the tests need, and
+  [CONTRIBUTING.md](CONTRIBUTING.md) lists it.
 - Timing-based tests get wide margins, since a loaded machine stretches every delay. Poll for a
   condition with a deadline (`until` in the harness, 20 s); never a fixed `sleep` followed by an
   assertion.

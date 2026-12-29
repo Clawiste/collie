@@ -188,9 +188,8 @@ fn logs_search_the_run_and_read_a_stopped_targets_last_run() {
 
 #[test]
 fn a_python_child_output_arrives_before_it_ends() {
-    if Command::new("python3").arg("--version").output().is_err() {
-        return eprintln!("skipped: no python3");
-    }
+    let python = Command::new("python3").arg("--version").output();
+    drop(python.expect("this test needs python3"));
     let daemon = Daemon::new("unbuffered");
     let (ok, started) = daemon.collie(
         "t:p1",

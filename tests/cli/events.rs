@@ -261,11 +261,7 @@ fn a_killed_daemon_leaves_an_address_that_the_next_one_replaces() {
     // The socket's holder is the daemon.
     let sock = daemon.0.join("collie.sock");
     let found = Command::new("lsof").arg("-t").arg(&sock).output();
-    let Ok(pids) = found else {
-        eprintln!("skipped: no lsof");
-        return;
-    };
-    let text = String::from_utf8(pids.stdout).unwrap();
+    let text = String::from_utf8(found.expect("this test needs lsof").stdout).unwrap();
     let pid = text.lines().next().unwrap();
     assert!(Command::new("kill").args(["-9", pid]).status().unwrap().success());
     while window.next().is_some() {}

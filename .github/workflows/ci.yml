@@ -29,4 +29,6 @@ jobs:
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
       - run: scripts/checks.sh fmt
       - run: scripts/checks.sh lint
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y zsh lsof
       - run: cargo test --locked

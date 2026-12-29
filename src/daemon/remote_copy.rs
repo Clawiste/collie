@@ -508,7 +508,11 @@ mod tests {
         fs::write(root.join("a.txt"), "a").unwrap();
         let err = sync(&scratch(), &here(), &root, &copy).await.unwrap_err();
         assert_eq!(err.downcast_ref::<Coded>().unwrap().0, "sync_failed");
-        assert!(err.to_string().contains("not a git repository"), "says why: {err}");
+        let message = err.to_string();
+        assert!(
+            message.contains("git can't list what it ignores") && message.contains("fatal:"),
+            "says why, in git's words: {message}"
+        );
         assert!(!copy.exists(), "nothing is copied unfiltered");
         assert!(exclude_rules(Path::new("/")).unwrap().is_empty(), "outside git");
     }
@@ -689,7 +693,7 @@ mod tests {
                     match ran {
                         Ok(out) if out.status.code() == Some(i32::from(!ok)) => {}
                         Ok(out) => wrong.push(format!("{dest}, {how}, {shell}: {out:?}")),
-                        Err(_) => eprintln!("skipped: no {shell}"),
+                        Err(err) => wrong.push(format!("this test needs {shell}: {err}")),
                     }
                 }
             }
