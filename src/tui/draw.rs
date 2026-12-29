@@ -495,8 +495,10 @@ impl App {
                 let gone = self.status.is_null().then(|| {
                     ("daemon gone \u{2014} reconnecting\u{2026}  \u{2502}  ".yellow(), None)
                 });
+                let held =
+                    self.held_runs().map(|runs| (format!("{runs}  \u{2502}  ").yellow(), None));
                 let notes: Vec<(Span<'static>, Option<Act>)> =
-                    gone.into_iter().chain(stale).chain(msg).collect();
+                    gone.into_iter().chain(stale).chain(held).chain(msg).collect();
                 let taken: usize = notes.iter().map(|(note, _)| note.width()).sum();
                 let used = taken.saturating_add(keys.width());
                 let hint = self.hint(usize::from(area.width).saturating_sub(used));
@@ -515,11 +517,15 @@ impl App {
 
     /// Ends handling an event or a key, begun by taking `msg` as `before`: `before` again when it
     /// set no message, else the new one, its `MSG_FOR` started over even when the text is the same.
+    /// Asks the next question of `asked` once nothing else is open.
     pub(super) fn settle_msg(&mut self, before: String) {
         if self.msg.is_empty() {
             self.msg = before;
         } else {
             self.msg_since = None;
+        }
+        if self.prompt.is_none() && self.input.is_none() && !self.asked.is_empty() {
+            self.prompt = Some(self.asked.remove(0));
         }
     }
 

@@ -192,6 +192,7 @@ mod tests {
     use crate::daemon::leases::Leases;
     use crate::daemon::stop::stop_where;
     use crate::daemon::testkit::*;
+    use crate::daemon::update::Swap;
     use crate::daemon::{Daemon, Shared, St};
     use serde_json::json;
     use std::collections::HashSet;
@@ -241,6 +242,7 @@ mod tests {
             writing: HashSet::new(),
             pruned_at: 0,
             slots: Slots::default(),
+            swap: Swap::default(),
         };
         let mine =
             |holder: &'static str| move |pr: &Proc| pr.target == "MyApp" && pr.holder == holder;
@@ -309,6 +311,7 @@ mod tests {
                 writing: HashSet::new(),
                 pruned_at: 0,
                 slots: Slots::default(),
+                swap: Swap::default(),
             }),
             tx: broadcast::channel(1).0,
             dir: scratch(),
@@ -375,6 +378,7 @@ mod tests {
             writing: HashSet::new(),
             pruned_at: 0,
             slots: Slots::default(),
+            swap: Swap::default(),
         };
         let sim_kind = kind("iPhone 18 Pro");
         let fits = || sim_fits(&sim_kind, None);
@@ -631,6 +635,7 @@ mod tests {
             writing: HashSet::new(),
             pruned_at: 0,
             slots: Slots::default(),
+            swap: Swap::default(),
         };
         let same = |proc: &Proc| proc.target == "MyApp";
         let code =
@@ -709,6 +714,7 @@ mod tests {
             writing: HashSet::new(),
             pruned_at: 0,
             slots: Slots::default(),
+            swap: Swap::default(),
         };
         let same = |proc: &Proc| proc.target == "MyApp";
         let code =

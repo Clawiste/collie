@@ -1,10 +1,22 @@
 # Changelog
 
 Every release of collie, newest first. The CLI, the daemon and the files collie saves change
-together: restart the daemon after an upgrade.
+together: move the daemon to the new build after an upgrade, with `collie daemon update`.
 
 ## 0.3.0 — Unreleased
 
+- `collie daemon update` moves the daemon to a newly installed build and keeps running servers and
+  apps, with their pid, port, dibs and logs. It waits for builds, tests and other short work, and
+  holds new runs meanwhile; `Ctrl-C` cancels, and `collie status` shows what it waits for. See
+  [Updating](docs/usage.md#updating). A 0.2.0 or older daemon doesn't know the command: run
+  `collie daemon stop` once, which stops every process it runs.
+- Every build, server, task and command collie runs has its run's id in `COLLIE_RUN`, and a
+  `[prepare]` that runs before there is a run has an id of its own. A `collie` command run from a
+  job passes it on, so an update that waits for the job doesn't hold what the job starts. An update
+  asked for from inside such a job is refused, since it would wait for itself.
+- `run/exec --wait` also exits 124 when an update held the run until its time limit ran out. It then
+  says that the run did not start, and never starts it.
+- `status --json` has the daemon's `pid` and, while an update waits, `update`.
 - `collie pin <target>` pins a target for every worktree of the repo (`--rm` unpins it), and
   `collie targets` says on each target whether it is `pinned`.
 - In `collie tui`, a searchable list behind the target's name in the header replaces the Targets tab:

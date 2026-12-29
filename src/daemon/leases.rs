@@ -196,17 +196,20 @@ impl Leases {
         write(&path.with_file_name("groups.json"), serde_json::to_vec_pretty(&self.groups));
     }
 
-    /// Whether a device this daemon created is waiting to be retired (its lease is gone, and no
-    /// retirement of it has failed yet), or one is still being created.
-    pub(super) fn retiring(&self) -> bool {
-        let waits = |udid: &String| {
+    pub(super) fn to_retire(&self) -> impl Iterator<Item = &String> {
+        self.devices.iter().filter(|udid| {
             !self.retire_failed.contains(udid)
                 && !self
                     .held
                     .iter()
-                    .any(|lease| lease.simulator.as_ref().is_some_and(|sim| sim.key() == *udid))
-        };
-        self.creating > 0 || self.removing > 0 || self.devices.iter().any(waits)
+                    .any(|lease| lease.simulator.as_ref().is_some_and(|sim| sim.key() == **udid))
+        })
+    }
+
+    /// Whether a device this daemon created is waiting to be retired (its lease is gone, and no
+    /// retirement of it has failed yet), or one is still being created.
+    pub(super) fn retiring(&self) -> bool {
+        self.creating > 0 || self.removing > 0 || self.to_retire().next().is_some()
     }
 
     pub(super) fn forget_deleted(&mut self, udid: &str) {

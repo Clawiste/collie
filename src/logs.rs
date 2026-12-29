@@ -39,18 +39,29 @@ pub(crate) fn parse_cursor(cursor: &str) -> Result<(String, u64)> {
 }
 
 pub(crate) struct LogFile {
-    file: File,
+    file: Option<File>,
     pub(crate) len: u64,
 }
 
 impl LogFile {
     pub(crate) fn open(path: &Path) -> Result<Self> {
         let file = File::options().create(true).append(true).open(path)?;
-        Ok(Self { len: file.metadata()?.len(), file })
+        Ok(Self {
+            len: file.metadata()?.len(),
+            file: Some(file),
+        })
+    }
+
+    /// Drops what is appended.
+    pub(crate) const fn nowhere() -> Self {
+        Self { file: None, len: 0 }
     }
 
     /// Returns the offset just past the written record.
     pub(crate) fn append(&mut self, rec: &Record) -> u64 {
+        let Some(file) = &mut self.file else {
+            return self.len;
+        };
         let mut line = match serde_json::to_vec(rec) {
             Ok(line) => line,
             Err(err) => {
@@ -59,12 +70,12 @@ impl LogFile {
             }
         };
         line.push(b'\n');
-        if self.file.write_all(&line).is_ok() {
+        if file.write_all(&line).is_ok() {
             self.len = self.len.saturating_add(u64::try_from(line.len()).unwrap_or(u64::MAX));
         }
         // The file is O_APPEND and other handles append too (a remote run's mirror): the end is
         // where this record ended.
-        if let Ok(meta) = self.file.metadata() {
+        if let Ok(meta) = file.metadata() {
             self.len = meta.len();
         }
         self.len

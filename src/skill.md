@@ -34,7 +34,8 @@ you do any of these, once per session:
 - For a one-shot command, `run/exec --wait`; on exit 124 run the `continue:` line it prints.
 - Wait in the foreground, and keep each Bash call's waits at 540000 ms or less in total.
 - `logs --mark` before a step, `logs --since` after it; read failures with `logs --level error`.
-- Never run `collie daemon stop`: it stops every process the daemon runs, so it's the user's call.
+- Never run `collie daemon stop` or `collie daemon update`: the first stops every process the daemon
+  runs, the second holds everyone's new runs, so they're the user's call.
 - Don't work around a build queue (your own shell, stopping someone's build): wait for it.
 - Don't change what the user set up unless asked: `sims set`, `--remote`, `~/.config/collie/`.
 - When you're done, `collie stop` your test runs and simulators and `dibs release` your dibs.
@@ -56,12 +57,20 @@ herdr is optional. Your identity (the "holder") depends on where you run:
 The installed binary is the authority. Start with `collie --help`, then `collie <verb> --help`.
 Every verb takes `--json`; streams print NDJSON. Errors print `error: <message>` on stderr, or
 `{"error":{"code":..,"message":..}}` with `--json`, and exit 1. `run/exec --wait` exits 124
-instead when the process still runs (see "Exec and tasks").
+instead when the process still runs, or never started (see "Exec and tasks").
 
 A warning on stderr (`warning: …`, a `{"warning":..}` line with `--json`) saying the daemon runs
 an older build means features in this skill may be missing from it. It shows once per daemon build
-and holder, so remember it for the session. Tell the user; never run `collie daemon stop` yourself:
-it stops every process the daemon runs, other agents' and the user's included.
+and holder, so remember it for the session. Tell the user, who can run `collie daemon update`: it
+keeps running servers and apps. Don't run it yourself.
+
+While such an update waits for builds and tests, a new `run` or `exec` prints nothing until the
+update is cancelled or done, and `collie status` ends with an `update: waiting for …` line. Only
+while a run is queued for a device do new ones start as normal. Let it wait; don't start the command
+another way. The limit of `--wait` counts meanwhile: when it runs out, the command exits 124, says
+that it did not start, and never starts; run it again. What a build or test that the update waits
+for starts itself isn't held. Once the update is done a held command fails with `unavailable` and
+started nothing, as do an open `wait` and `logs --follow`: run them again.
 
 ```bash
 collie targets --json            # what can run here, and what each needs (e.g. a port)
@@ -242,10 +251,15 @@ shows state `queued` with `"awaits_slot": true` and starts when one frees up, in
   adds `no other starts while the machine is short of CPU` (or `memory`, `CPU and memory`).
 - Don't work around a queue (running the build in your own shell, or stopping someone's build). Wait
   for it.
-- `collie status --json` shows `builds` (`cap`, `running`, `queued`, `usage`, `slowed`, `knobs`,
+- `collie status --json` shows `pid`, the daemon's own process id, which stays the same through a
+  `collie daemon update`, `builds` (`cap`, `running`, `queued`, `usage`, `slowed`, `knobs`,
   `short_of`: what the whole machine is short of, or null, and `machine`: its `cpu` in percent of
   all cores and macOS's `memory_level`, 1 normal, 2 warning, 4 critical; null when unread), and each
   process's `usage` (`cpu` in percent of one core, summed over its process tree; `mem` in bytes).
+  Only while a `collie daemon update` waits, it also has `update`: its `holder`, `since`,
+  `holds_runs`, and what it waits for in `for`, each with `id` (null for work that is no process),
+  `target`, `holder` (null for the daemon's own work) and `device` (`name` and `holder` of the one
+  it is queued for, else null).
 - The limits are the user's, in `~/.config/collie/config.toml`; never edit it unless asked.
 
 ### On another Mac
@@ -312,7 +326,8 @@ MyApp DEV: launched on iPhone 17 · 1m
   ready or launched (`dev: exited (0) before it was ready`), or any collie error; 124 when MS ran
   out and it still runs: then it prints `wait`'s still-running line and
   `continue: collie wait --timeout 540000 [--until …] <name>`. Run that next; never restart the
-  process for it.
+  process for it. Without a `continue:` line it did not start, because an update of the daemon
+  waits: run the same command again.
 - With `--json` it prints the final process, as `wait --json` does; when MS runs out,
   `{"still": …}` on stdout and the error on stderr; when the process is stopped, only the error
   on stderr: code `stopped`, or `not_found` when the stop came before the wait began.

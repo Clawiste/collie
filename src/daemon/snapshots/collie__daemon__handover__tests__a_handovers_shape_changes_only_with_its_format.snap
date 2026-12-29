@@ -1,0 +1,182 @@
+---
+source: src/daemon/handover.rs
+expression: "serde_json::to_string_pretty(&handover).unwrap()"
+---
+{
+  "format": 1,
+  "listener": 10,
+  "lock": -1,
+  "procs": [
+    {
+      "proc": {
+        "id": "app-1",
+        "target": "MyApp",
+        "kind": "app",
+        "dir": "/r",
+        "state": "running",
+        "code": 0,
+        "signal": 9,
+        "pid": 70,
+        "holder": "w1:p1",
+        "agent": "claude",
+        "terminal": "tab-1",
+        "leases": [
+          4
+        ],
+        "port": 3000,
+        "simulator": {
+          "udid": "00000000-0000000000000001",
+          "name": "Test iPhone",
+          "device": "iPhone 13 Pro",
+          "runtime": "iOS 27.0",
+          "slim": null
+        },
+        "device": {
+          "udid": "00000000-0000000000000001",
+          "name": "Test iPhone",
+          "device": "iPhone 13 Pro",
+          "runtime": "iOS 27.0",
+          "slim": null,
+          "platform": "android"
+        },
+        "since": 0,
+        "ended_at": 2,
+        "stage": "launched",
+        "blocked": false,
+        "tests": {
+          "passed": 1
+        },
+        "scope": "full",
+        "profile": "release",
+        "progress": {
+          "done": 1
+        },
+        "steps": 5,
+        "branch": "main",
+        "worktree": "/r",
+        "output_at": 3,
+        "problems": {
+          "error": 0
+        },
+        "usage": {
+          "cpu": 1.5,
+          "mem": 2
+        },
+        "awaits_slot": false,
+        "remote": {
+          "name": "mini"
+        }
+      },
+      "spec": {
+        "name": "MyApp",
+        "ecosystem": "xcode",
+        "dir": "/r",
+        "kind": "app",
+        "package": "app",
+        "needs_port": false,
+        "port": 3000,
+        "target_dir": "/r/target",
+        "offload": true,
+        "profile": "release"
+      }
+    }
+  ],
+  "runs": [
+    {
+      "id": "app-1",
+      "terms": {
+        "builds": true,
+        "command": [
+          "sh"
+        ],
+        "limit": {
+          "ms": 60000,
+          "ends_at": 1798450060000
+        }
+      },
+      "frozen": {
+        "pid": 70,
+        "stdout": {
+          "fd": 11,
+          "unread": [
+            104,
+            97,
+            108,
+            102
+          ]
+        },
+        "stderr": {
+          "fd": 12,
+          "unread": [
+            104,
+            97,
+            108,
+            102
+          ]
+        }
+      }
+    }
+  ],
+  "held": [
+    {
+      "id": 4,
+      "holder": "w1:p1",
+      "agent": "claude",
+      "resource": "simulator",
+      "port": 3000,
+      "simulator": {
+        "udid": "00000000-0000000000000001",
+        "name": "Test iPhone",
+        "device": "iPhone 13 Pro",
+        "runtime": "iOS 27.0",
+        "slim": null
+      },
+      "device": {
+        "udid": "00000000-0000000000000001",
+        "name": "Test iPhone",
+        "device": "iPhone 13 Pro",
+        "runtime": "iOS 27.0",
+        "slim": null
+      },
+      "service": {
+        "image": "postgres:17",
+        "container": "collie-4-1",
+        "url": "postgres://127.0.0.1:54320/collie"
+      },
+      "pid": 71,
+      "pid_started": "Mon Dec 28 10:00:00 2026",
+      "name": "db",
+      "priority": "ci",
+      "acquired_at": 0,
+      "expires_at": 0,
+      "run": true,
+      "process": "app-1"
+    }
+  ],
+  "next_lease": 9,
+  "devices": [
+    "00000000-0000000000000001"
+  ],
+  "retire_failed": [
+    "udid-2"
+  ],
+  "pending": [
+    "collie-5-1"
+  ],
+  "groups": [
+    [
+      70,
+      "Mon Dec 28 10:00:00 2026"
+    ]
+  ],
+  "pruned_at": 6,
+  "drained": [
+    13
+  ],
+  "panes": [
+    {
+      "id": "w1:p1",
+      "terminal": "term_1"
+    }
+  ]
+}

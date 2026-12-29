@@ -1,8 +1,8 @@
 use super::print;
 use crate::daemon::{self, At as _, Coded};
 use crate::tui::SEP;
-use crate::{Cmd, request, tui};
-use anyhow::{Result, bail};
+use crate::{Cmd, request, send_with, tui};
+use anyhow::{Context as _, Error, Result, bail};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::env;
@@ -78,28 +78,38 @@ pub(crate) fn cmd_start(json: bool, cmd: &Cmd, started: Instant) -> Result<i32> 
         | Cmd::Tui
         | Cmd::Skill { .. } => bail!("not a command that starts a process"),
     };
-    let reply = request(method, params)?;
-    wait.map_or_else(
-        || {
-            print(json, &reply);
-            Ok(0_i32)
-        },
-        |ms| cmd_verdict(json, &reply, started.checked_add(Duration::from_millis(ms))),
-    )
+    let deadline = wait.and_then(|ms| started.checked_add(Duration::from_millis(ms)));
+    let answer = send_with(method, params, true, deadline)?
+        .next()
+        .context("daemon closed the connection")?;
+    if let Err(err) = &answer {
+        print_timeout(json, err);
+    }
+    let frame = answer?;
+    let reply = frame.at("result");
+    if wait.is_some() {
+        return cmd_verdict(json, reply, deadline);
+    }
+    print(json, reply);
+    Ok(0_i32)
+}
+
+/// A `timeout` also on stdout, where agents read the result; the error still goes to stderr.
+fn print_timeout(json: bool, err: &Error) {
+    if let Some(coded) = err.downcast_ref::<Coded>().filter(|coded| coded.0 == "timeout") {
+        if json {
+            println!("{}", json!({"still": coded.1}));
+        } else {
+            println!("{}", coded.1);
+        }
+    }
 }
 
 pub(crate) fn cmd_wait(json: bool, params: Value) -> Result<()> {
     match request("wait", params) {
         Ok(reply) => print(json, &reply),
-        // Also on stdout, where agents read the result; the error still goes to stderr and exits 1.
         Err(err) => {
-            if let Some(coded) = err.downcast_ref::<Coded>().filter(|coded| coded.0 == "timeout") {
-                if json {
-                    println!("{}", json!({"still": coded.1}));
-                } else {
-                    println!("{}", coded.1);
-                }
-            }
+            print_timeout(json, &err);
             return Err(err);
         }
     }

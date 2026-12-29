@@ -1,5 +1,6 @@
 use super::feed::{MESSAGE, PROTOCOL, Reader, ascii};
 use super::methods::{answer, call};
+use super::update::working;
 use super::{At as _, Daemon, Shared, coded};
 use crate::builds;
 use anyhow::{Context as _, Result, bail, ensure};
@@ -213,11 +214,16 @@ async fn connection(daemon: Shared, stream: TcpStream, expected: &str) -> Result
                         // dibs and processes behind.
                         drop(tokio::spawn(async move {
                             let method = request.at("method").as_str().unwrap_or_default();
-                            let result = if method == "daemon.stop" {
-                                let why = "daemon.stop works on collie's socket only";
-                                Err(coded("bad_request", why))
-                            } else {
-                                call(&owned, method, request.at("params")).await
+                            let params = request.at("params");
+                            let (result, _working) = match method {
+                                "daemon.stop" | "daemon.update" => {
+                                    let why = format!("{method} works on collie's socket only");
+                                    (Err(coded("bad_request", why)), None)
+                                }
+                                _ => {
+                                    let work = Box::pin(call(&owned, method, params));
+                                    working(&owned, method, params, reply.closed(), work).await
+                                }
                             };
                             drop(reply.send(answer(&owned, request.at("id"), result)).await);
                         }));

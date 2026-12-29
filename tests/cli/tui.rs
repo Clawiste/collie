@@ -1,4 +1,6 @@
 use crate::harness::{Daemon, until, work_repo};
+use crate::update::{build, kill};
+use crate::update_wait::waiting_update;
 use pty_process::Size;
 use pty_process::blocking::{Command, Pty, open};
 use serde_json::json;
@@ -149,6 +151,43 @@ fn a_failed_test_run_leaves_the_logs_that_the_person_chose() {
     drop(daemon);
     assert!(!ended.contains("all tests"), "the logs stay on show:\n{ended}");
     assert!(!chosen.contains("all tests"), "a run picked from the history too:\n{chosen}");
+}
+
+#[test]
+fn the_pane_goes_on_while_its_run_waits_for_an_update() {
+    let daemon = Daemon::new("pane-update");
+    let hold = ["exec", "--name", "hold", "--", "sleep", "60"];
+    assert!(daemon.collie("t:p2", &hold).0, "it runs");
+    let mut updating = waiting_update(&daemon, &build(&daemon, "second", 60), &[]);
+    let pane = Pane::open(&daemon);
+    pane.shows("hold");
+    pane.press("1dev\r");
+    pane.shows("\u{2606} dev \u{25be} not running");
+    pane.press("r");
+    pane.shows("dev waits for a collie daemon update");
+    pane.press("?");
+    pane.shows("these keys; ? or esc closes");
+    pane.press("\u{1b}");
+    pane.shows("? keys");
+    pane.shows("dev waits for a collie daemon update");
+    kill("-INT", &updating.id().to_string());
+    _ = updating.wait().unwrap();
+    pane.shows("listening on ");
+    drop(daemon);
+}
+
+#[test]
+fn a_run_asked_for_right_before_quitting_starts() {
+    let daemon = Daemon::new("pane-run-quit");
+    let pane = Pane::open(&daemon);
+    pane.shows("\u{25be} not running");
+    pane.press("1dev\r");
+    pane.shows("\u{2606} dev \u{25be} not running");
+    pane.press("rq");
+    until("dev runs", || {
+        daemon.collie("t:p2", &["status"]).1["processes"][0]["target"] == "dev"
+    });
+    drop(daemon);
 }
 
 #[test]

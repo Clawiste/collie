@@ -11,6 +11,7 @@ use std::fmt;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
+use std::process;
 use std::process::Command;
 use std::sync::PoisonError;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -31,6 +32,7 @@ mod desktop;
 mod dibs;
 mod exec;
 mod feed;
+mod handover;
 mod herdr;
 mod history;
 mod leases;
@@ -57,15 +59,20 @@ mod slots;
 mod stop;
 #[cfg(test)]
 mod testkit;
+mod update;
+mod update_swap;
 mod wait;
 
 use feed::Feed;
 use leases::Leases;
+use update::Swap;
 
 pub(crate) use feed::ascii;
+pub(crate) use handover::check_handover;
 #[cfg(test)]
 pub(crate) use output::group;
-pub(crate) use serve::{start, wait_gone};
+pub(crate) use serve::{resume, start, wait_gone};
+pub(crate) use update::can_be_held;
 
 /// The commit this binary was built from (`build.rs`); a `[remote]` takes work only at the same
 /// one.
@@ -101,7 +108,11 @@ pub(crate) fn socket_path() -> PathBuf {
 /// When this binary was built: its file's modification time, Unix ms; 0 when unreadable. A daemon
 /// takes it at start, so a rebuild since shows as a newer client.
 pub(crate) fn build_time() -> u64 {
-    let modified = env::current_exe().and_then(fs::metadata).and_then(|meta| meta.modified());
+    env::current_exe().map_or(0, |binary| built_at(&binary))
+}
+
+fn built_at(binary: &Path) -> u64 {
+    let modified = fs::metadata(binary).and_then(|meta| meta.modified());
     modified.map_or(0, |time| unix_ms(time.duration_since(UNIX_EPOCH).unwrap_or_default()))
 }
 
@@ -289,7 +300,7 @@ enum Scope {
     BuildOnly,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Proc {
     id: String,
     target: String,
@@ -378,6 +389,7 @@ struct State {
     /// When `prune` last started, Unix ms.
     pruned_at: u64,
     slots: Slots,
+    swap: Swap,
 }
 
 struct Daemon {
@@ -402,12 +414,19 @@ impl Daemon {
 
     fn snapshot(&self) -> Value {
         let st = self.lock();
-        json!({
+        let mut snapshot = json!({
+            "pid": process::id(),
             "processes": st.procs,
             "leases": st.leases.held,
             "queue": st.leases.queue,
             "builds": st.slots
-        })
+        });
+        let waiting = update::waiting(&st);
+        drop(st);
+        if let Some(update) = waiting {
+            *snapshot.at_mut("update") = update;
+        }
+        snapshot
     }
 
     fn changed(&self) {

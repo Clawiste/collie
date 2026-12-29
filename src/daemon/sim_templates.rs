@@ -224,6 +224,7 @@ mod tests {
     use crate::daemon::sim_devices::template_for;
     use crate::daemon::sims::next_choice;
     use crate::daemon::testkit::*;
+    use crate::daemon::update::Swap;
     use crate::daemon::{Daemon, State};
     use crate::eco::SimKind;
     use std::collections::HashSet;
@@ -371,6 +372,7 @@ mod tests {
                 writing: HashSet::new(),
                 pruned_at: 0,
                 slots: Slots::default(),
+                swap: Swap::default(),
             }),
             tx: broadcast::channel(16).0,
             dir: dir.clone(),

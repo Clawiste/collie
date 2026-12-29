@@ -1,22 +1,23 @@
+use super::handover::{Frozen, Pipe};
 use super::history::{prune_soon, record};
-use super::output::{Sink, emit, pump};
+use super::output::{Cut, Sink, Stream, emit, emit_line, pump};
 use super::slots::Slot;
 use super::stop::{await_group, kill_group, started};
-use super::{Shared, St, Stage, State, now_ms};
+use super::update::{closed, drain};
+use super::{Proc, Shared, St, Stage, State, now_ms};
 use crate::eco::{Level, Source};
 use crate::logs::Record;
 use std::collections::HashMap;
+use std::future;
 use std::io;
 use std::mem;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
-use tokio::io::copy;
-use tokio::io::sink as discard;
 use tokio::net::unix::pipe::Receiver;
 use tokio::signal::unix;
 use tokio::signal::unix::{Signal, SignalKind};
-use tokio::sync::Notify;
+use tokio::sync::watch;
 use tokio::task;
 use tokio::time;
 
@@ -27,8 +28,8 @@ unsafe extern "C" {
 
 struct Spawned {
     pid: u32,
-    stdout: Receiver,
-    stderr: Receiver,
+    stdout: Stream,
+    stderr: Stream,
     exits: Signal,
 }
 
@@ -37,52 +38,69 @@ fn spawn(mut cmd: Command) -> io::Result<Spawned> {
     let exits = unix::signal(SignalKind::child())?;
     let (out_read, out_write) = io::pipe()?;
     let (err_read, err_write) = io::pipe()?;
-    let stdout = Receiver::from_owned_fd(out_read.into())?;
-    let stderr = Receiver::from_owned_fd(err_read.into())?;
+    let stdout = Stream::new(Receiver::from_owned_fd(out_read.into())?, vec![]);
+    let stderr = Stream::new(Receiver::from_owned_fd(err_read.into())?, vec![]);
     let pid = cmd.stdout(out_write).stderr(err_write).spawn()?.id();
     Ok(Spawned { pid, stdout, stderr, exits })
+}
+
+fn waited(pid: u32, options: i32) -> io::Result<Option<ExitStatus>> {
+    let mut status = 0_i32;
+    // SAFETY: `status` is valid for the write, the only memory the call touches.
+    match unsafe { waitpid(pid.cast_signed(), &raw mut status, options) } {
+        0_i32 => Ok(None),
+        -1_i32 => Err(io::Error::last_os_error()),
+        _ => Ok(Some(ExitStatus::from_raw(status))),
+    }
 }
 
 async fn exited(pid: u32, mut exits: Signal) -> io::Result<ExitStatus> {
     const WNOHANG: i32 = 1;
     loop {
-        let mut status = 0_i32;
-        // SAFETY: `status` is valid for the write, the only memory the call touches.
-        match unsafe { waitpid(pid.cast_signed(), &raw mut status, WNOHANG) } {
-            0_i32 => _ = exits.recv().await,
-            -1_i32 => return Err(io::Error::last_os_error()),
-            _ => return Ok(ExitStatus::from_raw(status)),
+        if let Some(status) = waited(pid, WNOHANG)? {
+            return Ok(status);
         }
+        _ = exits.recv().await;
     }
 }
 
 /// Reads `child`'s output (`out` and `err`) into the log until it exits: its exit, the Xcode steps
-/// its output counted, and whether collie is killing its group (stopped, or timed out).
+/// its output counted, and whether collie is killing its group (stopped, or timed out). Never
+/// returns once an update takes the child over; an error when the update can't, with the child
+/// still running.
 async fn read_output(
     sink: Sink<'_>,
     child: Spawned,
     out: Source,
     err: Source,
     watch: bool,
-) -> (io::Result<ExitStatus>, Option<u64>, bool) {
+) -> io::Result<(Option<ExitStatus>, Option<u64>, bool)> {
     let Sink { daemon, id, log, .. } = sink;
     let Spawned { pid, mut stdout, mut stderr, exits } = child;
-    let cut = Notify::new();
-    let (status, both, held) = {
+    let (cut, cuts) = watch::channel(None);
+    let told = async |mut how: watch::Receiver<Option<Cut>>| {
+        how.wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|cut_how| *cut_how)
+            .unwrap_or(Cut::Log)
+    };
+    let (exit, both, held) = {
         let pumps = async {
             tokio::join!(
-                pump(sink, &mut stdout, out, watch, cut.notified()),
-                pump(sink, &mut stderr, err, watch, cut.notified())
+                pump(sink, stdout.input(), out, watch, told(cuts.clone())),
+                pump(sink, stderr.input(), err, watch, told(cuts.clone()))
             )
         };
-        let exit = exited(pid, exits);
-        tokio::pin!(pumps, exit);
+        let (exit, handover) = (exited(pid, exits), closed(daemon));
+        tokio::pin!(pumps, exit, handover);
         let mut drained = None;
-        let status = tokio::select! {
-            status = &mut exit => status,
-            both = &mut pumps => {
-                drained = Some(both);
-                exit.await
+        let status = loop {
+            tokio::select! {
+                biased;
+                status = &mut exit => break Some(status),
+                () = &mut handover => break None,
+                both = &mut pumps, if drained.is_none() => drained = Some(both),
             }
         };
         // A pump ends at EOF, which never comes while a process it left running (outside its group,
@@ -90,18 +108,39 @@ async fn read_output(
         // as long.
         let settled = match drained {
             Some(both) => Some(both),
+            None if status.is_none() => None,
             None => time::timeout(Duration::from_secs(5), &mut pumps).await.ok(),
         };
         let held = settled.is_none();
         let both = if let Some(both) = settled {
             both
         } else {
-            cut.notify_waiters();
+            _ = cut.send_replace(Some(if status.is_some() { Cut::Log } else { Cut::Keep }));
             pumps.await
         };
         (status, both, held)
     };
-    let steps = both.0.into_iter().chain(both.1).find(|pr| pr.unit == "steps").map(|pr| pr.done);
+    let ((out_steps, out_unread), (err_steps, err_unread)) = both;
+    let Some(status) = exit else {
+        let fds = (stdout.pipe.into_nonblocking_fd(), stderr.pipe.into_nonblocking_fd());
+        return match fds {
+            (Ok(out_fd), Ok(err_fd)) => {
+                let frozen = Frozen {
+                    pid,
+                    stdout: Pipe::of(out_fd, out_unread, stdout.unread),
+                    stderr: Pipe::of(err_fd, err_unread, stderr.unread),
+                };
+                daemon.lock().swap.freeze(id, frozen);
+                future::pending().await
+            }
+            (Err(why), _) | (_, Err(why)) => Err(why),
+        };
+    };
+    let steps = out_steps
+        .into_iter()
+        .chain(err_steps)
+        .find(|pr| pr.unit == "steps")
+        .map(|pr| pr.done);
     let killed = !daemon
         .lock()
         .procs
@@ -124,14 +163,16 @@ async fn read_output(
         );
     }
     if held {
-        // Drained, not closed: a closed pipe would kill the leftover with SIGPIPE on its next
-        // write.
-        drop(tokio::spawn(async move {
-            let (mut out_sink, mut err_sink) = (discard(), discard());
-            drop(tokio::join!(copy(&mut stdout, &mut out_sink), copy(&mut stderr, &mut err_sink)));
-        }));
+        drain(daemon, stdout.pipe);
+        drain(daemon, stderr.pipe);
     }
-    (status, steps, killed)
+    Ok((status.ok(), steps, killed))
+}
+
+/// Whether `proc`'s output is watched for the launch line. A test run launches no app of its own;
+/// its output mustn't pass for one.
+fn awaits_launch(proc: &Proc) -> bool {
+    proc.state == St::Running && proc.stage != Stage::Launched && proc.spec.kind != "test"
 }
 
 /// Records that process `id` spawned as `pid` in `phase` and that its log is being written: whether
@@ -146,9 +187,7 @@ fn mark_spawned(daemon: &Shared, id: &str, pid: u32, phase: St) -> Option<bool> 
                 let bare = proc.simulator.is_none() && proc.device.is_none();
                 proc.stage = proc.stage.max(if bare { Stage::Launched } else { Stage::Built });
             }
-            // A test run launches no app of its own; its output mustn't pass for the launch
-            // line either.
-            Some(phase == St::Running && proc.stage != Stage::Launched && proc.spec.kind != "test")
+            Some(awaits_launch(proc))
         }
         None => None,
     };
@@ -186,6 +225,7 @@ pub(super) async fn exec(
     if let Some(port_num) = port {
         _ = cmd.env("PORT", port_num.to_string());
     }
+    _ = cmd.env("COLLIE_RUN", id);
     let (out, err) = if phase == St::Building {
         (Source::Build, Source::Build)
     } else {
@@ -236,7 +276,45 @@ pub(super) async fn exec(
         st.leases.groups.push((pid, at));
         st.leases.save();
     }
-    let (status, steps, killed) = read_output(sink, child, out, err, watcher).await;
+    read_out(sink, pid, Ok(child), (out, err), watcher, slot).await
+}
+
+pub(super) async fn resume(sink: Sink<'_>, frozen: Frozen) -> Option<(ExitStatus, Option<u64>)> {
+    let (Sink { daemon, id, .. }, pid) = (sink, frozen.pid);
+    let opened = (frozen.stdout.open(), frozen.stderr.open(), unix::signal(SignalKind::child()));
+    let child = match opened {
+        (Ok(stdout), Ok(stderr), Ok(exits)) => Ok(Spawned { pid, stdout, stderr, exits }),
+        (Err(why), _, _) | (_, Err(why), _) | (_, _, Err(why)) => Err(why),
+    };
+    let watcher = daemon.lock().procs.iter().any(|proc| proc.id == id && awaits_launch(proc));
+    read_out(sink, pid, child, (Source::Stdout, Source::Stderr), watcher, None).await
+}
+
+/// Reads the output of `child`, process `pid`, until it exits. One that can't be read is killed: it
+/// would hang once its pipe is full.
+async fn read_out(
+    sink: Sink<'_>,
+    pid: u32,
+    child: io::Result<Spawned>,
+    (out, err): (Source, Source),
+    watcher: bool,
+    slot: Option<Slot>,
+) -> Option<(ExitStatus, Option<u64>)> {
+    let Sink { daemon, id, log, .. } = sink;
+    let read = match child {
+        Ok(spawned) => read_output(sink, spawned, out, err, watcher).await,
+        Err(why) => Err(why),
+    };
+    let (status, steps, killed) = match read {
+        Ok(ended) => ended,
+        Err(why) => {
+            let line = format!("collie: stopped it: its output can't be read any more: {why}");
+            emit_line(daemon, id, log, Level::Error, line);
+            drop(task::spawn_blocking(move || waited(pid, 0_i32)));
+            kill_group(pid).await;
+            (None, None, false)
+        }
+    };
     // Its group may outlive its leader while `stop_where` or `time_out` kills it: the slot stays
     // taken until it's gone. Waited for, not signalled: its pgid may be reused once it's empty.
     if killed && slot.is_some() {
@@ -252,12 +330,13 @@ pub(super) async fn exec(
         st.leases.save();
     }
     daemon.changed();
-    status.ok().map(|exit| (exit, steps))
+    status.map(|exit| (exit, steps))
 }
 
 pub(super) fn finish(daemon: &Shared, id: &str, status: Option<ExitStatus>) {
     {
         let mut st = daemon.lock();
+        st.swap.end(id);
         let State { procs, leases, .. } = &mut *st;
         // A run that ends while queued (its build failed) mustn't be handed the device later, nor
         // keep one handed to it during the build.
@@ -314,6 +393,7 @@ mod tests {
     use crate::daemon::leases::{Ask, Lease, Leases};
     use crate::daemon::stop::stop_where;
     use crate::daemon::testkit::*;
+    use crate::daemon::update::Swap;
     use crate::eco::{self, Sim};
     use crate::logs::{self, LogFile};
     use serde_json::{Value, json};
@@ -323,7 +403,7 @@ mod tests {
     use std::process;
     use std::sync::{Arc, Mutex};
     use tokio::process::Command as AsyncCommand;
-    use tokio::sync::{broadcast, mpsc};
+    use tokio::sync::{Notify, broadcast, mpsc};
     use tokio::time::sleep;
 
     #[test]
@@ -365,6 +445,7 @@ mod tests {
                 writing: HashSet::new(),
                 pruned_at: 0,
                 slots: Slots::default(),
+                swap: Swap::default(),
             }),
             tx: broadcast::channel(1).0,
             dir: scratch(),
@@ -439,6 +520,7 @@ mod tests {
                 writing: HashSet::new(),
                 pruned_at: 0,
                 slots: Slots::default(),
+                swap: Swap::default(),
             }),
             tx: broadcast::channel(1).0,
             dir: scratch(),
@@ -477,6 +559,7 @@ mod tests {
                 writing: HashSet::new(),
                 pruned_at: 0,
                 slots: Slots::default(),
+                swap: Swap::default(),
             }),
             tx: broadcast::channel(16).0,
             dir: scratch(),
@@ -532,6 +615,7 @@ mod tests {
                 writing: HashSet::new(),
                 pruned_at: 0,
                 slots: Slots::default(),
+                swap: Swap::default(),
             }),
             tx: broadcast::channel(64).0,
             dir: scratch(),
@@ -671,6 +755,24 @@ mod tests {
             assert_eq!((signalled.code(), signalled.signal()), (None, Some(9_i32)));
             assert_eq!(theirs.unwrap().code(), Some(code), "a child tokio reaps, beside them");
         }
+    }
+
+    #[tokio::test]
+    async fn a_process_that_ended_before_anyone_listened_gets_its_exit() {
+        let mut cmd = Command::new("sh");
+        _ = cmd.args(["-c", "exit 7"]);
+        let pid = spawn(cmd).unwrap().pid;
+        let deadline = time::Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            let exits = unix::signal(SignalKind::child()).unwrap();
+            // Asked once only: the exit of another test's child would end a longer wait.
+            if let Ok(status) = time::timeout(Duration::ZERO, exited(pid, exits)).await {
+                break status.unwrap();
+            }
+            assert!(time::Instant::now() < deadline, "its exit is never seen");
+            sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(status.code(), Some(7_i32));
     }
 
     #[tokio::test]

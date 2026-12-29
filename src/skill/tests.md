@@ -134,7 +134,8 @@ A command that needs a destination (`xcodebuild test`, `tuist test`, a script) l
 `collie exec`, or `collie run <task>`. Don't share a named simulator, and don't gate on
 `pgrep xcodebuild`: each `--sim` run gets a fresh `collie <id>` simulator, booted before the
 command. `{udid}` in the command becomes its UDID, and `$COLLIE_UDID` holds it for scripts and task
-lines.
+lines. `$COLLIE_RUN` is the run's own id, in every command collie runs. Pass it on when a script
+clears the environment: a `collie` command in there needs it to go on while an update waits.
 
 ```bash
 collie exec --sim --runtime 27.0 --device "iPhone 18 Pro" --name unit -- \

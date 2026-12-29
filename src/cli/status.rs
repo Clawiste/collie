@@ -1,4 +1,5 @@
 use super::print;
+use super::update::waiting_for;
 use crate::daemon::At as _;
 use crate::tui::SEP;
 use crate::{daemon, holder, request, tui};
@@ -90,6 +91,9 @@ pub(crate) fn cmd_status(json: bool, all: bool) -> Result<()> {
         running.len(),
         builds["cap"]
     );
+    if !status.at("update").is_null() {
+        println!("update: {}", waiting_for(status.at("update")));
+    }
     Ok(())
 }
 

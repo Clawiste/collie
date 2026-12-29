@@ -8,6 +8,7 @@ mod results;
 mod sims;
 mod start;
 mod status;
+mod update;
 
 pub(crate) use dibs::cmd_lease;
 pub(crate) use events::cmd_events;
@@ -17,6 +18,7 @@ pub(crate) use results::{cmd_problems, cmd_tests};
 pub(crate) use sims::cmd_sims;
 pub(crate) use start::{cmd_start, cmd_wait};
 pub(crate) use status::{cmd_history, cmd_status};
+pub(crate) use update::cmd_update;
 
 pub(crate) fn print(json: bool, value: &Value) {
     if json {

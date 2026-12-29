@@ -1,4 +1,5 @@
 use super::methods::send;
+use super::update::closed;
 use super::{At as _, Proc, Shared, coded, newest, now_ms, toplevel};
 use crate::logs::{self, Filter, Record};
 use anyhow::{Result, bail};
@@ -8,6 +9,7 @@ use std::fs;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 use std::thread;
@@ -304,6 +306,7 @@ pub(super) async fn follow(
     w: &mut OwnedWriteHalf,
 ) -> Result<Value> {
     let mut rx = daemon.tx.subscribe();
+    let mut cut = pin!(closed(daemon));
     let filter = filter_of(params)?;
     let here = if params["target"].is_string() {
         let dir = cwd.to_path_buf();
@@ -355,7 +358,11 @@ pub(super) async fn follow(
             continue;
         }
         // Any broadcast (or lag) is just a wake-up; the file is the source of truth.
-        if rx.recv().await == Err(broadcast::error::RecvError::Closed) {
+        let woken = tokio::select! {
+            woken = rx.recv() => woken,
+            () = &mut cut => Err(broadcast::error::RecvError::Closed),
+        };
+        if woken == Err(broadcast::error::RecvError::Closed) {
             bail!("daemon shutting down");
         }
     }

@@ -9,29 +9,40 @@ use super::run::{run, run_exec};
 use super::sim_templates::template;
 use super::sims::{set_sim, sims, targets};
 use super::stop::stop_where;
+use super::update::{closed, ready, working};
+use super::update_swap::Update;
 use super::wait::wait;
 use super::{
     At as _, Coded, Daemon, Shared, VERSION, coded, home, newest, now_ms, select, toplevel,
 };
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
+use std::os::fd::AsFd as _;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Interest, Lines};
 use tokio::net::UnixStream;
-use tokio::net::unix::OwnedWriteHalf;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task;
+use tokio::time;
 
 pub(super) async fn send(w: &mut OwnedWriteHalf, msg: &Value) -> Result<()> {
     Ok(w.write_all(format!("{msg}\n").as_bytes()).await?)
 }
 
-async fn subscribe(daemon: &Shared, w: &mut OwnedWriteHalf) -> Result<Value> {
+pub(super) async fn subscribe(daemon: &Shared, w: &mut OwnedWriteHalf) -> Result<Value> {
     let mut rx = daemon.tx.subscribe();
+    let mut cut = pin!(closed(daemon));
     send(w, &json!({"event": "status", "data": daemon.snapshot()})).await?;
     loop {
-        match rx.recv().await {
+        let next = tokio::select! {
+            next = rx.recv() => next,
+            () = &mut cut => Err(broadcast::error::RecvError::Closed),
+        };
+        match next {
             Ok(ev) => send(w, &ev).await?,
             // `lagged`: the skipped events may include log lines, so clients reload what they show.
             Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -159,7 +170,17 @@ pub(super) fn answer(daemon: &Daemon, id: &Value, res: Result<Value>) -> Value {
     }
 }
 
-pub(super) async fn conn(daemon: Shared, stream: UnixStream, stop: mpsc::Sender<()>) {
+/// Ends once the client closed its side, also behind another request it sent, which waits its turn.
+async fn left(lines: &mut Lines<BufReader<OwnedReadHalf>>) {
+    let socket = lines.get_ref().get_ref();
+    while socket.ready(Interest::READABLE).await.is_ok_and(|now| !now.is_read_closed()) {
+        // The other request, unread, keeps it ready.
+        time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// `end` tells the daemon to stop, or to update.
+pub(super) async fn conn(daemon: Shared, stream: UnixStream, end: mpsc::Sender<Option<Update>>) {
     let (reader, mut w) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
     while let Ok(Some(line)) = lines.next_line().await {
@@ -168,18 +189,51 @@ pub(super) async fn conn(daemon: Shared, stream: UnixStream, stop: mpsc::Sender<
             (req.at("id"), req.at("method").as_str().unwrap_or_default(), req.at("params"));
         let holder = params["holder"].as_str().unwrap_or_default();
         let cwd = PathBuf::from(params["cwd"].as_str().unwrap_or_default());
-        let res = match method {
-            "subscribe" => subscribe(&daemon, &mut w).await,
-            "logs" if params["follow"] == true => {
-                follow(&daemon, params, &cwd, holder, &mut w).await
+        let (res, _working) = match method {
+            "daemon.update" => {
+                // Before `ready` closes the daemon, after which nothing may fail.
+                let client = w.as_ref().as_fd().try_clone_to_owned();
+                let updated = match client {
+                    Ok(owned) => {
+                        ready(&daemon, &req, &mut w, left(&mut lines)).await.map(|to| (owned, to))
+                    }
+                    Err(err) => Err(err.into()),
+                };
+                match updated {
+                    Ok((owned, Some(binary))) => {
+                        // Its drop would shut the connection down, which `owned` shares.
+                        w.forget();
+                        let update = Update::new(owned.into(), id.clone(), binary);
+                        drop(end.send(Some(update)).await);
+                        return;
+                    }
+                    Ok((_, None)) => {
+                        let version = env!("CARGO_PKG_VERSION");
+                        let current = json!({"updated": false, "running": true,
+                            "version": version, "built": daemon.built});
+                        (Ok(current), None)
+                    }
+                    Err(err) => (Err(err), None),
+                }
             }
-            _ => call(&daemon, method, params).await,
+            "subscribe" => {
+                let work = subscribe(&daemon, &mut w);
+                working(&daemon, method, params, left(&mut lines), work).await
+            }
+            "logs" if params["follow"] == true => {
+                let work = follow(&daemon, params, &cwd, holder, &mut w);
+                working(&daemon, method, params, left(&mut lines), work).await
+            }
+            _ => {
+                let work = Box::pin(call(&daemon, method, params));
+                working(&daemon, method, params, left(&mut lines), work).await
+            }
         };
         if send(&mut w, &answer(&daemon, id, res)).await.is_err() {
             return;
         }
         if method == "daemon.stop" {
-            stop.send(()).await.unwrap_or_default();
+            drop(end.send(None).await);
             return;
         }
     }
@@ -193,10 +247,28 @@ mod tests {
     use crate::daemon::feed::Feed;
     use crate::daemon::leases::Leases;
     use crate::daemon::testkit::*;
+    use crate::daemon::update::Swap;
     use std::collections::HashSet;
     use std::fs;
     use std::sync::Mutex;
     use tokio::sync::Notify;
+
+    #[tokio::test]
+    async fn a_client_that_closed_has_left_also_behind_another_request() {
+        for more in ["", "{}\n"] {
+            let (mut client, stream) = UnixStream::pair().unwrap();
+            let (reader, _writer) = stream.into_split();
+            let mut lines = BufReader::new(reader).lines();
+            client.write_all(b"{}\n").await.unwrap();
+            assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("{}"));
+            client.write_all(more.as_bytes()).await.unwrap();
+            let brief = time::timeout(Duration::from_millis(50), left(&mut lines)).await;
+            assert!(brief.is_err(), "it is still there");
+            drop(client);
+            let gone = time::timeout(Duration::from_secs(20), left(&mut lines)).await;
+            assert!(gone.is_ok(), "it left, with {more:?} unread");
+        }
+    }
 
     #[tokio::test]
     async fn an_exec_named_after_the_test_target_leaves_its_tests_alone() {
@@ -209,6 +281,7 @@ mod tests {
                 writing: HashSet::new(),
                 pruned_at: 0,
                 slots: Slots::default(),
+                swap: Swap::default(),
             }),
             tx: broadcast::channel(1).0,
             dir: dir.clone(),

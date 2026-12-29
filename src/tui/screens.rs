@@ -921,6 +921,11 @@ fn the_bottom_line() {
         dir: ROOT.into(),
         local: true,
     };
+    let status = app.status.clone();
+    app.status = with(status.clone(), &json!({"update": {"holds_runs": true, "for": []}}));
+    app.starting = vec![(web.clone(), vec![])];
+    check("run_waits_for_update", &mut app, HEIGHT);
+    app.status = status;
     app.prompt = Some(Prompt::Take(web, "t1:p2 (claude)".into(), vec![]));
     check("take_prompt", &mut app, HEIGHT);
 }

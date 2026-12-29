@@ -12,7 +12,7 @@ use anyhow::{Context as _, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use cli::{
     cmd_events, cmd_history, cmd_lease, cmd_logs, cmd_pin, cmd_problems, cmd_sims, cmd_start,
-    cmd_status, cmd_tests, cmd_wait, print,
+    cmd_status, cmd_tests, cmd_update, cmd_wait, print,
 };
 use daemon::{At as _, Coded, coded};
 #[cfg(test)]
@@ -23,13 +23,16 @@ use std::fs;
 use std::io;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::mem;
+use std::net::Shutdown;
 #[cfg(target_os = "macos")]
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::parent_id;
+use std::path::PathBuf;
 use std::process;
 use std::sync::Mutex;
 use std::sync::PoisonError;
+use std::thread;
 use std::time::{Duration, Instant};
 #[cfg(test)]
 use vt100 as _;
@@ -74,6 +77,12 @@ enum Cmd {
     Daemon {
         #[arg(long)]
         foreground: bool,
+        /// Only check that this build can take over what the handover in this file holds.
+        #[arg(long, hide = true, requires = "foreground")]
+        check: Option<PathBuf>,
+        /// Take over what the handover in this file holds.
+        #[arg(long, hide = true, requires = "foreground", conflicts_with = "check")]
+        resume: Option<PathBuf>,
         #[command(subcommand)]
         action: Option<DaemonCmd>,
     },
@@ -146,7 +155,8 @@ enum Cmd {
         build_only: bool,
         /// Wait until it serves its port, launches its app, or (tests, builds, tasks) ends, for at
         /// most MS (default 540000) from the start, then print a verdict. Exits 0 when ok, ready or
-        /// launched, 1 when not, 124 when it still runs.
+        /// launched, 1 when not, 124 when it still runs, or never started because a waiting
+        /// `collie daemon update` held it.
         #[arg(long, value_name = "MS", num_args = 0..=1, require_equals = true,
             default_missing_value = "540000")]
         wait: Option<u64>,
@@ -204,7 +214,8 @@ enum Cmd {
         #[arg(long)]
         remote: bool,
         /// Wait until it ends, for at most MS (default 540000) from the start, then print a
-        /// verdict. Exits 0 when it succeeded, 1 when not, 124 when it still runs.
+        /// verdict. Exits 0 when it succeeded, 1 when not, 124 when it still runs, or never started
+        /// because a waiting `collie daemon update` held it.
         #[arg(long, value_name = "MS", num_args = 0..=1, require_equals = true,
             default_missing_value = "540000")]
         wait: Option<u64>,
@@ -383,6 +394,11 @@ impl SkillTopic {
 enum DaemonCmd {
     /// Stop the daemon and every process it runs.
     Stop,
+    /// Move the daemon to this collie's build, keeping running servers and apps with their pid,
+    /// port, dibs and logs. Waits for builds, tests and other short work to end, and holds new
+    /// runs until then; while a run is queued for a device, new runs start as normal. Ctrl-C
+    /// cancels and changes nothing. No time limit. Refused from inside a job it would wait for.
+    Update,
 }
 
 #[derive(Subcommand)]
@@ -558,25 +574,30 @@ fn main() {
     }
 }
 
+fn stop_daemon() -> Result<Value> {
+    // A `cwd` spares `send_with` reading the current dir (unused by `daemon.stop`), which
+    // fails in a deleted one and would pass for "not running".
+    match request_with("daemon.stop", json!({"cwd": "/"}), false) {
+        Ok(stopped) => {
+            daemon::wait_gone();
+            Ok(stopped)
+        }
+        Err(err) if err.is::<io::Error>() => Ok(json!({"stopped": [], "running": false})),
+        Err(err) => Err(err),
+    }
+}
+
 /// The command's exit code, when it has no error.
 fn run(cli: &Cli) -> Result<i32> {
     let started = Instant::now();
     let out = |value: Value| print(cli.json, &value);
     match &cli.cmd {
-        Cmd::Daemon { action: Some(DaemonCmd::Stop), .. } => {
-            // A `cwd` spares `send_with` reading the current dir (unused by `daemon.stop`), which
-            // fails in a deleted one and would pass for "not running".
-            match request_with("daemon.stop", json!({"cwd": "/"}), false) {
-                Ok(stopped) => {
-                    daemon::wait_gone();
-                    out(stopped);
-                }
-                Err(err) if err.is::<io::Error>() => {
-                    out(json!({"stopped": [], "running": false}));
-                }
-                Err(err) => return Err(err),
-            }
+        Cmd::Daemon { action: Some(DaemonCmd::Stop), .. } => out(stop_daemon()?),
+        Cmd::Daemon { action: Some(DaemonCmd::Update), .. } => {
+            println!("{}", cmd_update(cli.json)?);
         }
+        Cmd::Daemon { check: Some(file), .. } => daemon::check_handover(file)?,
+        Cmd::Daemon { resume: Some(file), .. } => daemon::resume(file)?,
         Cmd::Daemon { foreground, .. } => {
             daemon::start(*foreground)?;
             if !foreground {
@@ -690,8 +711,9 @@ pub(crate) static STALE: Mutex<Option<(String, u64)>> = Mutex::new(None);
 fn stale(daemon: Option<u64>, me: u64) -> Option<String> {
     let older = daemon.is_none_or(|built| built < me);
     older.then(|| {
-        "the collie daemon runs an older build than this collie; restarting it (`collie daemon \
-        stop`) stops every process it runs, so it's the user's call"
+        "the collie daemon runs an older build than this collie; `collie daemon update` moves it \
+        to this build and keeps running servers and apps, but holds new runs until builds and \
+        tests end, so it's the user's call"
             .into()
     })
 }
@@ -702,20 +724,29 @@ pub(crate) fn send(
     method: &str,
     params: Value,
 ) -> Result<impl Iterator<Item = Result<Value>> + use<>> {
-    send_with(method, params, true)
+    send_with(method, params, true, None)
 }
 
-/// `send`; without `start`, an error when no daemon runs instead of starting one.
+/// `send`; without `start`, an error when no daemon runs instead of starting one. At `gives_up` it
+/// closes its writing side: a run that an update still holds then fails with `timeout` and never
+/// starts, one that is being started goes on.
 pub(crate) fn send_with(
     method: &str,
     mut params: Value,
     start: bool,
+    gives_up: Option<Instant>,
 ) -> Result<impl Iterator<Item = Result<Value>> + use<>> {
     if params.at("cwd").is_null() {
         *params.at_mut("cwd") = env::current_dir()?.to_string_lossy().into();
     }
     *params.at_mut("holder") = holder().into();
     *params.at_mut("terminal") = env::var("HC_TERMINAL_ID").ok().into();
+    if let Ok(run) = env::var("COLLIE_RUN")
+        && !run.is_empty()
+        && (method == "daemon.update" || daemon::can_be_held(method, &params))
+    {
+        *params.at_mut("within") = run.into();
+    }
     let mut stream = match UnixStream::connect(daemon::socket_path()) {
         Ok(stream) => stream,
         Err(err) if !start => return Err(err.into()),
@@ -748,7 +779,14 @@ pub(crate) fn send_with(
         }
     }
     writeln!(stream, "{}", json!({"id": 1_i32, "method": method, "params": params}))?;
-    let check = method != "daemon.stop";
+    if let Some(at) = gives_up {
+        let writing = stream.try_clone()?;
+        drop(thread::spawn(move || {
+            thread::sleep(at.saturating_duration_since(Instant::now()));
+            writing.shutdown(Shutdown::Write)
+        }));
+    }
+    let check = !matches!(method, "daemon.stop" | "daemon.update");
     Ok(BufReader::new(stream).lines().map(move |line| {
         let msg: Value = serde_json::from_str(&line?)?;
         if check && msg.get("id").is_some() {
@@ -772,7 +810,7 @@ pub(crate) fn request(method: &str, params: Value) -> Result<Value> {
 
 /// `request`; without `start`, an error when no daemon runs instead of starting one.
 pub(crate) fn request_with(method: &str, params: Value, start: bool) -> Result<Value> {
-    let frame = send_with(method, params, start)?
+    let frame = send_with(method, params, start, None)?
         .next()
         .context("daemon closed the connection")??;
     Ok(frame.at("result").clone())
@@ -785,7 +823,7 @@ mod tests {
     #[test]
     fn warns_only_about_a_daemon_older_than_the_client() {
         assert!(stale(None, 5).is_some(), "a daemon from before `built` existed");
-        assert!(stale(Some(4), 5).is_some());
+        assert!(stale(Some(4), 5).unwrap().contains("`collie daemon update`"));
         assert!(stale(Some(5), 5).is_none());
         assert!(stale(Some(6), 5).is_none(), "an older client talking to a newer daemon");
     }

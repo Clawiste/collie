@@ -5,6 +5,7 @@ use super::services::new_service;
 use super::sim_devices::{SimSpec, new_sim};
 use super::slots::build_dib;
 use super::stop::stop_where;
+use super::update::{Doing, Working};
 use super::{Shared, coded, now_ms, who};
 use crate::builds;
 use crate::eco::{self, Platform as _};
@@ -17,11 +18,15 @@ use tokio::time;
 use tokio::time::sleep;
 
 /// Drops leases (released, expired, holder gone, a build dib's pid gone), frees the build slots of
-/// build dibs among them, and stops the processes that held them.
+/// build dibs among them, and stops the processes that held them. Once an update closed the daemon,
+/// that is left to the next one.
 pub(super) async fn drop_leases(
     daemon: &Shared,
     pick: impl FnOnce(&mut Leases) -> Vec<Lease>,
 ) -> Vec<Lease> {
+    let Some(_working) = Working::begin(daemon, "lease.release", None, Doing::Works) else {
+        return vec![];
+    };
     let gone = {
         let mut st = daemon.lock();
         let gone = pick(&mut st.leases);
