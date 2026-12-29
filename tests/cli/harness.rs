@@ -55,6 +55,7 @@ impl Daemon {
             .env("HERDR_SOCKET_PATH", self.0.join("no-herdr.sock"))
             .env("HERDR_PANE_ID", holder)
             .env_remove("HC_TERMINAL_ID")
+            .env_remove("COLLIE_RUN")
             // Inside a GitHub Actions job, it would stop the client starting a daemon.
             .env_remove("RUNNER_TRACKING_ID");
         cmd

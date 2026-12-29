@@ -1,43 +1,46 @@
 use super::desktop::{address_path, watch_desktop};
 use super::dibs::expire_leases;
 use super::feed::Feed;
+use super::handover::{Handover, own, raw};
 use super::herdr::watch_herdr;
 use super::history::prune_soon;
 use super::leases::Leases;
 use super::methods::conn;
 use super::remote_watch::{end_forward, watch_remote};
-use super::services::{docker, orphans, remove_containers};
+use super::services::{orphans, remove_containers};
 use super::sim_devices::{drain_retirements, retire_sims};
 use super::sim_templates::template_udids;
 use super::slots::{seat_build_dibs, watch_builds};
 use super::stop::{kill_group, started, stop_where, survivors};
+use super::update::{Doing, Swap, Working};
+use super::update_swap::{Swapping, hand_over};
 use super::{Daemon, Shared, State, build_time, logs_dir, now_ms, socket_path, stamp, state_dir};
 use crate::builds::{self, Slots};
 use crate::eco;
 use anyhow::{Result, bail};
-use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::fs::File;
 use std::io;
 use std::io::Write as _;
 use std::mem;
-use std::os::unix::net::UnixStream;
+use std::os::fd::AsRawFd as _;
+use std::os::unix::net::{UnixListener as StdListener, UnixStream};
 use std::os::unix::process::CommandExt as _;
 use std::panic;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use tokio::net::UnixListener;
-use tokio::runtime::Runtime;
-use tokio::signal;
+use tokio::process::Command as AsyncCommand;
+use tokio::runtime::{Builder, Runtime};
 use tokio::signal::unix;
 use tokio::signal::unix::SignalKind;
 use tokio::sync::Notify;
-use tokio::sync::{broadcast, mpsc};
-use tokio::task;
+use tokio::sync::{broadcast, mpsc, watch};
+use tokio::{task, time};
 
 // From libc, which std has no stable wrapper for (`CommandExt::setsid` is unstable).
 unsafe extern "C" {
@@ -127,6 +130,19 @@ pub(crate) fn start(foreground: bool) -> Result<()> {
         return Ok(());
     }
     drop(fs::remove_file(&sock));
+    // A daemon killed during an update leaves it.
+    drop(fs::remove_file(dir.join("handover.json")));
+    serve_on(&dir, &sock, lock, None)
+}
+
+pub(crate) fn resume(file: &Path) -> Result<()> {
+    let handover = Handover::take(file)?;
+    // SAFETY: the daemon that wrote it made it with `raw`, and only this takes it.
+    let lock = File::from(unsafe { own(handover.lock) });
+    serve_on(&state_dir(), &socket_path(), lock, Some(handover))
+}
+
+fn serve_on(dir: &Path, sock: &Path, lock: File, mut resumed: Option<Handover>) -> Result<()> {
     // A panicking thread's locks are recovered (`PoisonError::into_inner`): this stamped line is
     // what the log keeps of it. Not `elog!`: its `eprintln!` panics when the write fails (ENOSPC),
     // and a panic inside the hook aborts the daemon.
@@ -135,12 +151,42 @@ pub(crate) fn start(foreground: bool) -> Result<()> {
         drop(writeln!(io::stderr(), "{} collie: {info}", stamp(now_ms())));
         previous(info);
     }));
-    let rt = Runtime::new()?;
-    let res = rt.block_on(serve(dir, sock));
-    // `shutdown_background` leaves a running `spawn_blocking` closure running until the process
-    // exits; the lock, released only by that exit, keeps a new daemon from starting while such a
-    // closure could still write the state dir.
-    rt.shutdown_background();
+    // Read once: after a failed update another build may lie at this one's path.
+    let built = build_time();
+    let (on, stop) = watch::channel(false);
+    // A runtime of its own: a signal counts also while an update has shut the daemon's down.
+    let signals = Builder::new_current_thread().enable_all().build()?;
+    let (mut term, mut int) = {
+        let _entered = signals.enter();
+        (unix::signal(SignalKind::terminate())?, unix::signal(SignalKind::interrupt())?)
+    };
+    drop(thread::spawn(move || {
+        signals.block_on(async {
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = int.recv() => {}
+            }
+        });
+        _ = on.send_replace(true);
+    }));
+    let res = loop {
+        let rt = Runtime::new()?;
+        let serving = serve(dir.to_owned(), sock.to_owned(), built, resumed.take(), stop.clone());
+        match rt.block_on(serving) {
+            Ok(Some(swapping)) => {
+                // Waits for running `spawn_blocking` closures, which the exec would cut off.
+                rt.shutdown_timeout(Duration::from_secs(5));
+                resumed = Some(swapping.swap(lock.as_raw_fd(), &stop));
+            }
+            ended => {
+                // `shutdown_background` leaves a running `spawn_blocking` closure running until the
+                // process exits; the lock, released only by that exit, keeps a new daemon from
+                // starting while such a closure could still write the state dir.
+                rt.shutdown_background();
+                break ended.map(drop);
+            }
+        }
+    };
     _ = Box::leak(Box::new(lock));
     res
 }
@@ -151,10 +197,22 @@ pub(crate) fn start(foreground: bool) -> Result<()> {
 fn sweep_containers(daemon: &Shared) {
     let label = format!("label=collie={}", daemon.dir.display());
     let dd = Arc::clone(daemon);
-    drop(task::spawn_blocking(move || {
-        let Ok(names) = docker(&["ps", "-a", "--filter", &label, "--format", "{{.Names}}"]) else {
+    drop(tokio::spawn(async move {
+        let Some(_working) = Working::begin(&dd, "container sweep", None, Doing::Works) else {
             return;
         };
+        let list = AsyncCommand::new("docker")
+            .args(["ps", "-a", "--filter", &label, "--format", "{{.Names}}"])
+            .kill_on_drop(true)
+            .output();
+        // An update waits for it, and a hung Docker never answers.
+        let Ok(Ok(out)) = time::timeout(Duration::from_secs(10), list).await else {
+            return;
+        };
+        if !out.status.success() {
+            return;
+        }
+        let names = String::from_utf8_lossy(&out.stdout);
         let mut st = dd.lock();
         for container in orphans(&names, &st.leases.held) {
             elog!("collie: removing container {container}, which no dibs hold");
@@ -173,6 +231,10 @@ fn retire_pending(daemon: &Shared) {
     if !pending.is_empty() {
         let owned = Arc::clone(daemon);
         drop(task::spawn_blocking(move || {
+            let Some(_working) = Working::begin(&owned, "simulator sweep", None, Doing::Works)
+            else {
+                return;
+            };
             let mut found = vec![];
             for pf in eco::PLATFORMS {
                 let Ok(ids) = pf.named(&pending) else {
@@ -201,11 +263,10 @@ fn retire_pending(daemon: &Shared) {
     }
 }
 
-async fn serve(dir: PathBuf, sock: PathBuf) -> Result<()> {
-    let listener = UnixListener::bind(&sock)?;
-    let (retire, rx) = mpsc::unbounded_channel();
-    let mut loaded_leases = Leases::load(&dir, retire);
-    // What a daemon killed with SIGKILL left running, stopped before any new run can start.
+/// The dibs in `dir`, for a daemon that starts afresh; stops what a daemon killed with SIGKILL left
+/// running, before any new run can start.
+async fn load_dibs(dir: &Path, retire: mpsc::UnboundedSender<String>) -> Result<Leases> {
+    let mut loaded_leases = Leases::load(dir, retire);
     let groups = mem::take(&mut loaded_leases.groups);
     // All at once: each group gets the same 3 s between TERM and KILL, so the wait doesn't grow
     // with their number.
@@ -221,6 +282,29 @@ async fn serve(dir: PathBuf, sock: PathBuf) -> Result<()> {
         drop(handle.await);
     }
     loaded_leases.save();
+    Ok(loaded_leases)
+}
+
+/// Serves on `sock`, going on from `resumed` when this daemon took over from another; what replaces
+/// it once it was told to update, None once `stop` or a client stopped it.
+async fn serve(
+    dir: PathBuf,
+    sock: PathBuf,
+    built: u64,
+    mut resumed: Option<Handover>,
+    mut stop: watch::Receiver<bool>,
+) -> Result<Option<Swapping>> {
+    let (retire, rx) = mpsc::unbounded_channel();
+    let (socket, mut loaded_leases) = match &mut resumed {
+        Some(handover) => {
+            // SAFETY: `hand_over`'s caller made it with `raw`, and only this takes it.
+            let fd = unsafe { own(handover.listener) };
+            (StdListener::from(fd), handover.dibs(&dir, retire))
+        }
+        None => (StdListener::bind(&sock)?, load_dibs(&dir, retire).await?),
+    };
+    socket.set_nonblocking(true)?;
+    let listener = UnixListener::from_std(socket.try_clone()?)?;
     let (remove, containers) = mpsc::unbounded_channel();
     loaded_leases.remove_containers = Some(remove);
     // Logs lived in the state dir before they moved to the cache dir; those runs have no history to
@@ -242,20 +326,24 @@ async fn serve(dir: PathBuf, sock: PathBuf) -> Result<()> {
     .await?;
     let daemon = Arc::new(Daemon {
         st: Mutex::new(State {
-            procs: vec![],
+            procs: resumed.as_mut().map(Handover::procs).unwrap_or_default(),
             leases,
             stopping: false,
-            writing: HashSet::new(),
-            pruned_at: 0,
+            writing: resumed.as_ref().map(Handover::writing).unwrap_or_default(),
+            pruned_at: resumed.as_ref().map_or(0, |handover| handover.pruned_at),
             slots,
+            swap: Swap::default(),
         }),
         tx: broadcast::channel(1024).0,
         dir,
         logs: logs_dir(),
-        built: build_time(),
+        built,
         wake: Notify::default(),
         feed: Feed::new(),
     });
+    if let Some(handover) = resumed {
+        handover.resume(&daemon);
+    }
     prune_soon(&daemon);
     drop(tokio::spawn(watch_builds(Arc::clone(&daemon))));
     drop(tokio::spawn(retire_sims(Arc::clone(&daemon), rx)));
@@ -264,30 +352,44 @@ async fn serve(dir: PathBuf, sock: PathBuf) -> Result<()> {
     retire_pending(&daemon);
     drop(tokio::spawn(watch_herdr(Arc::clone(&daemon))));
     drop(tokio::spawn(expire_leases(Arc::clone(&daemon))));
-    drop(tokio::spawn(watch_remote(Arc::clone(&daemon))));
+    let offloading = tokio::spawn(watch_remote(Arc::clone(&daemon)));
     let desktop = tokio::spawn(watch_desktop(Arc::clone(&daemon)));
-    let mut term = unix::signal(SignalKind::terminate())?;
-    let (stop, mut stopped) = mpsc::channel(1);
-    loop {
+    let (end, mut ended) = mpsc::channel(1);
+    let mut update = loop {
         tokio::select! {
             Ok((stream, _)) = listener.accept() => {
-                drop(tokio::spawn(conn(Arc::clone(&daemon), stream, stop.clone())));
+                drop(tokio::spawn(conn(Arc::clone(&daemon), stream, end.clone())));
             }
-            _ = stopped.recv() => break,
-            _ = term.recv() => break,
-            _ = signal::ctrl_c() => break,
+            Some(update) = ended.recv() => break update,
+            _ = stop.wait_for(|on| *on) => break None,
         }
+    };
+    let stopped = *stop.borrow();
+    if stopped && update.is_none() && daemon.lock().swap.closed() {
+        update = ended.recv().await.flatten();
     }
-    // Unlinked and closed first: a client connecting during the stop and drain would otherwise wait
-    // in the backlog.
-    drop(fs::remove_file(&sock));
+    if let Some(replacing) = update {
+        offloading.abort();
+        drop(offloading.await);
+        end_forward();
+        desktop.abort();
+        drop(desktop.await);
+        drop(fs::remove_file(address_path(&daemon)));
+        let swapping = hand_over(&daemon, replacing, socket.as_raw_fd()).await;
+        // Kept open: the handover names it, and clients connecting meanwhile wait in it.
+        _ = raw(socket);
+        return Ok(Some(swapping));
+    }
     desktop.abort();
     drop(desktop.await);
     drop(fs::remove_file(address_path(&daemon)));
-    drop(listener);
+    // Unlinked and closed first: a client connecting during the stop and drain would otherwise wait
+    // in the backlog.
+    drop(fs::remove_file(&sock));
+    drop((listener, socket));
     daemon.lock().stopping = true;
     drop(stop_where(&daemon, |_| true).await);
     end_forward();
     drain_retirements(&daemon).await;
-    Ok(())
+    Ok(None)
 }

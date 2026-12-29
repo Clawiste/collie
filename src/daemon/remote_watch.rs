@@ -20,6 +20,19 @@ use tokio::time::sleep;
 /// The ssh forward's pid (0: none), killed on the way out.
 static FORWARD: AtomicU32 = AtomicU32::new(0);
 
+/// Why remote `name` takes no work from this daemon at commit `ours`, from its `status` answer.
+fn refusal(name: &str, ours: &str, frame: &Value) -> Option<String> {
+    let version = frame.at("version").as_str().unwrap_or("unknown");
+    if version != ours || ours == "unknown" {
+        return Some(format!(
+            "version mismatch: {name} runs collie {version}, this daemon {ours}; build both from \
+            the same commit"
+        ));
+    }
+    let holds = frame.at("result").at("update").at("holds_runs") == true;
+    holds.then(|| "its daemon holds new runs until a `collie daemon update` is over".into())
+}
+
 /// The process `watch_remote` moves to the idle remote: the first in `queued` (queue order, so
 /// priority first) that may go (`forward`), isn't a build dib, holds no leases (an Xcode test with
 /// its simulator here waits here) and still waits for its first slot.
@@ -182,13 +195,7 @@ pub(super) async fn watch_remote(daemon: Shared) -> ! {
                 let builds = frame.at("result").at("builds");
                 let n = |key: &str| builds[key].as_array().map_or(0, Vec::len);
                 let version = frame.at("version").as_str().unwrap_or("unknown");
-                let error = (version != VERSION || VERSION == "unknown").then(|| {
-                    format!(
-                        "version mismatch: {} runs collie {version}, this daemon {VERSION}; build \
-                        both from the same commit",
-                        remote.name()
-                    )
-                });
+                let error = refusal(remote.name(), VERSION, frame);
                 // Short of CPU or memory, it starts one build at most.
                 let cap = if builds["short_of"].is_null() {
                     builds["cap"].clone()
@@ -256,6 +263,19 @@ mod tests {
     use super::*;
     use crate::daemon::leases::Lease;
     use crate::daemon::testkit::*;
+
+    #[test]
+    fn a_remote_takes_no_work_at_another_commit_or_while_an_update_holds_its_runs() {
+        let refused = |version: &str, update: Value| {
+            let frame = json!({"version": version, "result": {"update": update}});
+            refusal("mini", "abc", &frame)
+        };
+        assert_eq!(refused("abc", Value::Null), None);
+        assert!(refused("def", Value::Null).unwrap().starts_with("version mismatch: mini runs"));
+        let holds = refused("abc", json!({"holds_runs": true})).unwrap();
+        assert!(holds.contains("collie daemon update"), "{holds}");
+        assert_eq!(refused("abc", json!({"holds_runs": false})), None, "a run is queued there");
+    }
 
     #[test]
     fn the_first_eligible_queued_process_moves() {

@@ -121,8 +121,9 @@ fn forward_request(
     let mut forwarded = params.clone();
     *forwarded.at_mut("holder") = format!("{holder}@{}", hostname()).into();
     *forwarded.at_mut("env") = json!(forward_env(&env, home, prefixes));
-    // It names a terminal of this machine.
+    // They name a terminal and a run of this machine.
     *forwarded.at_mut("terminal") = Value::Null;
+    *forwarded.at_mut("within") = Value::Null;
     *forwarded.at_mut("offload") = "never".into();
     for key in ["device", "runtime", "slim"].into_iter().filter(|_| choice.is_object()) {
         if forwarded.at(key).is_null() {
@@ -638,7 +639,8 @@ mod tests {
     fn a_forwarded_request_is_held_by_holder_at_this_host_and_carries_the_simulator_choice() {
         let params = json!({
             "name": "test-x", "args": ["pwd"], "env": {"PATH": "/usr/bin", "K": "v"},
-            "holder": "t:p1", "cwd": "/w", "offload": null, "terminal": "t7"
+            "holder": "t:p1", "cwd": "/w", "offload": null, "terminal": "t7",
+            "within": "job-1"
         });
         let req = forward_request(
             &target("exec", "test-x", "task"),
@@ -656,6 +658,7 @@ mod tests {
             "{req}"
         );
         assert_eq!(forwarded["terminal"], Value::Null, "t7 is a terminal of this machine");
+        assert_eq!(forwarded["within"], Value::Null, "job-1 is a run of this machine");
         assert_eq!(
             (&forwarded["device"], &forwarded["runtime"]),
             (&Value::Null, &Value::Null),

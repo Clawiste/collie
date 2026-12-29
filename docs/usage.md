@@ -33,7 +33,9 @@ collie run --wait test                              # start, wait, print a verdi
 
 `wait --timeout` only stops *waiting*; `run/exec --timeout` is a kill limit on the process itself.
 `run/exec --wait[=MS]` exits 0 when the process is ok, ready or launched, 1 when it failed, was
-stopped or ended before it was ready, and 124 when it still runs after MS (default 540000).
+stopped or ended before it was ready, and 124 when it still runs after MS (default 540000). It also
+exits 124 when a waiting [update](#updating) held it for that long: then it says that it did not
+start, and it never will, so run it again.
 
 ## Tests
 
@@ -57,3 +59,51 @@ unpins that target, and `P` the one on show.
 
 All worktrees of the repo share the pin. A pin belongs to the target's folder, so same-named
 binaries in one cargo workspace, which has one folder for all of them, share a pin.
+
+## Updating
+
+```sh
+cargo install --git https://github.com/Clawiste/collie --locked collie
+collie daemon update    # moves the running daemon to the build you just installed
+```
+
+Servers and apps run on, with the same pid, port, dibs and logs. What can't move with them is waited
+for: builds, tests, `exec` commands, `collie.toml` tasks, runs queued for a device, and collie's own
+short work, such as deleting a simulator. A server you started as a task or with `exec` never ends
+by itself, so stop it first. The command says what it waits for, a line each time that changes, and
+so does the last line of `collie status`:
+
+```text
+waiting for test-1798450000000 (claude:4f2); new runs are held, Ctrl-C cancels
+waiting for APP-7, queued for iPhone (held by w1:p2); new runs start as normal, Ctrl-C cancels
+```
+
+- Held runs (`run`, `exec`, and dibs on a simulator or a database) start when the update is
+  cancelled. If it goes ahead instead, they fail with `unavailable` and started nothing: run them
+  again. So do a `wait`, `logs --follow` or queued dib that is open at that moment. The time limit
+  of `run/exec --wait` counts while a run is held; one whose limit runs out never starts.
+- A job may start runs and take dibs of its own while an update waits for it: a test script that
+  calls `collie exec` goes on as soon as a build slot is free, and the update then waits for that
+  run too. With a single slot, an `exec` that waits for another `exec` waits forever, with or
+  without an update. collie knows such calls by the `COLLIE_RUN` it sets in every build, server,
+  task, command and `[prepare]` it starts, so a script that clears the environment has to pass it
+  on.
+- `collie daemon update` from inside a job that it would wait for, as in
+  `collie exec -- sh -c 'cargo build && collie daemon update'`, is refused with `bad_request`.
+- While any run is queued for a device, new runs start as normal, since a device can stay taken for
+  hours.
+- There is no time limit. `Ctrl-C` cancels and changes nothing; `collie stop` on what is in the way
+  lets the update through.
+- The new build is tried out first. When it fails, or can't be run, the update ends with
+  `unavailable` and says why; everything runs on under the old build, and you can update again.
+  macOS refuses to run a downloaded build that it has quarantined: approve it in macOS first.
+- A new build that can't read what this daemon hands over needs a full restart instead, and the
+  error says so: `collie daemon stop` stops every process it runs, and the next command starts the
+  new build.
+- A new build that passes that check but dies while loading loses the running processes. The next
+  `collie` command starts a new daemon, which stops what is left of them; `daemon.log` in the state
+  dir says what happened.
+- The daemon keeps the environment it was started with, such as its `PATH`. Changing that takes a
+  restart.
+- A daemon from before this command (0.2.0 or older) needs one full restart first:
+  `collie daemon stop` stops every process it runs, and the next command starts the new build.

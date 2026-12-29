@@ -43,10 +43,10 @@ Each is one line of JSON, in ASCII only (`\u017e` for `ž`), of at most 256 KB:
 | `leases`, `queue`, `builds` | each as in `status`, whole, when it changed |
 | `records` | new log records, each with its `process`; `cut` when its line was too long to send |
 
-A key without news is left out. A cursor from before the daemon restarted gives `reset`, never an
-error, so a reader only ever keeps the last cursor. Each log you still follow goes on from its place
-in that cursor: no record comes twice. Over the port there is nothing to ask for: after `more` the
-next message comes by itself.
+A key without news is left out. A cursor from before the daemon restarted or was updated gives
+`reset`, never an error, so a reader only ever keeps the last cursor. Each log you still follow goes
+on from its place in that cursor: no record comes twice. Over the port there is nothing to ask for:
+after `more` the next message comes by itself.
 
 ## The port
 
@@ -59,10 +59,10 @@ enabled = true
 
 The daemon then listens on `127.0.0.1`, on a free port, and writes the port and a token to
 `desktop.json` in its state dir (`~/.local/state/collie`), which only you can read. Both are new
-each time the daemon starts. Whoever has the token can do what the `collie` command can, except stop
-the daemon. `enabled = false` closes every connection and deletes the file; while the config has a
-mistake in it, the port stays as it was. At most 32 connections are served at once; the next one
-waits until one of them closes.
+each time the daemon starts or is updated. Whoever has the token can do what the `collie` command
+can, except stop or update the daemon. `enabled = false` closes every connection and deletes the
+file; while the config has a mistake in it, the port stays as it was. At most 32 connections are
+served at once; the next one waits until one of them closes.
 
 The first line you send is the hello, with the token and, to go on from an earlier connection, its
 cursor:
@@ -86,12 +86,18 @@ Requests go over the same connection and are answered by `id`, between the messa
   `error` whose `id` is null, and the connection goes on.
 - `follow` with `{"logs":[…]}` replaces the runs whose logs you get. A run you followed already goes
   on from where it was.
-- The methods are those of collie's own socket, except `daemon.stop` and the ones that stream
-  (`subscribe`, and `logs` with `follow`): the messages take their place.
+- The methods are those of collie's own socket, except `daemon.stop`, `daemon.update` and the ones
+  that stream (`subscribe`, and `logs` with `follow`): the messages take their place.
 - `run`, `build` and `exec` take the terminal to show with the process as `"terminal":"…"` in their
   `params`. The CLI fills it in from `HC_TERMINAL_ID`; over the port you pass it yourself.
+- `run`, `build`, `exec` and dibs on a simulator or a database also take `"within":"…"`, the id of
+  the run they are asked for from. The CLI fills it in from `COLLIE_RUN`, which collie sets in every
+  command it runs. While an update waits for that run, the request isn't held.
+- While an update waits, `run`, `build`, `exec` and dibs on a simulator or a database can stay
+  unanswered until it is over or cancelled, unless `within` names a run it waits for.
 - Keep your side open until the answer came. Closing it ends the connection.
-- A stopping daemon closes the connection, sometimes before you hear that its runs ended.
+- A daemon that stops or is updated closes the connection, sometimes before you hear that its runs
+  ended.
 - An answer longer than 256 KB comes in several lines, `{"id":7,"part":"…","more":true}`, whose
   parts together are the answer's JSON.
 - An `error` holds a `code` and a `message`, as from the CLI with `--json`.

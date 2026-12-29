@@ -26,8 +26,8 @@ whole path on the mini may hold only letters, digits and `/ . _ - + @ % , = :`, 
 worktree whose path there has anything else isn't synced.
 
 `collie status --json` shows the mini's slots as `builds.remote` (`cap`, 1 while the mini is short
-of CPU or memory, `running`, `queued`, `version`, and `error` when it takes no work: unreachable, or
-another commit).
+of CPU or memory, `running`, `queued`, `version`, and `error` when it takes no work: unreachable,
+another commit, or new runs held there by a waiting `collie daemon update`).
 
 **What goes:** test targets (cargo, npm, Xcode test schemes on a simulator), Xcode framework `build`
 targets (their build output stays on the mini), and tasks and `exec --name` commands named `test`,

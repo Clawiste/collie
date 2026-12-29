@@ -3,6 +3,7 @@ use super::{Shared, coded, now_ms};
 use anyhow::{Context as _, Result, bail, ensure};
 use std::process::Command;
 use std::time::{Duration, Instant};
+use tokio::process::Command as AsyncCommand;
 use tokio::sync::mpsc;
 use tokio::task;
 use tokio::time;
@@ -211,12 +212,20 @@ pub(super) async fn new_service(
 /// Removes the containers of released service leases.
 pub(super) async fn remove_containers(daemon: Shared, mut rx: mpsc::UnboundedReceiver<String>) {
     while let Some(container) = rx.recv().await {
-        let name = container.clone();
-        match task::spawn_blocking(move || docker(&["rm", "-f", &name])).await {
-            Ok(Err(err)) if !format!("{err:#}").contains("No such container") => {
-                elog!("warn: {container}: {err:#}");
+        let removal = AsyncCommand::new("docker")
+            .args(["rm", "-f", &container])
+            .kill_on_drop(true)
+            .output();
+        // An update waits for it; the sweep of the next daemon removes what a hung Docker left.
+        match time::timeout(Duration::from_secs(60), removal).await {
+            Ok(Ok(out)) => {
+                let said = String::from_utf8_lossy(&out.stderr);
+                if !out.status.success() && !said.contains("No such container") {
+                    elog!("warn: {container}: docker rm: {}", said.trim());
+                }
             }
-            _ => {}
+            Ok(Err(err)) => elog!("warn: {container}: docker: {err}"),
+            Err(_) => elog!("warn: {container}: docker rm did not answer in 60 s"),
         }
         let mut st = daemon.lock();
         st.leases.removing = st.leases.removing.saturating_sub(1);

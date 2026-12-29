@@ -1,4 +1,6 @@
 use crate::harness::{Daemon, until};
+use crate::update::{build, kill, row};
+use crate::update_wait::{now_ms, waiting_update};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead as _, BufReader, Write as _};
@@ -190,6 +192,11 @@ fn a_window_sees_changes_and_logs_and_gets_its_requests_answered() {
         let refusal = window.wait(|message| message["id"] == method);
         assert!(refusal["error"]["message"].is_string(), "{refusal}");
     }
+    window.say(&json!({"id": 9_i32, "method": "daemon.update", "params": {"binary": "/"}}));
+    assert_eq!(
+        window.wait(|message| message["id"] == 9_i32)["error"],
+        json!({"code": "bad_request", "message": "daemon.update works on collie's socket only"})
+    );
     let too_long = "x".repeat(600 * 1024);
     for (bad, about) in [("nonsense", "JSON object"), (too_long.as_str(), "256 KB")] {
         writeln!(window.0.get_mut(), "{bad}").unwrap();
@@ -206,6 +213,28 @@ fn a_window_sees_changes_and_logs_and_gets_its_requests_answered() {
     assert!(daemon.collie("t:p1", &["daemon", "stop"]).0, "the daemon stops");
     while window.next().is_some() {}
     assert!(!daemon.0.join("desktop.json").exists(), "a stopped daemon leaves no address");
+    drop(daemon);
+}
+
+#[test]
+fn a_run_asked_for_over_the_port_waits_for_an_update_too() {
+    let daemon = listening("events-update");
+    drop(exec(&daemon, "hold", "sleep 60"));
+    let mut updating = waiting_update(&daemon, &build(&daemon, "second", 60), &[]);
+    let mut window = Window::open(&daemon, &json!({}));
+    let late = json!({"name": "late", "args": ["sleep", "60"], "holder": "t:p1", "cwd": "/"});
+    window.say(&json!({"id": 1_i32, "method": "exec", "params": late}));
+    window.say(&json!({"id": 2_i32, "method": "status", "params": {}}));
+    let first = window.wait(|message| message["id"].is_i64());
+    assert_eq!(first["id"], 2_i32, "others are answered meanwhile: {first}");
+    let (granted, dib) = daemon.collie("t:p1", &["dibs", "acquire", "port"]);
+    assert!(granted, "a port needs no new run: {dib}");
+    let cancelled = now_ms();
+    kill("-INT", &updating.id().to_string());
+    _ = updating.wait().unwrap();
+    let started = window.wait(|message| message["id"] == 1_i32);
+    assert!(started["result"]["id"].is_string(), "the held run starts: {started}");
+    assert!(row(&daemon, "late")["since"].as_u64().unwrap() >= cancelled, "only then");
     drop(daemon);
 }
 

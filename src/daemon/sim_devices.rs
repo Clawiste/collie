@@ -174,6 +174,7 @@ mod tests {
     use crate::daemon::feed::Feed;
     use crate::daemon::leases::Leases;
     use crate::daemon::testkit::*;
+    use crate::daemon::update::Swap;
     use crate::daemon::{Coded, Daemon, State};
     use serde_json::Value;
     use std::collections::HashSet;
@@ -248,6 +249,7 @@ mod tests {
                 writing: HashSet::new(),
                 pruned_at: 0,
                 slots: Slots::default(),
+                swap: Swap::default(),
             }),
             tx: broadcast::channel(16).0,
             dir: scratch(),

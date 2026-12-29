@@ -607,6 +607,7 @@ impl App {
                 self.sync();
             }
             Some("gone") => self.status = Value::Null,
+            Some("ran") => self.on_ran(frame),
             Some("problems") => {
                 self.fetching = false;
                 match frame.at("error").as_str() {

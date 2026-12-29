@@ -39,5 +39,9 @@ mod runs;
 mod skill;
 #[path = "cli/tui.rs"]
 mod tui;
+#[path = "cli/update.rs"]
+mod update;
+#[path = "cli/update_wait.rs"]
+mod update_wait;
 #[path = "cli/wait.rs"]
 mod wait;

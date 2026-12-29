@@ -1,4 +1,6 @@
+use super::handover::{Frozen, Limit, Pipe, Terms};
 use super::leases::{Lease, Leases, TTL_MS};
+use super::update::Swap;
 use super::{Proc, Scope, St, Stage, State};
 use crate::builds::Slots;
 use crate::eco::{Sim, SimKind, Target};
@@ -57,6 +59,7 @@ pub(super) fn state(leases: Leases) -> State {
         writing: HashSet::new(),
         pruned_at: 0,
         slots: Slots::default(),
+        swap: Swap::default(),
     }
 }
 
@@ -119,4 +122,47 @@ pub(super) fn my_app(id: &str, leases: Vec<u64>, sim: &Lease, launched: bool) ->
         forward: None,
         spec: target,
     }
+}
+
+pub(super) fn carrying() -> State {
+    let sim = Lease {
+        id: 4,
+        holder: "w1:p1".into(),
+        resource: "simulator".into(),
+        simulator: Some(phone()),
+        run: true,
+        process: Some("app-1".into()),
+        ..Default::default()
+    };
+    let mut app = my_app("app-1", vec![4], &sim, true);
+    app.pid = Some(70);
+    app.spec.ecosystem = "xcode".into();
+    let mut st = state(Leases {
+        held: vec![sim],
+        next: 9,
+        devices: vec![phone().udid],
+        groups: vec![(70, "Mon Dec 28 10:00:00 2026".into())],
+        ..Default::default()
+    });
+    st.procs.push(app);
+    assert!(st.writing.insert("app-1".into()), "it still writes its log");
+    let limit = Some(Limit { ms: 60_000, ends_at: 1_798_450_060_000 });
+    st.swap.begin(
+        "app-1",
+        Terms {
+            builds: true,
+            command: vec!["sh".into()],
+            limit,
+        },
+    );
+    let pipe = |fd| Pipe { fd, unread: b"half".to_vec() };
+    st.swap.freeze(
+        "app-1",
+        Frozen {
+            pid: 70,
+            stdout: pipe(11_i32),
+            stderr: pipe(12_i32),
+        },
+    );
+    st
 }

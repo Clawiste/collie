@@ -94,7 +94,15 @@ or `ADMIN` for them. When it says anything else, or you can't tell, follow
   keeps its sends, writes and spawns in the original order.
 - Shutdown is `rt.shutdown_background()`, with the `daemon.lock` file leaked until the process
   exits, so a new daemon can't start while a `spawn_blocking` closure may still write the state dir
-  (`daemon/serve.rs`). Don't "fix" either into a graceful join.
+  (`daemon/serve.rs`). Don't "fix" either into a graceful join. An update is the exception: it waits
+  up to 5 s for blocking work, because its exec would cut that off.
+- An update replaces the daemon by another build in the same process. `daemon/update.rs` waits until
+  nothing is in the way (`blocks`) and holds new runs meanwhile (`holds_runs`);
+  `daemon/update_swap.rs` tries the new build out, writes the handover and execs.
+  Work that a new build can't pick up joins `blocks`; a new method that starts a process
+  joins `can_be_held`; one called from a run the update waits for isn't held (`awaits_run`). `serve`
+  resumes from the handover, also when the exec failed. `daemon/handover.rs` is what one build gives
+  the next: its shape, its format number, and the descriptors in it.
 - Daemon-side logging is `elog!`, which stamps the line into `daemon.log`. Not inside the panic
   hook: see the comment in `daemon/serve.rs`.
 - The daemon answers JSON; the CLI formats it.
@@ -287,8 +295,8 @@ the same change.
   key or a serde field name is wire, not internals: never change one because a Rust name changed.
 - Every verb takes `--json`; streams print NDJSON. Check both outputs, plain and `--json`.
 - Errors go to stderr: `error: <message>`, or `{"error": {"code", "message"}}` with `--json`, and
-  exit 1. `run`/`exec --wait` exits 124 when the process still runs at the deadline. No other exit
-  code for a new failure: use a coded error.
+  exit 1. `run`/`exec --wait` exits 124 when the process still runs, or an update still holds it, at
+  the deadline. No other exit code for a new failure: use a coded error.
 - A clap field's `///` doc comment is its `--help` text, which agents read first. Keep it accurate
   and say what a default is.
 - The holder comes from `holder_from` in `src/main.rs`: `HERDR_PANE_ID`, then `COLLIE_HOLDER`, then
@@ -300,11 +308,14 @@ the same change.
 
 - The socket is `collie.sock` in the state dir (`COLLIE_STATE_DIR`, else `~/.local/state/collie`). A
   request is one NDJSON line, `{"id", "method", "params"}`, to which the CLI's `send_with` adds
-  `cwd` and `holder`; the answer carries `result` or `error: {code, message}`. `subscribe` streams
-  `{"event": …}` lines.
+  `cwd` and `holder`, and `within`, the `COLLIE_RUN` it was called from, to `daemon.update` and to
+  what an update can hold; the answer carries `result` or `error: {code, message}`. `subscribe`
+  streams `{"event": …}` lines, and `daemon.update` a `waiting` one each time what it waits for
+  changes, then `swapping`. A held run whose client closes its writing side, as `--wait` does at its
+  deadline, is answered with `timeout` and never starts.
 - `events` (`daemon/feed.rs`) answers what changed since a cursor. `daemon/desktop.rs` sends the same
-  messages, and takes the same requests except `daemon.stop` and the streaming ones, over a TCP port
-  on 127.0.0.1, off by default. The messages are described in
+  messages, and takes the same requests except `daemon.stop`, `daemon.update` and the streaming
+  ones, over a TCP port on 127.0.0.1, off by default. The messages are described in
   [Following changes](docs/events.md); a changed or removed key raises `PROTOCOL` in
   `daemon/feed.rs`, an added one doesn't. Why: the desktop app's mod is released on its own and
   compares that number.
@@ -317,7 +328,11 @@ the same change.
 
 - The CLI, the daemon, wire JSON and saved state change together, with no compatibility for older
   collie versions: no aliases, old formats or old-daemon fallbacks, and no `#[serde(default)]` added
-  only for files written by an older build. Picking up a new daemon is the user's restart.
+  only for files written by an older build. Picking up a new daemon is the user's
+  `collie daemon update`. That handover is the one place where two builds meet: the old build writes
+  it, the new build reads it. It starts with a format number, and a build reads only its own number,
+  so an update across a changed format is refused and the user restarts instead. Raise the number
+  with any change to its shape. It gets no aliases, defaults or readers for older formats either.
 - Saved state lives in the state dir: `leases.json`, `devices.json`, `sims.json`, `pins.json`,
   `history.jsonl`, `prepared.json`, `stale-warned.json`, `desktop.json`, and the pane's `tui.json`.
   Change a shape there and in its readers in the same commit.
@@ -341,8 +356,9 @@ daemons, which covers the logic of offloading, not a second Mac.
 
 ## Safety
 
-- The daemon you work with runs other people's processes. Never run `collie daemon stop` on it
-  unless its owner asks: it stops every process, for every holder.
+- The daemon you work with runs other people's processes. Never run `collie daemon stop` or
+  `collie daemon update` on it unless its owner asks: the first stops every process, for every
+  holder, and the second holds everyone's new runs and moves it to your build.
 - When your installed collie or the herdr plugin runs from a checkout's `target/release/collie`,
   `cargo build --release` there replaces the binary under the running daemon and pane. Build debug
   unless the owner asks.

@@ -330,7 +330,7 @@ struct TestRows {
 }
 
 struct App {
-    /// Feeds `on_event` from background requests (`sims`); a `redraw` after an editor ran.
+    /// Feeds `on_event` from background requests (`sims`, `run`); a `redraw` after an editor ran.
     tx: mpsc::Sender<Value>,
     /// This worktree: the git root of the pane's cwd, else the cwd; resolved.
     root: PathBuf,
@@ -371,6 +371,10 @@ struct App {
     level: Option<Level>,
     source: Option<Source>,
     prompt: Option<Prompt>,
+    /// Questions that came up while something else was open.
+    asked: Vec<Prompt>,
+    /// The runs the daemon hasn't answered yet, each with the tests it was limited to.
+    starting: Vec<(Item, Vec<String>)>,
     msg: String,
     /// `msg` as last drawn and when it first showed, so it clears `MSG_FOR` after.
     msg_since: Option<(String, Instant)>,
@@ -518,7 +522,7 @@ pub(crate) fn run() -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let app_tx = tx.clone();
     let poll_tx = tx.clone();
-    let events = send_with("subscribe", json!({}), true)?;
+    let events = send_with("subscribe", json!({}), true, None)?;
     // Targets come and go without the daemon hearing of it: an Xcode project has none until its
     // workspace exists (a new worktree, before `tuist generate`), a scheme is added, collie.toml is
     // fixed or broken.
@@ -539,7 +543,7 @@ pub(crate) fn run() -> Result<()> {
             // replace the stale state.
             while pending.is_none() {
                 thread::sleep(Duration::from_secs(1));
-                pending = send_with("subscribe", json!({}), false).ok();
+                pending = send_with("subscribe", json!({}), false, None).ok();
             }
             if tx.send(targets_event(false)).is_err() {
                 return;
@@ -707,6 +711,8 @@ impl App {
             level: None,
             source: None,
             prompt: None,
+            asked: vec![],
+            starting: vec![],
             msg: String::new(),
             msg_since: None,
             no_targets: String::new(),

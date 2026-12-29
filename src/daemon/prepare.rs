@@ -1,6 +1,7 @@
 use super::exec::exec;
 use super::output::{Sink, emit};
 use super::remote::moved;
+use super::update::{REQUEST, prepare_id};
 use super::{Shared, St, coded, now_ms, unix_ms};
 use crate::eco::{self, Ecosystem, Level, Source};
 use crate::logs::{LogFile, Record};
@@ -161,7 +162,13 @@ pub(super) async fn prepare_up_front(daemon: &Shared, cwd: &Path, params: &Value
     let env: HashMap<String, String> =
         serde_json::from_value(params["env"].clone()).unwrap_or_default();
     let mut cmd = AsyncCommand::new("sh");
-    _ = cmd.args(["-c", &prep.cmd]).current_dir(&root).envs(env).stdin(Stdio::null());
+    let id = REQUEST.try_with(|key| prepare_id(*key)).unwrap_or_default();
+    _ = cmd
+        .args(["-c", &prep.cmd])
+        .current_dir(&root)
+        .envs(env)
+        .env("COLLIE_RUN", id)
+        .stdin(Stdio::null());
     let out = cmd.output().await.with_context(|| format!("prepare: {}", prep.cmd))?;
     if !out.status.success() {
         let text = format!(

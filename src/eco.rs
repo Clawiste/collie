@@ -47,7 +47,7 @@ pub(crate) use task::Task;
 pub(crate) use xcode::{Xcode, XcodeTool};
 pub(crate) use xcode_device::XcodeDevice;
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Target {
     pub name: String,
     pub ecosystem: String,

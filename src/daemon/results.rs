@@ -172,6 +172,7 @@ mod tests {
     use crate::daemon::leases::{Lease, Leases};
     use crate::daemon::output::Sink;
     use crate::daemon::testkit::*;
+    use crate::daemon::update::Swap;
     use crate::daemon::{Coded, Daemon, St, State};
     use crate::eco::{self, Level, Resource, Source};
     use crate::logs::{LogFile, Record};
@@ -264,6 +265,7 @@ mod tests {
                 writing: HashSet::new(),
                 pruned_at: 0,
                 slots: Slots::default(),
+                swap: Swap::default(),
             }),
             tx: broadcast::channel(1).0,
             dir: scratch(),
@@ -470,6 +472,7 @@ mod tests {
                     writing: HashSet::new(),
                     pruned_at: 0,
                     slots: Slots::default(),
+                    swap: Swap::default(),
                 }),
                 tx: broadcast::channel(64).0,
                 dir: scratch(),

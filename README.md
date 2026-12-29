@@ -24,6 +24,7 @@ collie logs --since "$cursor" --level warn      # only what happened since, only
 - [Waiting](docs/usage.md#waiting)
 - [Tests](docs/usage.md#tests)
 - [Pins](docs/usage.md#pins)
+- [Updating](docs/usage.md#updating)
 - [iOS](docs/ios.md)
 - [Dibs](docs/dibs.md)
 - [Who owns what](docs/dibs.md#who-owns-what)
@@ -79,6 +80,8 @@ collie is the shared layer underneath:
   (see [Offloading to another Mac](docs/offloading.md)), mirrored locally.
 - **History** — ended runs and their logs, kept 7 days; each target's latest run stays while its dir
   exists.
+- **Updates without a restart** — `collie daemon update` moves the daemon to a new build and keeps
+  running servers and apps (see [Updating](docs/usage.md#updating)).
 - **A terminal UI** — a searchable list of targets, running and recent runs, build progress, tests,
   problems and live logs in one pane (`collie tui`), standalone or inside herdr.
 - **Built for agents** — every command takes `--json` (streams are NDJSON), errors carry stable
@@ -92,6 +95,9 @@ Requires Rust (edition 2024). macOS for the iOS features; the rest also runs on 
 ```sh
 cargo install --git https://github.com/Clawiste/collie --locked collie
 ```
+
+After an upgrade, `collie daemon update` moves the running daemon to the new build and keeps your
+servers and apps running (see [Updating](docs/usage.md#updating)).
 
 Optional extras:
 
@@ -146,7 +152,8 @@ A process line adds what applies: its build slot (`slot 1/2`, `queued for a buil
 the device it queues for, port, simulator or device, `@host` when it runs on the `[remote]`, build
 progress, test totals, `quiet 12m` when a build or test has printed nothing for 5 minutes,
 `build only`, and its holder when that isn't you. `--all` shows every worktree, each under its
-path, and everyone's dibs; `--json` is the daemon's whole snapshot either way.
+path, and everyone's dibs; `--json` is the daemon's whole snapshot either way. While a
+[`collie daemon update`](docs/usage.md#updating) waits, the last line says for what.
 
 ## License
 

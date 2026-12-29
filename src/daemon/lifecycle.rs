@@ -1,4 +1,5 @@
-use super::exec::{exec, finish};
+use super::exec::{exec, finish, resume};
+use super::handover::{Carried, Limit, Terms};
 use super::leases::Lease;
 use super::output::{Sink, emit_line};
 use super::prepare::prepare;
@@ -8,7 +9,7 @@ use super::results::save_results;
 use super::run::with_udid;
 use super::run_leases::adopt;
 use super::stop::kill_group;
-use super::{Scope, Shared, St, Stage};
+use super::{Scope, Shared, St, Stage, now_ms, unix_ms};
 use crate::eco::{self, Ctx, Ecosystem, Level, Profile, Target};
 use crate::logs::LogFile;
 use std::collections::HashMap;
@@ -214,7 +215,7 @@ fn add_run_args(
 
 /// After process `id`'s run phase: notes a kill by its kill `limit` in its log and drops its pid.
 /// Whether its tests didn't all run.
-fn close_run(daemon: &Shared, id: &str, log: &Mutex<LogFile>, limit: Option<Duration>) -> bool {
+fn close_run(daemon: &Shared, id: &str, log: &Mutex<LogFile>, limit: Option<Limit>) -> bool {
     let timed_out = daemon
         .lock()
         .procs
@@ -224,7 +225,7 @@ fn close_run(daemon: &Shared, id: &str, log: &Mutex<LogFile>, limit: Option<Dura
         let line = format!(
             "collie: killed: its run phase outlived its kill limit of {} ms (`--timeout`); a \
             simulator it ran on is replaced",
-            bound.as_millis()
+            bound.ms
         );
         emit_line(daemon, id, log, Level::Error, line);
     }
@@ -298,39 +299,24 @@ pub(super) async fn lifecycle(daemon: Shared, ecosystem: &'static dyn Ecosystem,
     let reader = output_reader(&target, &command, on_device, ecosystem);
     add_run_args(&mut cmd, &target, &command, &env, run_args, to);
     // Started with the run phase only: a cold build may legitimately take long.
-    let (ended, ended_rx) = oneshot::channel();
-    let guard =
-        limit.map(|bound| tokio::spawn(time_out(Arc::clone(&daemon), id.clone(), bound, ended_rx)));
-    let ran = exec(
-        Sink {
-            daemon: &daemon,
-            id: &id,
-            log: &log,
-            ecosystem: reader,
-        },
-        cmd,
-        &env,
-        port,
-        St::Running,
-    )
-    .await;
-    let status = ran.map(|(exit, _)| exit);
-    // Awaited, not aborted: a guard that has fired finishes its kill (a TERM-ignoring group member
-    // can outlive the leader).
-    ended.send(()).unwrap_or_default();
-    if let Some(handle) = guard {
-        drop(handle.await);
-    }
-    // Only now, with the guard told and done: an exec that moved while it waited for its slot.
-    if status.is_none() && moved(&daemon, &id) {
+    let terms = Terms {
+        builds,
+        command,
+        limit: limit.map(|bound| {
+            let ms = unix_ms(bound);
+            Limit { ms, ends_at: now_ms().saturating_add(ms) }
+        }),
+    };
+    let sink = Sink {
+        daemon: &daemon,
+        id: &id,
+        log: &log,
+        ecosystem: reader,
+    };
+    let ran = exec(sink, cmd, &env, port, St::Running);
+    let Some((status, partial)) = run_phase(sink, &target, terms, ran).await else {
         return;
-    }
-    if target.kind == "exec" {
-        set_steps(&daemon, &id, ran);
-    }
-    let partial = close_run(&daemon, &id, &log, limit);
-    // Before `finish`, whose history line must carry the final totals and counts.
-    save_problems(&daemon, &id, &target, builds, false).await;
+    };
     if matches!(target.kind.as_str(), "test" | "exec" | "task") {
         save_results(
             &daemon,
@@ -343,6 +329,69 @@ pub(super) async fn lifecycle(daemon: Shared, ecosystem: &'static dyn Ecosystem,
         .await;
     }
     finish(&daemon, &id, status);
+}
+
+pub(super) fn adopt_run(daemon: &Shared, run: Carried) {
+    let Carried { id, terms, frozen } = run;
+    let found = daemon
+        .lock()
+        .procs
+        .iter()
+        .find(|proc| proc.id == id)
+        .map(|proc| (proc.spec.clone(), proc.device.is_some()));
+    let Some((target, on_device)) = found else {
+        return;
+    };
+    let owned = Arc::clone(daemon);
+    drop(tokio::spawn(async move {
+        let log = Mutex::new(LogFile::open(&owned.log_path(&id)).unwrap_or_else(|err| {
+            elog!("collie: {id} runs on, but its output is dropped: no log: {err:#}");
+            LogFile::nowhere()
+        }));
+        let ecosystem = eco::get(&target.ecosystem).unwrap_or(&eco::Task);
+        let sink = Sink {
+            daemon: &owned,
+            id: &id,
+            log: &log,
+            ecosystem: output_reader(&target, &terms.command, on_device, ecosystem),
+        };
+        let ran = run_phase(sink, &target, terms, resume(sink, frozen)).await;
+        finish(&owned, &id, ran.and_then(|(status, _)| status));
+    }));
+}
+
+async fn run_phase(
+    sink: Sink<'_>,
+    target: &Target,
+    terms: Terms,
+    ran: impl Future<Output = Option<(ExitStatus, Option<u64>)>>,
+) -> Option<(Option<ExitStatus>, bool)> {
+    let Sink { daemon, id, log, .. } = sink;
+    let (builds, limit) = (terms.builds, terms.limit);
+    daemon.lock().swap.begin(id, terms);
+    let (ended, ended_rx) = oneshot::channel();
+    let guard = limit
+        .map(|bound| tokio::spawn(time_out(Arc::clone(daemon), id.to_owned(), bound, ended_rx)));
+    let phase = ran.await;
+    let status = phase.map(|(exit, _)| exit);
+    // Awaited, not aborted: a guard that has fired finishes its kill (a TERM-ignoring group member
+    // can outlive the leader).
+    ended.send(()).unwrap_or_default();
+    if let Some(handle) = guard {
+        drop(handle.await);
+    }
+    // Only now, with the guard told and done: an exec that moved while it waited for its slot.
+    if status.is_none() && moved(daemon, id) {
+        daemon.lock().swap.end(id);
+        return None;
+    }
+    if target.kind == "exec" {
+        set_steps(daemon, id, phase);
+    }
+    let partial = close_run(daemon, id, log, limit);
+    // Before `finish`, whose history line must carry the final totals and counts.
+    save_problems(daemon, id, target, builds, false).await;
+    Some((status, partial))
 }
 
 /// The kill limit of a run phase: `timeout_ms` from `run`/`exec`, 0 for none; without one, a test's
@@ -359,17 +408,19 @@ pub(super) fn run_limit(kind: &str, timeout_ms: Option<u64>) -> Option<Duration>
 
 /// After `limit`, flags process `id` timed out and kills its group, unless `ended` comes first (the
 /// run phase ended). `finish` turns the flag into the `timed-out` state.
-async fn time_out(daemon: Shared, id: String, limit: Duration, mut ended: oneshot::Receiver<()>) {
+async fn time_out(daemon: Shared, id: String, limit: Limit, mut ended: oneshot::Receiver<()>) {
     tokio::select! {
-        () = sleep(limit) => {}
+        () = sleep(Duration::from_millis(limit.ends_at.saturating_sub(now_ms()))) => {}
         _ = &mut ended => return,
     }
-    // The run phase may not have spawned yet (a limit of a few ms): wait for it.
+    // The run phase may not have spawned yet (a limit of a few ms): wait for it. Once an update has
+    // closed this daemon, the limit is the next one's to enforce.
     let pid = loop {
         {
             let mut st = daemon.lock();
+            let closed = st.swap.closed();
             match st.procs.iter_mut().find(|proc| proc.id == id) {
-                Some(proc) if proc.state == St::Running && proc.pid.is_some() => {
+                Some(proc) if !closed && proc.state == St::Running && proc.pid.is_some() => {
                     proc.ending = Some(St::TimedOut);
                     break proc.pid;
                 }

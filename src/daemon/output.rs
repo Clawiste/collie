@@ -10,7 +10,8 @@ use std::mem;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt as _, AsyncRead, BufReader};
+use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, BufReader};
+use tokio::net::unix::pipe::Receiver;
 use tokio::time;
 
 pub(super) fn emit(daemon: &Shared, id: &str, log: &Mutex<LogFile>, rec: Record) {
@@ -149,19 +150,41 @@ fn mark_output(daemon: &Shared, id: &str, blocked: Option<bool>) {
     }
 }
 
+pub(super) struct Stream {
+    pub(super) pipe: Receiver,
+    pub(super) unread: io::Cursor<Vec<u8>>,
+}
+
+impl Stream {
+    pub(super) const fn new(pipe: Receiver, unread: Vec<u8>) -> Self {
+        Self { pipe, unread: io::Cursor::new(unread) }
+    }
+
+    pub(super) fn input(&mut self) -> impl AsyncRead + Unpin {
+        (&mut self.unread).chain(&mut self.pipe)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Cut {
+    Log,
+    Keep,
+}
+
 /// With `watch`, asks the adapter whether each record's first line shows the app launched, until
 /// one does. Lines the adapter says continue a record (`Ecosystem::continues`) join it; a record
 /// goes out when the next one starts, the stream ends, or 200 ms pass without a line, so live
 /// output lags by that at most. A build's (and an exec's) lines go through the adapter's `progress`
 /// first, which may leave some out; returns the stream's last progress, None once the build part of
-/// an exec is over. Once `cut` completes it stops reading, with what it read so far logged.
+/// an exec is over. Once `cut` completes it stops reading and logs or returns what it read so far,
+/// as that says.
 pub(super) async fn pump(
     sink: Sink<'_>,
     input: impl AsyncRead + Unpin,
     src: Source,
     mut watch: bool,
-    cut: impl Future<Output = ()>,
-) -> Option<eco::Progress> {
+    cut: impl Future<Output = Cut>,
+) -> (Option<eco::Progress>, Vec<u8>) {
     let Sink { daemon, id, log, ecosystem } = sink;
     let mut reader = BufReader::new(input);
     // `read_until` keeps a line cut short in `buf`; once `cut`, `left` holds the rest `reader` had
@@ -179,7 +202,11 @@ pub(super) async fn pump(
         } else {
             tokio::select! {
                 next = reader.read_until(b'\n', &mut buf) => next,
-                () = &mut cut => {
+                how = &mut cut => {
+                    if matches!(how, Cut::Keep) {
+                        buf.extend_from_slice(reader.buffer());
+                        break;
+                    }
                     left = Some(io::Cursor::new(reader.buffer().to_vec()));
                     continue;
                 }
@@ -262,7 +289,7 @@ pub(super) async fn pump(
     if let Some(finished) = block.take() {
         emit_block(daemon, id, log, ecosystem, src, finished);
     }
-    progress
+    (progress, buf)
 }
 
 /// The step count of the newest Xcode build that succeeded of process `id`'s target in its dir,
@@ -406,12 +433,26 @@ mod tests {
             log: &log,
             ecosystem: &eco::Task,
         };
-        let cut = time::sleep(Duration::from_millis(100));
+        let cut = async {
+            time::sleep(Duration::from_millis(100)).await;
+            Cut::Log
+        };
         drop(pump(sink, rd, Source::Stdout, false, cut).await);
         let (recs, _) = logs::tail(&path, 10, &logs::Filter::default()).unwrap();
         let lines: Vec<&str> = recs.iter().map(|record| record.line.as_str()).collect();
         assert_eq!(lines, ["first", "second", "begun"]);
         assert!(daemon.lock().procs[0].output_at.is_some(), "its lines count as output");
         drop(w);
+        let (mut next, more) = io::duplex(1024);
+        next.write_all(b"third\nhalf a l").await.unwrap();
+        let kept = async {
+            time::sleep(Duration::from_millis(100)).await;
+            Cut::Keep
+        };
+        let (_, unread) = pump(sink, more, Source::Stdout, false, kept).await;
+        assert_eq!(unread, b"half a l", "an update hands the line it had begun over");
+        let (after, _) = logs::tail(&path, 10, &logs::Filter::default()).unwrap();
+        assert_eq!(after.last().unwrap().line, "third", "and logs only whole ones");
+        drop(next);
     }
 }

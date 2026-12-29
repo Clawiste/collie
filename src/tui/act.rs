@@ -5,11 +5,13 @@ use super::{
 };
 use crate::daemon::{At as _, Coded, who};
 use crate::eco::Level;
-use crate::request;
+use crate::{holder, request, send};
+use anyhow::Context as _;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::env;
 use std::process::{Command, Stdio};
+use std::thread;
 
 impl App {
     pub(super) fn act(&mut self, act: Act) {
@@ -284,7 +286,8 @@ impl App {
         }
     }
 
-    /// `act` (a `Run` or `Take`) of `it`: asks to take it over when someone else holds it.
+    /// `act` (a `Run` or `Take`) of `it`: sent at once, so that quitting right after can't lose it,
+    /// and answered in the background, since an update may hold it for long.
     fn run_target(&mut self, act: Act, it: Item) {
         self.prompt = None;
         let env: HashMap<_, _> = env::vars().collect();
@@ -292,30 +295,85 @@ impl App {
         let (Act::Run(only) | Act::Take(only)) = act else {
             return;
         };
+        if self.starting.iter().any(|(other, _)| *other == it) {
+            return;
+        }
+        let params = json!({"env": env, "take": take, "only": only, "target": it.name,
+            "cwd": it.dir.to_string_lossy()});
+        let sent = send("run", params);
+        self.starting.push((it.clone(), only));
+        let tx = self.tx.clone();
+        let run = move || {
+            let answer = sent
+                .and_then(|mut frames| frames.next().context("daemon closed the connection")?);
+            let (code, error) = match answer {
+                Ok(_) => (None, None),
+                Err(err) => {
+                    let code = err.downcast_ref::<Coded>().map(|coded| coded.0.clone());
+                    (code, Some(format!("{err:#}")))
+                }
+            };
+            let dir = it.dir.to_string_lossy();
+            tx.send(json!({"event": "ran", "name": it.name, "dir": dir, "code": code,
+                "error": error}))
+        };
+        drop(thread::spawn(run));
+    }
+
+    /// The runs an update holds, as the bottom line says it; None: it holds none.
+    pub(super) fn held_runs(&self) -> Option<String> {
+        let update = self.status.at("update");
+        if self.starting.is_empty() || update.at("holds_runs") != true {
+            return None;
+        }
+        // Those asked for before it held any are being started, and it waits for them.
+        let mine = |work: &&Value| {
+            work.at("id").is_null()
+                && work.at("target") == "run"
+                && work.at("holder") == holder().as_str()
+        };
+        let started = update.at("for").as_array().into_iter().flatten().filter(mine).count();
+        let held = self.starting.iter().skip(started).map(|(it, _)| it.name.as_str());
+        let names: Vec<&str> = held.collect();
+        let verb = if names.len() == 1 { "waits" } else { "wait" };
+        (!names.is_empty())
+            .then(|| format!("{} {verb} for a collie daemon update", names.join(", ")))
+    }
+
+    /// `on_event` for what became of a `run_target`.
+    pub(super) fn on_ran(&mut self, frame: &Value) {
+        let (name, dir) = (text(frame.at("name")), text(frame.at("dir")));
+        let mut starting = self.starting.iter();
+        let Some(at) =
+            starting.position(|(it, _)| it.name == name && it.dir.to_string_lossy() == dir)
+        else {
+            return;
+        };
+        let (it, only) = self.starting.remove(at);
+        if frame.at("code") == "held" {
+            let by = self
+                .proc_of(&it)
+                .map_or(String::new(), |proc| who(text(&proc["holder"]), proc["agent"].as_str()));
+            self.asked.push(Prompt::Take(it, by, only));
+            return;
+        }
+        if let Some(err) = frame.at("error").as_str() {
+            self.msg = err.into();
+            return;
+        }
         let what = if only.is_empty() {
             String::new()
         } else {
             format!(" ({} of its tests)", only.len())
         };
         let marked = self.marked();
-        match Self::req("run", &it, json!({"env": env, "take": take, "only": only})) {
-            Ok(_) => {
-                if !marked.is_empty()
-                    && marked.len() == only.len()
-                    && marked.iter().all(|mark| only.contains(mark))
-                {
-                    self.marks.clear();
-                }
-                self.msg = format!("started {}{what}", it.name);
-            }
-            Err(err) if err.downcast_ref::<Coded>().is_some_and(|coded| coded.0 == "held") => {
-                let by = self.proc_of(&it).map_or(String::new(), |proc| {
-                    who(text(&proc["holder"]), proc["agent"].as_str())
-                });
-                self.prompt = Some(Prompt::Take(it, by, only));
-            }
-            Err(err) => self.msg = format!("{err:#}"),
+        if !marked.is_empty()
+            && marked.len() == only.len()
+            && marked.iter().all(|mark| only.contains(mark))
+        {
+            self.marks.clear();
         }
+        self.msg = format!("started {name}{what}");
     }
 
     /// `act`'s `Stop` of `it`, unless the run on show is one that ended.
@@ -614,6 +672,96 @@ mod tests {
     use super::*;
     use ratatui_crossterm::crossterm::event::KeyCode;
     use std::sync::mpsc;
+
+    #[test]
+    fn a_run_someone_else_holds_asks_to_take_it_over_with_the_same_tests() {
+        let mut app = App::new(mpsc::channel().0, "/w".into());
+        let it = Item {
+            name: "tests".into(),
+            dir: "/w".into(),
+            local: true,
+        };
+        app.starting.push((it, vec!["one".into()]));
+        app.on_ran(&json!({"event": "ran", "name": "tests", "dir": "/w", "code": "held",
+            "error": "tests is held by t:p2"}));
+        app.settle_msg(String::new());
+        assert!(
+            matches!(&app.prompt, Some(Prompt::Take(_, _, only)) if *only == ["one"]),
+            "{}",
+            app.msg
+        );
+        assert!(app.starting.is_empty(), "it can be started again");
+    }
+
+    #[test]
+    fn a_take_over_question_waits_until_nothing_else_is_open() {
+        let mut app = App::new(mpsc::channel().0, "/w".into());
+        let held = |pane: &mut App| {
+            let it = Item {
+                name: "dev".into(),
+                dir: "/w".into(),
+                local: true,
+            };
+            pane.starting.push((it, vec![]));
+            pane.on_ran(&json!({"event": "ran", "name": "dev", "dir": "/w", "code": "held"}));
+            pane.settle_msg(String::new());
+        };
+        let take = |pane: &App| matches!(pane.prompt, Some(Prompt::Take(..)));
+        app.act(Act::Edit(Input::Search));
+        held(&mut app);
+        assert!(app.prompt.is_none() && app.input == Some(Input::Search), "still typing");
+        _ = app.key(KeyCode::Esc);
+        app.settle_msg(String::new());
+        assert!(take(&app), "asked once the search is closed");
+        _ = app.key(KeyCode::Char('n'));
+        app.settle_msg(String::new());
+        assert!(app.prompt.is_none(), "asked once");
+
+        app.prompt = Some(Prompt::Lease(7));
+        held(&mut app);
+        assert!(matches!(app.prompt, Some(Prompt::Lease(7))), "the other question stays");
+        _ = app.key(KeyCode::Esc);
+        app.settle_msg(String::new());
+        assert!(take(&app), "asked after the other question");
+    }
+
+    #[test]
+    fn a_run_is_said_to_wait_while_an_update_holds_it() {
+        let mut app = App::new(mpsc::channel().0, "/w".into());
+        let press = |pane: &mut App, name: &str| {
+            let it = Item {
+                name: name.into(),
+                dir: "/w".into(),
+                local: true,
+            };
+            pane.starting.push((it, vec![]));
+        };
+        let update =
+            |holds: bool, work: Value| json!({"update": {"holds_runs": holds, "for": [work]}});
+        let test = json!({"id": "t1", "target": "test", "holder": holder()});
+        app.status = update(true, test.clone());
+        assert_eq!(app.held_runs(), None, "nothing was asked for");
+        press(&mut app, "dev");
+        assert_eq!(app.held_runs().unwrap(), "dev waits for a collie daemon update");
+        press(&mut app, "api");
+        assert_eq!(app.held_runs().unwrap(), "dev, api wait for a collie daemon update");
+        app.status = update(false, test);
+        assert_eq!(app.held_runs(), None, "new runs start as normal");
+        app.status = json!({});
+        assert_eq!(app.held_runs(), None, "no update waits");
+
+        let run = |by: &str| json!({"id": null, "target": "run", "holder": by});
+        app.status = update(true, run(&holder()));
+        assert_eq!(
+            app.held_runs().unwrap(),
+            "api waits for a collie daemon update",
+            "the update waits for dev, which is being started"
+        );
+        app.status = update(true, run("w9:p9"));
+        assert_eq!(app.held_runs().unwrap(), "dev, api wait for a collie daemon update");
+        app.on_ran(&json!({"event": "ran", "name": "dev", "dir": "/w"}));
+        assert_eq!(app.held_runs().unwrap(), "api waits for a collie daemon update");
+    }
 
     #[test]
     fn only_a_newly_picked_ended_test_run_with_failures_opens_the_tests() {
