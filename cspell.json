@@ -28,6 +28,7 @@
     "eprintln",
     "esbuild",
     "fileless",
+    "gitdir",
     "herdr",
     "hinnant",
     "idents",
@@ -63,6 +64,7 @@
     "pathable",
     "pathbuf",
     "pcpu",
+    "peekable",
     "pgdn",
     "pgid",
     "pgrep",
@@ -145,6 +147,7 @@
     "xcworkspace",
     "xcworkspacedata",
     "xfail",
-    "xrsimulator"
+    "xrsimulator",
+    "zdotdir"
   ]
 }
