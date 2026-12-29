@@ -2,17 +2,17 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌ history  dibs 1 ──────────────┐┌running 1────────────────┐"
-"│  fmt ✓ 9m ago · 0s            ││› ShopApp [queued Test iP│"
-"│  shop-tests ✗ 101 35m ago · 2m││                         │"
-"│  Core ✗ 65 3h0m ago · 3m (buil││                         │"
-"│  web ■ 2d2h ago · 45m · shop-f││                         │"
-"└───────────────────────────────┘└─────────────────────────┘"
+"┌ dibs 1 ──────────────┐┌running 1─────────────────────────┐"
+"│Test iPhone t1:p2 (cla││› ShopApp [queued Test iPhone] t1:│"
+"│   ·                  ││ ▸ recent  fmt ✓ 9m               │"
+"│… claude:s1 waits for ││                                  │"
+"└──────────────────────┘└──────────────────────────────────┘"
 "☆ ShopApp ▾ [queued Test iPhone]  t1:p1  up 3m  queued for T"
 " ⟳   ■   ⚑                                                  "
 "┌ logs  problems ✗1 ⚠2 (+2) ────────────────────── ShopApp ┐"
 "│filter   search                                           │"
 "│level all  err  warn  info  source all  build  out  err   │"
+"│                                                          │"
 "│                                                          │"
 "│                                                          │"
 "│                                                          │"

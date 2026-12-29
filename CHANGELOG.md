@@ -27,6 +27,10 @@ together: restart the daemon after an upgrade.
   ignored that way. Now they aren't copied, and such folders there are left alone (not yet inside
   submodules or a worktree nested in another). Files an earlier version already copied stay there
   until you delete them.
+- In `collie tui`, the finished runs of the repo and its worktrees are the last group of the running
+  list, "recent", instead of a History tab: one line with the last run to end, which `3` or a click
+  opens and folds. The pane remembers which. Finished runs of other projects are no longer listed.
+  Neither are the runs of a worktree that has since been deleted.
 
 ## 0.2.0 — 2026-12-26
 
