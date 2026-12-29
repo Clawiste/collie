@@ -79,8 +79,8 @@ collie is the shared layer underneath:
   (see [Offloading to another Mac](docs/offloading.md)), mirrored locally.
 - **History** — ended runs and their logs, kept 7 days; each target's latest run stays while its dir
   exists.
-- **A terminal UI** — a searchable list of targets, build progress, tests, history, problems and live
-  logs in one pane (`collie tui`), standalone or inside herdr.
+- **A terminal UI** — a searchable list of targets, running and recent runs, build progress, tests,
+  problems and live logs in one pane (`collie tui`), standalone or inside herdr.
 - **Built for agents** — every command takes `--json` (streams are NDJSON), errors carry stable
   codes, and `collie skill` prints a usage guide for an agent's context, with topics it reads as
   needed.

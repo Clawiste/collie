@@ -28,6 +28,7 @@
     "eprintln",
     "esbuild",
     "fileless",
+    "gitdir",
     "herdr",
     "hinnant",
     "idents",
@@ -146,6 +147,7 @@
     "xcworkspace",
     "xcworkspacedata",
     "xfail",
-    "xrsimulator"
+    "xrsimulator",
+    "zdotdir"
   ]
 }

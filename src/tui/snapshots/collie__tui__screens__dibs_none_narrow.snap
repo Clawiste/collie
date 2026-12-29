@@ -2,7 +2,7 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌ history  dibs ───────────────────────────────────────────┐"
+"┌ dibs ────────────────────────────────────────────────────┐"
 "│ no dibs                                                  │"
 "│                                                          │"
 "│                                                          │"

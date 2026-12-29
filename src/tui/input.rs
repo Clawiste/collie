@@ -1,5 +1,5 @@
 use super::fmt::text;
-use super::{Act, App, Col, ContainerTab, Expanded, Focus, Input, Prompt, TABS, TestRow};
+use super::{Act, App, Col, ContainerTab, Expanded, Focus, Input, Prompt, RunRow, TestRow};
 use crate::daemon::At as _;
 use ratatui_core::layout::Position;
 use ratatui_core::style::Modifier;
@@ -8,13 +8,14 @@ use std::collections::HashSet;
 
 /// Every key and mouse action as the help screen (`?`) lists them: where it works, the key, what
 /// it does. Here, beside `key`, so a key added to one is added to the other.
-pub(super) const KEYS: [(&str, &str, &str); 56] = [
+pub(super) const KEYS: [(&str, &str, &str); 58] = [
     ("anywhere", "q", "quit"),
     ("anywhere", "?", "these keys; ? or esc closes"),
     ("anywhere", "tab \u{21e7}tab", "next / previous block"),
     ("anywhere", "1", "choose a target"),
     ("anywhere", "2", "the target's tests"),
-    ("anywhere", "3-4", "history, dibs"),
+    ("anywhere", "3", "open / fold the recent runs"),
+    ("anywhere", "4", "dibs"),
     ("anywhere", "P", "pin / unpin the target"),
     ("anywhere", "z", "hide / show the sidebar"),
     ("anywhere", "j/k \u{2191}/\u{2193}", "move in the focused list"),
@@ -27,7 +28,7 @@ pub(super) const KEYS: [(&str, &str, &str); 56] = [
     ("anywhere", "f", "filter the logs"),
     ("anywhere", "/", "search the logs"),
     ("anywhere", "v", "metadata columns"),
-    ("running, history", "\u{2190}/\u{2192}", "previous / next section"),
+    ("running", "\u{2190}/\u{2192}", "previous / next section"),
     ("logs", "j/k \u{2191}/\u{2193}", "move the cursor a record"),
     ("logs", "enter", "expand / fold the record"),
     ("logs", "esc", "back to the sidebar"),
@@ -63,6 +64,7 @@ pub(super) const KEYS: [(&str, &str, &str); 56] = [
     ("mouse", "click", "a log line: the cursor"),
     ("mouse", "click", "a long record: expand"),
     ("mouse", "click", "a star: pin / unpin"),
+    ("mouse", "click", "recent: open / fold, \u{2193} more"),
     ("mouse", "click", "outside a popup: close"),
     ("mouse", "wheel", "move a list; scroll the help, logs"),
 ];
@@ -108,11 +110,8 @@ impl App {
                 self.act(Act::View(ContainerTab::Logs));
             }
             KeyCode::Char('2' | 't') => self.act(Act::View(ContainerTab::Tests)),
-            KeyCode::Char(digit @ '3'..='4') => {
-                if let Some(&(tab, ..)) = TABS.get("34".find(digit).unwrap_or_default()) {
-                    self.act(Act::Tab(tab));
-                }
-            }
+            KeyCode::Char('3') => self.act(Act::Recent),
+            KeyCode::Char('4') => self.act(Act::Tab(Focus::Dibs)),
             KeyCode::Tab if self.sidebar => self.cycle_focus(false),
             KeyCode::BackTab if self.sidebar => self.cycle_focus(true),
             KeyCode::Esc
@@ -123,14 +122,7 @@ impl App {
                 self.marks.clear();
             }
             KeyCode::Esc if self.focus == Focus::Logs && self.sidebar => {
-                self.focus = match (self.live_row(), &self.run) {
-                    (Some(_), _) => Focus::Running,
-                    (None, Some(_)) => Focus::History,
-                    (None, None) => self.tab,
-                };
-                if self.focus == Focus::History {
-                    self.tab = Focus::History;
-                }
+                self.focus = if self.has_run_rows() { Focus::Running } else { self.tab };
             }
             KeyCode::Char('p') => match self.container {
                 ContainerTab::Problems { from_tests: true } if self.has_tests() => {
@@ -695,16 +687,16 @@ impl App {
         }
     }
 
-    /// The picked run's row in the history.
+    /// The shown process's row in the running block.
     pub(super) fn run_row(&self) -> Option<usize> {
-        let id = self.run.as_ref()?;
-        self.runs.iter().position(|run| text(&run["id"]) == id)
+        let id = text(&self.shown()?["id"]);
+        self.running
+            .iter()
+            .position(|row| row.run().is_some_and(|run| text(&run["id"]) == id))
     }
 
-    /// The shown process's row in the running block.
-    pub(super) fn live_row(&self) -> Option<usize> {
-        let id = text(&self.shown()?["id"]);
-        self.running.iter().position(|(_, proc)| text(&proc["id"]) == id)
+    pub(super) fn has_run_rows(&self) -> bool {
+        self.running.iter().any(|row| row.run().is_some())
     }
 
     /// The dibs tab's selectable rows: leases, not queue waiters.
@@ -735,8 +727,7 @@ impl App {
                 continue;
             };
             let empty = match next {
-                Focus::Running => self.running.is_empty(),
-                Focus::History => self.runs.is_empty(),
+                Focus::Running => !self.has_run_rows(),
                 Focus::Dibs => self.leases() == 0,
                 Focus::Logs => false,
             };
@@ -746,8 +737,9 @@ impl App {
         }
     }
 
-    /// Moves one row within the focused list; to the first row of the running block or the history
-    /// while the picked run is elsewhere.
+    /// Moves one row within the focused list. In the running block, down from the last recent run
+    /// shows more of them; from a run that has no row, it moves to the last row when that run has
+    /// ended, else to the first.
     fn step(&mut self, down: bool) {
         let to = |at: Option<usize>, len: usize| match at {
             None => 0,
@@ -755,8 +747,30 @@ impl App {
             Some(pos) => pos.saturating_sub(1),
         };
         match self.focus {
-            Focus::Running => self.act(Act::Live(to(self.live_row(), self.running.len()))),
-            Focus::History => self.act(Act::Past(to(self.run_row(), self.runs.len()))),
+            Focus::Running => {
+                let at = self.run_row();
+                let older = |row| matches!(row, &RunRow::Unfolded { older: true });
+                if down
+                    && at.is_some_and(|row| row.saturating_add(1) == self.running.len())
+                    && self.running.iter().any(older)
+                {
+                    self.act(Act::Older);
+                }
+                self.recent_from = None;
+                let ended = self.shown().is_some_and(|run| !run["ended_at"].is_null());
+                let mut runs = self.running.iter().enumerate().filter_map(|(row, kind)| {
+                    kind.run().map(|run| (row, text(&run["id"]).to_owned()))
+                });
+                let next = match at {
+                    Some(from) if down => runs.find(|(row, _)| *row > from),
+                    Some(from) => runs.rfind(|(row, _)| *row < from),
+                    None if ended => runs.next_back(),
+                    None => runs.next(),
+                };
+                if let Some((_, id)) = next {
+                    self.act(Act::Show(id));
+                }
+            }
             Focus::Dibs => self.dibs_sel = to(Some(self.dibs_sel), self.leases()),
             Focus::Logs => match self.container {
                 ContainerTab::Problems { .. } => {
@@ -773,20 +787,24 @@ impl App {
         }
     }
 
-    /// In the running block or the history: the first row of the next section, or of the previous
-    /// one (from a section's first row) / this one.
+    /// In the running block: the first run of the next section, or of the previous one (from a
+    /// section's first run) / this one. An open "recent" is a section.
     fn section_jump(&mut self, next: bool) {
-        let (secs, at): (Vec<&str>, usize) = match self.focus {
-            Focus::Running => (
-                self.running.iter().map(|(section, _)| *section).collect(),
-                self.live_row().unwrap_or(0),
-            ),
-            Focus::History => (
-                self.runs.iter().map(|run| self.run_place(run)).collect(),
-                self.run_row().unwrap_or(0),
-            ),
-            Focus::Dibs | Focus::Logs => return,
-        };
+        if self.focus != Focus::Running {
+            return;
+        }
+        self.recent_from = None;
+        let (secs, ids): (Vec<&str>, Vec<&str>) = self
+            .running
+            .iter()
+            .filter_map(|row| match row {
+                RunRow::Run(section, run) => Some((*section, text(&run["id"]))),
+                RunRow::RecentRun(run, _) => Some(("recent", text(&run["id"]))),
+                RunRow::Section(_) | RunRow::Folded(..) | RunRow::Unfolded { .. } => None,
+            })
+            .unzip();
+        let on_show = self.shown().map_or("", |run| text(&run["id"]));
+        let at = ids.iter().position(|id| *id == on_show).unwrap_or(0);
         let Some(&cur) = secs.get(at) else { return };
         let sec = |i: usize| secs.get(i).copied();
         let to = if next {
@@ -798,12 +816,8 @@ impl App {
                 (0..=last).rev().take_while(|&i| sec(i) == sec(last)).last().unwrap_or(last)
             })
         };
-        if let Some(i) = to {
-            self.act(if self.focus == Focus::Running {
-                Act::Live(i)
-            } else {
-                Act::Past(i)
-            });
+        if let Some(id) = to.and_then(|i| ids.get(i)) {
+            self.act(Act::Show((*id).to_owned()));
         }
     }
 }

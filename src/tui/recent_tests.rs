@@ -1,0 +1,272 @@
+use super::{Act, App, ContainerTab, Focus, RECENT_STEP, Recent};
+use crate::daemon::At as _;
+use ratatui_core::backend::TestBackend;
+use ratatui_core::terminal::Terminal;
+use ratatui_crossterm::crossterm::event::{
+    KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use serde_json::{Value, json};
+use std::sync::mpsc;
+
+/// A pane size whose running block has room for eleven rows, and one where it has two.
+const ELEVEN_ROWS: (u16, u16) = (120, 34);
+const TWO_ROWS: (u16, u16) = (60, 11);
+
+fn run(id: &str, target: &str, ended: Option<u64>) -> Value {
+    json!({
+        "id": id, "target": target, "dir": "/w", "kind": "binary", "since": 0_i32,
+        "holder": crate::holder(), "ended_at": ended,
+        "state": if ended.is_some() { "exited" } else { "running" }
+    })
+}
+
+/// Two live runs, `api` (`l1`) and `web` (`l2`), and eight ended ones of `api`, `e1` the last
+/// to end; `shown` is on show.
+fn pane_showing(shown: &str) -> App {
+    let mut app = App::new(mpsc::channel().0, "/w".into());
+    app.status = json!({"processes": [run("l1", "api", None), run("l2", "web", None)]});
+    app.history = (1..=8_u64)
+        .map(|nth| run(&format!("e{nth}"), "api", Some(100_u64.saturating_sub(nth))))
+        .collect();
+    app.problems = json!({});
+    (app.run, app.focus) = (Some(shown.into()), Focus::Running);
+    loaded(&mut app, shown);
+    app.rebuild_items();
+    app
+}
+
+/// `pane_showing` `l1` with ten more live runs, `live3` to `live12`, and the ended ones named
+/// `old1` to `old8`.
+fn crowded() -> App {
+    let mut app = pane_showing("l1");
+    let more = (3..=12_u64).map(|nth| run(&format!("l{nth}"), &format!("live{nth}"), None));
+    app.status.at_mut("processes").as_array_mut().unwrap().extend(more);
+    for (nth, ended) in (1..=8_u64).zip(&mut app.history) {
+        *ended.at_mut("target") = json!(format!("old{nth}"));
+    }
+    app.rebuild_items();
+    app
+}
+
+/// `id`'s logs and results as loaded, so that showing it asks no daemon for them.
+fn loaded(app: &mut App, id: &str) {
+    app.proc_id = Some(id.into());
+    app.report_data = Some((id.into(), json!({}).into()));
+}
+
+fn goes_to(app: &mut App, code: KeyCode, id: &str, why: &str) {
+    loaded(app, id);
+    _ = app.key(code);
+    assert_eq!(app.run.as_deref(), Some(id), "{why}");
+    assert_eq!(app.msg, "", "{why}: the pane asked the daemon for nothing");
+}
+
+fn drawn(app: &mut App, (width, height): (u16, u16)) -> Vec<String> {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    _ = terminal.draw(|frame| app.draw(frame)).unwrap();
+    let buffer = terminal.backend().buffer();
+    (0..height)
+        .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
+        .collect()
+}
+
+fn shows(rows: &[String], words: &str) -> bool {
+    rows.iter().any(|row| row.contains(words))
+}
+
+/// Clicks where `words` first show in the `drawn` rows.
+fn click(app: &mut App, rows: &[String], words: &str) {
+    let (row, column) = rows
+        .iter()
+        .enumerate()
+        .find_map(|(row, line)| Some((row, line.split_once(words)?.0.chars().count())))
+        .unwrap_or_else(|| panic!("no \"{words}\" in\n{}", rows.join("\n")));
+    app.mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: u16::try_from(column).unwrap(),
+        row: u16::try_from(row).unwrap(),
+        modifiers: KeyModifiers::NONE,
+    });
+}
+
+#[test]
+fn moving_goes_through_the_live_runs_into_an_open_recent_and_back() {
+    let mut app = pane_showing("l1");
+    goes_to(&mut app, KeyCode::Down, "l2", "down: the next live run");
+    goes_to(&mut app, KeyCode::Down, "l2", "down from the last live run, recent folded");
+    assert!(app.recent == Recent::Folded, "moving never unfolds");
+
+    app.recent = Recent::Open(RECENT_STEP);
+    app.rebuild_running();
+    goes_to(&mut app, KeyCode::Down, "e1", "down into an open recent");
+    goes_to(&mut app, KeyCode::Up, "l2", "up from the first recent run");
+    goes_to(&mut app, KeyCode::Right, "e1", "right: an open recent is a section");
+    goes_to(&mut app, KeyCode::Down, "e2", "down in recent");
+    goes_to(&mut app, KeyCode::Left, "e1", "left: the first recent run");
+    goes_to(&mut app, KeyCode::Left, "l1", "left: the section before recent");
+}
+
+#[test]
+fn down_past_the_last_recent_run_shows_older_ones_until_none_are_left() {
+    let mut app = pane_showing("e6");
+    app.recent = Recent::Open(RECENT_STEP);
+    app.rebuild_running();
+    goes_to(&mut app, KeyCode::Down, "e7", "down past the sixth");
+    assert!(app.recent == Recent::Open(12), "six more show");
+    goes_to(&mut app, KeyCode::Down, "e8", "down to the oldest");
+    goes_to(&mut app, KeyCode::Down, "e8", "down from the oldest");
+    assert!(app.recent == Recent::Open(12), "there are no more to show");
+}
+
+#[test]
+fn folding_recent_keeps_the_run_on_show_and_moving_starts_from_the_live_runs() {
+    for code in [KeyCode::Up, KeyCode::Down] {
+        let mut app = pane_showing("e2");
+        app.recent = Recent::Open(RECENT_STEP);
+        app.rebuild_running();
+        goes_to(&mut app, KeyCode::Char('3'), "e2", "folding");
+        assert!(app.recent == Recent::Folded && app.run_row().is_none(), "folded");
+        goes_to(&mut app, code, "l2", "the nearest live run");
+    }
+}
+
+#[test]
+fn opening_and_folding_things_keeps_the_run_on_show() {
+    let mut app = pane_showing("e2");
+    for key in ['3', '3', '4', 'z', 'z', '1'] {
+        _ = app.key(KeyCode::Char(key));
+        assert_eq!(app.run.as_deref(), Some("e2"), "{key}");
+        assert_eq!(app.msg, "", "{key}");
+    }
+}
+
+#[test]
+fn three_shows_a_hidden_list_with_recent_open() {
+    for recent in [Recent::Folded, Recent::Open(12)] {
+        let mut app = pane_showing("l1");
+        (app.sidebar, app.recent, app.focus) = (false, recent, Focus::Logs);
+        _ = app.key(KeyCode::Char('3'));
+        assert!(app.sidebar && app.focus == Focus::Running, "{recent:?}: the list shows");
+        assert!(app.recent != Recent::Folded, "{recent:?}: with recent open");
+    }
+}
+
+#[test]
+fn the_selection_stays_on_its_run_when_the_rows_change() {
+    let mut app = pane_showing("e2");
+    app.recent = Recent::Open(RECENT_STEP);
+    app.rebuild_running();
+    let before = app.run_row();
+    for nth in 1..=6_u64 {
+        let mut newer = app.history[0].clone();
+        *newer.at_mut("id") = json!(format!("n{nth}"));
+        *newer.at_mut("ended_at") = json!(200 + nth);
+        app.history.push(newer);
+    }
+    app.rebuild_items();
+    assert_eq!(app.run.as_deref(), Some("e2"));
+    assert_eq!(app.run_row(), before.map(|row| row + 6), "its row is still listed");
+    goes_to(&mut app, KeyCode::Up, "e1", "up goes from the run, not from its old row");
+}
+
+#[test]
+fn moving_from_a_live_run_that_ended_starts_from_its_recent_row_or_the_nearest_live_run() {
+    for (recent, code, next) in [
+        (Recent::Open(RECENT_STEP), KeyCode::Down, "e1"),
+        (Recent::Open(RECENT_STEP), KeyCode::Up, "l2"),
+        (Recent::Folded, KeyCode::Down, "l2"),
+        (Recent::Folded, KeyCode::Up, "l2"),
+    ] {
+        let mut app = pane_showing("l1");
+        app.recent = recent;
+        let ending = app.status.pointer_mut("/processes/0").unwrap();
+        *ending.at_mut("ended_at") = json!(200_i32);
+        *ending.at_mut("state") = json!("exited");
+        app.rebuild_items();
+        assert_eq!(app.run.as_deref(), Some("l1"), "{recent:?}: it stays on show");
+        goes_to(&mut app, code, next, &format!("{recent:?}, {code:?}"));
+    }
+}
+
+#[test]
+fn opening_recent_scrolls_to_it_until_the_next_move() {
+    for size in [ELEVEN_ROWS, TWO_ROWS] {
+        for (code, next) in [(KeyCode::Up, "l1"), (KeyCode::Down, "l2")] {
+            let mut app = crowded();
+            assert!(!shows(&drawn(&mut app, size), "recent"), "{size:?}: it starts out of view");
+            _ = app.key(KeyCode::Char('3'));
+            let rows = drawn(&mut app, size);
+            assert!(shows(&rows, "\u{25be} recent") && shows(&rows, "old1"), "{rows:#?}");
+            assert_eq!(app.run.as_deref(), Some("l1"), "{size:?}: opening selects nothing");
+
+            goes_to(&mut app, code, next, "the move after opening");
+            let moved = drawn(&mut app, size);
+            assert!(shows(&moved, "\u{203a}") && !shows(&moved, "old1"), "{moved:#?}");
+        }
+    }
+}
+
+#[test]
+fn choosing_a_problem_after_opening_recent_scrolls_back_to_its_run() {
+    for size in [ELEVEN_ROWS, TWO_ROWS] {
+        let mut app = crowded();
+        app.problems = json!({"items": [{
+            "path": "src/a.rs", "line": 1_i32, "kind": "error", "message": "no",
+            "sources": [{"process": "l1", "target": "api"}]
+        }]});
+        _ = app.key(KeyCode::Char('3'));
+        assert!(shows(&drawn(&mut app, size), "old1"), "{size:?}: recent is in view");
+        app.act(Act::Problem(1));
+        assert_eq!(app.msg, "", "{size:?}: the pane asked the daemon for nothing");
+        let rows = drawn(&mut app, size);
+        assert!(shows(&rows, "\u{203a} api") && !shows(&rows, "old1"), "{rows:#?}");
+    }
+}
+
+#[test]
+fn a_click_on_more_scrolls_to_the_added_runs_and_a_click_on_one_shows_it() {
+    for size in [ELEVEN_ROWS, TWO_ROWS] {
+        let mut app = crowded();
+        _ = app.key(KeyCode::Char('3'));
+        let opened = drawn(&mut app, size);
+        assert!(!shows(&opened, "old7"), "{opened:#?}");
+        click(&mut app, &opened, "\u{2193} more");
+        let rows = drawn(&mut app, size);
+        assert!(shows(&rows, "old7") && shows(&rows, "old8"), "{rows:#?}");
+        assert_eq!(app.run.as_deref(), Some("l1"), "{size:?}: showing more selects nothing");
+
+        loaded(&mut app, "e8");
+        click(&mut app, &rows, "old8");
+        assert_eq!(app.run.as_deref(), Some("e8"), "{size:?}: the row under the mouse");
+        assert_eq!(app.msg, "", "{size:?}");
+        let picked = drawn(&mut app, size);
+        assert!(shows(&picked, "\u{203a} old8"), "{picked:#?}");
+    }
+}
+
+#[test]
+fn a_click_on_the_line_of_recent_opens_and_folds_it() {
+    let mut app = pane_showing("l1");
+    let folded = drawn(&mut app, ELEVEN_ROWS);
+    click(&mut app, &folded, "\u{25b8} recent");
+    assert!(app.recent == Recent::Open(RECENT_STEP), "a click opens it");
+    let opened = drawn(&mut app, ELEVEN_ROWS);
+    click(&mut app, &opened, "\u{25be} recent");
+    assert!(app.recent == Recent::Folded, "a click folds it");
+    assert_eq!(app.run.as_deref(), Some("l1"), "neither changes the run on show");
+}
+
+#[test]
+fn s_on_an_ended_run_leaves_the_live_run_of_the_same_target_alone() {
+    for (focus, container) in [
+        (Focus::Running, ContainerTab::Logs),
+        (Focus::Logs, ContainerTab::Logs),
+        (Focus::Logs, ContainerTab::Tests),
+        (Focus::Logs, ContainerTab::Problems { from_tests: false }),
+    ] {
+        let mut app = pane_showing("e1");
+        (app.focus, app.container) = (focus, container);
+        _ = app.key(KeyCode::Char('s'));
+        assert_eq!(app.msg, "this run of api has ended");
+    }
+}

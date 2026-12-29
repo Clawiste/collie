@@ -17,6 +17,20 @@ together: restart the daemon after an upgrade.
   in a tree, and the slowest. `2` opens it and `t` switches between it and the logs; moving through
   it no longer changes the run on show or what `s` stops. `r` runs the marked tests, else the
   selected failure or row of the tree, else the whole target.
+- Offloading could delete your files on the other Mac when a folder that `[remote.paths]` maps a
+  worktree to already held some and wasn't a copy of collie's. It now refuses such a folder. It also
+  refuses a path there with a space, a quote or another character the shell there could misread
+  (see [Offloading to another Mac](docs/offloading.md)). An existing empty folder there now works,
+  and so does `sh` or `bash` as the login shell there.
+- Offloading copied files that git ignores only through `.git/info/exclude` or your global excludes
+  file, such as a `.env`, to the other Mac, and deleted what the other Mac had built in folders
+  ignored that way. Now they aren't copied, and such folders there are left alone (not yet inside
+  submodules or a worktree nested in another). Files an earlier version already copied stay there
+  until you delete them.
+- In `collie tui`, the finished runs of the repo and its worktrees are the last group of the running
+  list, "recent", instead of a History tab: one line with the last run to end, which `3` or a click
+  opens and folds. The pane remembers which. Finished runs of other projects are no longer listed.
+  Neither are the runs of a worktree that has since been deleted.
 - `watch` in `[prepare]` takes `*` for any run of characters within one path segment
   (`Projects/*/Project.swift`) and `**` for any number of directories
   (`Projects/**/Project.swift`), and adding or removing a match runs the prepare step again. `**`

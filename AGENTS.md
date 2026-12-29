@@ -113,7 +113,7 @@ or `ADMIN` for them. When it says anything else, or you can't tell, follow
 - `key` in `tui/input.rs` routes a key to an open overlay first (list, metadata, help, text input,
   prompt), then to the global keys, then down the focused block's chain from `key_focused`. A new
   block or tab joins that routing: reachable by `tab`/`shift-tab`, and by number or letter like its
-  siblings (`3-4` for the sidebar tabs, `2`, `t` and `p` for the container's tabs).
+  siblings (`3` for the recent runs, `4` for the dibs, `2`, `t` and `p` for the container's tabs).
 
 ### Ecosystems and devices
 
@@ -213,7 +213,8 @@ A behaviour change comes with a test of it that fails without the change.
 
 - Unit tests live in `#[cfg(test)] mod tests` of the file they test, helpers shared across files in
   `<area>/testkit.rs`. Logic that otherwise needs a daemon, a terminal or a device gets a pure fn
-  and a unit test (`holder_from` in `src/main.rs`).
+  and a unit test (`holder_from` in `src/main.rs`). `src/tui/recent_tests.rs` tests "recent" across
+  the pane's files, with keys, clicks and drawn rows.
 - CLI tests are `tests/cli/<topic>.rs`, declared from `tests/cli.rs` with `#[path]`. They drive the
   built binary through `Daemon` in `tests/cli/harness.rs`: each has its own state dir under
   `CARGO_TARGET_TMPDIR`, no herdr, and a lock so one runs at a time; it stops on drop.
@@ -221,8 +222,9 @@ A behaviour change comes with a test of it that fails without the change.
   printed, never from hand-written lines; `classify` through `classified` in `eco/testkit.rs`.
 - Name a test for the behaviour, as a sentence, with no `test_` prefix. Give an `assert!` a message
   that says what should hold.
-- Skip, don't fail, when an external tool is missing: return early with
-  `eprintln!("skipped: no python3")`.
+- Fail, don't skip, when an external tool is missing, and name the tool:
+  `.expect("this test needs lsof")`. CI installs what the tests need, and
+  [CONTRIBUTING.md](CONTRIBUTING.md) lists it.
 - Timing-based tests get wide margins, since a loaded machine stretches every delay. Poll for a
   condition with a deadline (`until` in the harness, 20 s); never a fixed `sleep` followed by an
   assertion.

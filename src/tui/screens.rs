@@ -1,6 +1,6 @@
 use super::sidebar::no_targets;
 use super::state::pin_error;
-use super::{Act, App, ContainerTab, Expanded, Focus, Input, Item, Meta, Prompt, TestRow};
+use super::{Act, App, ContainerTab, Expanded, Focus, Input, Item, Meta, Prompt, Recent, TestRow};
 use crate::STALE;
 use crate::daemon::{At as _, coded, now_ms};
 use crate::eco::Level;
@@ -739,13 +739,38 @@ fn the_tests_tab_without_results() {
 }
 
 #[test]
-fn the_history_tab() {
-    let mut app = shop("core1");
-    (app.tab, app.focus) = (Focus::History, Focus::History);
-    check("history", &mut app, HEIGHT);
-    let mut idle = empty();
-    (idle.tab, idle.focus) = (Focus::History, Focus::History);
-    check("history_none", &mut idle, HEIGHT);
+fn the_recent_runs() {
+    let idle = with(status(), &json!({"processes": [], "leases": [], "queue": []}));
+    let sources = [("recent", status()), ("recent_nothing_live", idle)];
+    for (name, status) in sources {
+        let mut app = shop_with("core1", &status);
+        app.history.extend([
+            run(
+                "api0",
+                "api",
+                185,
+                30,
+                &json!({"dir": "/w/shop-fix", "state": "crashed",
+                "signal": 9_i32, "branch": "feature/export"}),
+            ),
+            run(
+                "ios0",
+                "ShopApp",
+                300,
+                2,
+                &json!({"kind": "app", "state": "exited",
+                "code": 0_i32, "scope": "build-only"}),
+            ),
+            run("blog0", "site", 1, 2, &json!({"dir": "/w/blog", "state": "exited"})),
+            run("e2e0", "e2e", 4000, 2, &json!({"kind": "test", "state": "timed-out"})),
+        ]);
+        app.focus = Focus::Running;
+        app.rebuild_items();
+        check(&format!("{name}_folded"), &mut app, HEIGHT);
+        app.recent = Recent::Open(6);
+        app.rebuild_items();
+        check(&format!("{name}_open"), &mut app, HEIGHT);
+    }
 }
 
 #[test]

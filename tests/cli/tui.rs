@@ -133,22 +133,47 @@ fn a_failed_test_run_leaves_the_logs_that_the_person_chose() {
     pane.shows("esc back");
     pane.press("r3");
     let shown = || pane.terminal.lock().unwrap().screen().contents();
-    until("the history lists both failed runs", || {
-        shown().matches("test \u{2717}").count() == 2
-    });
+    let recent = || -> Vec<String> {
+        shown()
+            .lines()
+            .skip_while(|line| !line.contains("\u{25be} recent"))
+            .map(|line| line.chars().take(36).collect::<String>())
+            .filter(|line| line.contains(" test ") && line.contains(" \u{2717} 1 failed "))
+            .collect()
+    };
+    until("recent lists both failed runs", || recent().len() == 2);
     let ended = shown();
     for (keys, picked) in [("kj", 1), ("k", 0)] {
         pane.press(keys);
-        until("the history marks the picked run", || {
-            let screen = shown();
-            let row = screen.lines().filter(|line| line.contains("test \u{2717}")).nth(picked);
-            row.is_some_and(|line| line.contains("\u{203a} test"))
+        until("recent marks the picked run", || {
+            recent().get(picked).is_some_and(|line| line.contains("\u{203a} test"))
         });
     }
     let chosen = shown();
     drop(daemon);
     assert!(!ended.contains("all tests"), "the logs stay on show:\n{ended}");
-    assert!(!chosen.contains("all tests"), "a run picked from the history too:\n{chosen}");
+    assert!(!chosen.contains("all tests"), "a recent run picked too:\n{chosen}");
+}
+
+#[test]
+fn recent_shows_a_run_as_it_ends_and_stays_open_in_the_next_pane() {
+    let daemon = Daemon::new("pane-recent");
+    let mut pane = Pane::open(&daemon);
+    pane.shows("\u{25be} not running");
+    pane.press("1lint\r");
+    pane.shows("\u{2606} lint \u{25be} not running");
+    pane.press("r");
+    pane.shows("\u{25b8} recent  lint \u{2713} ");
+    pane.press("3");
+    pane.shows("\u{25be} recent");
+    pane.press("q");
+    until("the pane quit", || pane.child.try_wait().unwrap().is_some());
+
+    let next = Pane::open(&daemon);
+    next.shows("\u{25be} recent");
+    next.press("3");
+    next.shows("\u{25b8} recent  lint \u{2713} ");
+    drop(daemon);
 }
 
 #[test]
