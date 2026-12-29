@@ -14,7 +14,7 @@ cmd = "cargo clippy --all-targets -- -D warnings"
 # Bring generated project files up to date before any build, when these paths changed
 [prepare]
 cmd = "tuist generate --no-open"
-watch = ["Project.swift", "Tuist", "Package.swift", "Package.resolved"]
+watch = ["Project.swift", "Projects/*/Project.swift", "Tuist", "Package.swift", "Package.resolved"]
 
 # Named run settings: `collie run MyApp --profile german`, or a target's default
 [profiles.german]
@@ -27,6 +27,18 @@ configuration = "Release"
 [targets.MyApp]
 profile = "german"
 ```
+
+A directory in `watch` counts everything under it. `*` matches any run of characters within one path
+segment, so `Projects/*/Project.swift` covers every module, new ones included; adding or removing a
+match runs `cmd` again. It skips names that start with a dot, unless the segment does too (`.env*`).
+`collie run` warns about an entry that matches nothing, on stderr and in the run's log, and goes on.
+
+A `**` segment matches any number of directories, none included: `Projects/**/Project.swift` finds
+`Projects/Project.swift`, `Projects/Cart/Project.swift` and `Projects/Features/Cart/Project.swift`.
+It enters no directory whose name starts with a dot and follows no symlink. At the end it adds
+nothing: `Projects/**` is the same as `Projects`. Each check walks every directory below the `**`,
+build output and dependencies too, so `Projects/**/Project.swift` is cheaper than
+`**/Project.swift`.
 
 Profiles are read from the `collie.toml` in the target's own directory. iOS applies them as the
 app's launch arguments, `simctl` settings on the simulator and `xcodebuild -configuration`; a key a

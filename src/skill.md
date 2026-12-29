@@ -396,6 +396,18 @@ worktree, where nothing is generated yet, `collie run <scheme>` runs it first, t
 scheme; a failure there is code `prepare_failed` with the output's last lines. Don't generate the
 project yourself before `collie run`; `collie exec` commands skip `[prepare]`.
 
+In `watch`, `*` matches any run of characters within one path segment (`Projects/*/Project.swift`),
+but no leading dot unless the segment starts with one; adding or removing a match counts as a
+change. A `**` segment matches zero or more directories, but no dot directories or symlinks: with
+`Projects/**/Project.swift`, both `Projects/Project.swift` and `Projects/A/B/Project.swift`. It
+walks everything below it on each check, build output and dependencies too, so start it as low as
+you can: that entry is cheaper than `**/Project.swift`. To count everything in a directory, name the
+directory.
+
+An entry that matches nothing doesn't fail the run: `collie run` prints `warning: [prepare] in
+<file>: watch entry "<entry>" matches nothing` on stderr (`{"warning": …}` with `--json`) and logs
+it. Fix the entry's spelling, or ignore it for a file that doesn't exist yet.
+
 `collie run <target> -- <args>` appends args to what the run starts: for a task, to the end of
 its `cmd` line; for a binary or npm script, to its command line. Builds don't get them (except
 `cargo test`'s, see `collie skill tests`), and iOS apps refuse them (`bad_request`).

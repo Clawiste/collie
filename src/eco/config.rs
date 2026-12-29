@@ -3,12 +3,16 @@ use anyhow::Result;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 use std::collections::BTreeMap;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::panic;
+use std::path::{Component, Path, PathBuf};
+use std::thread;
 use std::time::SystemTime;
+
+const WALK_THREADS: usize = 4;
 
 /// `collie.toml`: `[targets.<name>]` overrides, `[tasks.<name>]` declared tasks, `[prepare]` and
 /// `[profiles.<name>]`.
@@ -152,7 +156,9 @@ pub(crate) fn profiles_of(dir: &Path) -> Result<BTreeMap<String, Profile>> {
 pub(crate) struct Prepare {
     pub cmd: String,
     /// Paths relative to that dir; a directory counts everything under it, so adding or removing a
-    /// file in it counts.
+    /// file in it counts. `*` matches any run of characters within one path segment, but no leading
+    /// dot. A `**` segment matches zero or more directories, skipping dot directories and symlinks;
+    /// at the end it adds nothing: `Projects/**` is `Projects`.
     #[serde(default)]
     pub watch: Vec<String>,
 }
@@ -165,9 +171,9 @@ pub(crate) fn prepare_of(dir: &Path) -> Result<Option<(PathBuf, Prepare)>> {
     Ok(config(root)?.prepare.map(|prepare| (root.to_path_buf(), prepare)))
 }
 
-/// The newest modification time among `watch` (relative to `root`), recursing into directories;
+/// The newest modification time among `paths` (relative to `root`), recursing into directories;
 /// None when none exist.
-pub(crate) fn newest_change(root: &Path, watch: &[String]) -> Option<SystemTime> {
+pub(crate) fn newest_change(root: &Path, paths: &[PathBuf]) -> Option<SystemTime> {
     fn walk(path: &Path, newest: &mut Option<SystemTime>) {
         let Ok(meta) = fs::symlink_metadata(path) else {
             return;
@@ -182,10 +188,102 @@ pub(crate) fn newest_change(root: &Path, watch: &[String]) -> Option<SystemTime>
         }
     }
     let mut newest = None;
-    for w in watch {
-        walk(&root.join(w), &mut newest);
+    for path in paths {
+        walk(&root.join(path), &mut newest);
     }
     newest
+}
+
+/// The existing paths `entry` of `watch` names, each once, relative to `root` unless `entry` is
+/// absolute.
+pub(crate) fn watch_matches(root: &Path, entry: &str) -> Vec<PathBuf> {
+    let mut found = vec![PathBuf::new()];
+    if entry.contains('*') {
+        let names = |base: &PathBuf| fs::read_dir(root.join(base)).into_iter().flatten();
+        let segments = Path::new(entry).components().filter(|part| *part != Component::CurDir);
+        let mut parts = segments.peekable();
+        let mut after_star = false;
+        while let Some(part) = parts.next() {
+            let text = part.as_os_str().to_string_lossy();
+            let pattern = &*text;
+            found = if pattern == "**" {
+                if parts.peek().is_none_or(|next| next.as_os_str() == "**") {
+                    continue;
+                }
+                let children = |base: &PathBuf| {
+                    let real_dir =
+                        || fs::symlink_metadata(root.join(base)).map(|meta| meta.is_dir());
+                    let entries =
+                        (!after_star || real_dir().unwrap_or(false)).then(|| names(base).flatten());
+                    let dirs = entries.into_iter().flatten().filter(|child| {
+                        child.file_type().is_ok_and(|kind| kind.is_dir())
+                            && !child.file_name().to_string_lossy().starts_with('.')
+                    });
+                    dirs.map(|child| base.join(child.file_name())).collect::<Vec<_>>()
+                };
+                let mut dirs = HashSet::new();
+                while !found.is_empty() {
+                    found.retain(|base| dirs.insert(base.clone()));
+                    let share = found.len().div_ceil(WALK_THREADS).max(1);
+                    found = thread::scope(|scope| {
+                        let mut walks = vec![];
+                        for bases in found.chunks(share) {
+                            walks.push(scope.spawn(move || {
+                                bases.iter().flat_map(children).collect::<Vec<_>>()
+                            }));
+                        }
+                        walks
+                            .into_iter()
+                            .flat_map(|walk| {
+                                walk.join().unwrap_or_else(|cause| panic::resume_unwind(cause))
+                            })
+                            .collect()
+                    });
+                }
+                dirs.into_iter().collect()
+            } else if pattern.contains('*') {
+                found
+                    .iter()
+                    .flat_map(|base| {
+                        names(base).flatten().map(|child| base.join(child.file_name()))
+                    })
+                    .filter(|path| {
+                        path.file_name()
+                            .is_some_and(|name| segment_matches(pattern, &name.to_string_lossy()))
+                    })
+                    .collect()
+            } else {
+                found.iter().map(|base| base.join(part)).collect()
+            };
+            after_star = pattern.contains('*');
+        }
+    } else {
+        found = vec![entry.into()];
+    }
+    found.retain(|path| fs::symlink_metadata(root.join(path)).is_ok());
+    found
+}
+
+fn segment_matches(pattern: &str, name: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let head = parts.next().unwrap_or_default();
+    let tail = parts.next_back().unwrap_or_default();
+    (pattern.starts_with('.') || !name.starts_with('.'))
+        && name
+            .strip_prefix(head)
+            .and_then(|rest| rest.strip_suffix(tail))
+            .and_then(|middle| parts.try_fold(middle, |left, part| Some(left.split_once(part)?.1)))
+            .is_some()
+}
+
+pub(crate) fn watch_warnings(root: &Path, prepare: &Prepare) -> Vec<String> {
+    let unmatched = prepare.watch.iter().filter(|entry| watch_matches(root, entry).is_empty());
+    unmatched.map(|entry| watch_warning(root, entry)).collect()
+}
+
+pub(crate) fn watch_warning(root: &Path, entry: &str) -> String {
+    let file = root.join("collie.toml");
+    format!("[prepare] in {}: watch entry \"{entry}\" matches nothing", file.display())
 }
 
 #[derive(Deserialize)]
@@ -221,7 +319,8 @@ mod tests {
     use super::*;
     use crate::daemon::Coded;
     use crate::eco::testkit::*;
-    use crate::eco::{Cargo, Ecosystem as _, Resource, detect_all};
+    use crate::eco::{Cargo, Ecosystem as _, Resource, detect_all, diagnostic};
+    use std::os::unix::fs::symlink;
 
     #[test]
     fn a_broken_collie_toml_fails_detection_with_bad_config() {
@@ -328,6 +427,164 @@ mod tests {
         );
         let unknown = err("[targets.dev]\nports = 3000\n");
         assert!(unknown.contains("ports"), "an override's typo isn't skipped: {unknown}");
+    }
+
+    #[test]
+    fn a_star_in_watch_matches_within_one_segment_and_skips_dotfiles() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp/watch-matches");
+        drop(fs::remove_dir_all(&dir));
+        for file in [
+            "Projects/Cart/Project.swift",
+            "Projects/Cart/Resources/a.png",
+            "Projects/Shop/Project.swift",
+            "Projects/Shop/Deep/Resources/b.png",
+            "Projects/.build/Project.swift",
+            "Projects/README.md",
+            "Tuist/Package.swift",
+            "Tuist/Package.resolved",
+            "Tuist/Config.swift",
+            "Tuist/.hidden",
+        ] {
+            let path = dir.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        let is = |entry: &str, want: &[&str]| {
+            let mut found = watch_matches(&dir, entry);
+            found.sort();
+            assert_eq!(found, want.iter().map(PathBuf::from).collect::<Vec<_>>(), "{entry}");
+        };
+        let manifests = ["Projects/Cart/Project.swift", "Projects/Shop/Project.swift"];
+        is("Projects/*/Project.swift", &manifests);
+        is("./Projects/*/Project.swift/", &manifests);
+        is("Projects/*/Resources", &["Projects/Cart/Resources"]);
+        is("Tuist/Package.*", &["Tuist/Package.resolved", "Tuist/Package.swift"]);
+        is(
+            "Tuist/*",
+            &[
+                "Tuist/Config.swift",
+                "Tuist/Package.resolved",
+                "Tuist/Package.swift",
+            ],
+        );
+        is("Tuist/.*", &["Tuist/.hidden"]);
+        is("Projects/.b*/Project.swift", &["Projects/.build/Project.swift"]);
+        is("*", &["Projects", "Tuist"]);
+        is("Tuist/../P*", &["Tuist/../Projects"]);
+        is("*.swift", &[]);
+        is("Missing/*", &[]);
+        is("Tuist/./Config.swift", &["Tuist/./Config.swift"]);
+        is("Tuist/Nope.swift", &[]);
+        let absolute = dir.join("Tuist/Conf*").to_string_lossy().into_owned();
+        assert_eq!(watch_matches(&dir, &absolute), [dir.join("Tuist/Config.swift")]);
+    }
+
+    #[test]
+    fn two_stars_in_watch_match_any_number_of_directories_each_match_once() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp/watch-deep-matches");
+        drop(fs::remove_dir_all(&dir));
+        for file in [
+            "Project.swift",
+            "Projects/Project.swift",
+            "Projects/Cart/Project.swift",
+            "Projects/Features/Cart/Project.swift",
+            "Projects/Features/Cart/Cart.swift",
+            "Projects/.build/Dep/Project.swift",
+            ".config/tool/Project.swift",
+        ] {
+            let path = dir.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        symlink(&dir, dir.join("Projects/Features/loop")).unwrap();
+        let is = |entry: &str, want: &[&str]| {
+            let mut found = watch_matches(&dir, entry);
+            found.sort();
+            assert_eq!(found, want.iter().map(PathBuf::from).collect::<Vec<_>>(), "{entry}");
+        };
+        let under_projects = [
+            "Projects/Cart/Project.swift",
+            "Projects/Features/Cart/Project.swift",
+            "Projects/Project.swift",
+        ];
+        let everywhere = [&["Project.swift"], &under_projects[..]].concat();
+        is("Projects/**/Project.swift", &under_projects);
+        is("**/Project.swift", &everywhere);
+        is("**/./**/Project.swift", &everywhere);
+        is("**/Projects/**/Project.swift", &under_projects);
+        is("**/Feat*/**/C*.swift", &["Projects/Features/Cart/Cart.swift"]);
+        is("Projects/**/Cart", &["Projects/Cart", "Projects/Features/Cart"]);
+        is("Projects/**/*/**/Cart.swift", &["Projects/Features/Cart/Cart.swift"]);
+        is(
+            "Projects/Features/loop/**/Cart.swift",
+            &["Projects/Features/loop/Projects/Features/Cart/Cart.swift"],
+        );
+        is(".config/**/Project.swift", &[".config/tool/Project.swift"]);
+        is("Projects/.build/**/Project.swift", &["Projects/.build/Dep/Project.swift"]);
+        is("Projects/**", &["Projects"]);
+        is(
+            "Projects/*/**/**",
+            &[
+                "Projects/Cart",
+                "Projects/Features",
+                "Projects/Project.swift",
+            ],
+        );
+        is("**", &[""]);
+        is("Projects/C**t/Project.swift", &["Projects/Cart/Project.swift"]);
+        is("Missing/**", &[]);
+        is("Missing/**/Project.swift", &[]);
+    }
+
+    #[test]
+    fn two_stars_in_watch_find_every_match_among_many_directories() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp/watch-wide-matches");
+        drop(fs::remove_dir_all(&dir));
+        let mut want = vec![];
+        for module in 0_i32..11_i32 {
+            for path in [format!("m{module}"), format!("m{module}/deep/er")] {
+                fs::create_dir_all(dir.join(&path)).unwrap();
+                fs::write(dir.join(&path).join("Project.swift"), "").unwrap();
+                want.push(PathBuf::from(path).join("Project.swift"));
+            }
+        }
+        want.sort();
+        for entry in ["**/Project.swift", "*/**/Project.swift"] {
+            let mut found = watch_matches(&dir, entry);
+            found.sort();
+            assert_eq!(found, want, "{entry}");
+        }
+    }
+
+    #[test]
+    fn a_segment_pattern_matches_its_parts_in_order_without_overlap() {
+        assert!(segment_matches("a*b*c", "a-b-c"));
+        assert!(segment_matches("a*b*c", "abc"), "`*` matches nothing too");
+        assert!(!segment_matches("a*b*c", "acb-c-"));
+        assert!(!segment_matches("ab*bc", "abc"), "the head and tail share no character");
+        assert!(!segment_matches("*a*a", "xa"));
+    }
+
+    #[test]
+    fn each_watch_entry_that_names_nothing_gives_a_warning() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp/watch-warnings");
+        drop(fs::remove_dir_all(&dir));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let watch = ["src", "s*", "Gone.swift", "Projects/*/Project.swift"];
+        let prepare = Prepare {
+            cmd: "true".into(),
+            watch: watch.map(String::from).into(),
+        };
+        let warnings = watch_warnings(&dir, &prepare);
+        let text = |entry: &str| {
+            let file = dir.join("collie.toml");
+            format!("[prepare] in {}: watch entry \"{entry}\" matches nothing", file.display())
+        };
+        assert_eq!(warnings, [text("Gone.swift"), text("Projects/*/Project.swift")]);
+        for warning in warnings {
+            let logged = format!("collie: {warning}");
+            assert_eq!(diagnostic(&logged), None, "no build problem of the project's");
+        }
     }
 
     #[test]
