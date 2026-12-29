@@ -334,6 +334,63 @@ fn a_run_stopped_on_the_remote_ends_stopped_here_without_problems() {
 }
 
 #[test]
+fn an_offloaded_run_prepares_on_the_remote_when_a_wildcards_matches_change() {
+    use std::fs::File;
+    use std::time::UNIX_EPOCH;
+
+    let (laptop, mini) = pair("prepare-away");
+    let repo = work_repo(&laptop, "proj", None);
+    let add = |module: &str| {
+        let dir = repo.join("Projects").join(module);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Project.swift"), "").unwrap();
+    };
+    add("Cart");
+    // It logs the state dir of the daemon that runs it: the forwarded env drops this machine's.
+    fs::write(
+        repo.join("collie.toml"),
+        "[prepare]\ncmd = 'echo \"$COLLIE_STATE_DIR\"'\n\
+        watch = [\"Projects/*/Project.swift\", \"Gone.swift\"]\n\
+        [tasks.hi]\ncmd = \"true\"\n",
+    )
+    .unwrap();
+    let warning = format!(
+        "[prepare] in {}: watch entry \"Gone.swift\" matches nothing",
+        repo.join("collie.toml").display()
+    );
+    let prepares_there = || {
+        let args = ["run", "--remote", "hi", "--wait"];
+        let out = laptop.cmd("t:p1", &args).current_dir(&repo).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let ended: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(ended["remote"]["id"].is_string(), "it ran on B: {ended}");
+        let err: Value = serde_json::from_slice(&out.stderr).expect("one warning on stderr");
+        assert_eq!(err["warning"], *warning, "warned here, with A's path");
+        let log = lines(&laptop, ended["id"].as_str().unwrap());
+        let count = |text: &str| log.iter().filter(|line| *line == text).count();
+        assert_eq!(count(&format!("collie: {warning}")), 1, "warned in the log here: {log:?}");
+        let there = count(&mini.0.display().to_string());
+        let begun = log.iter().filter(|line| line.starts_with("collie: prepare: ")).count();
+        assert_eq!(begun, there, "each prepare ran on B: {log:?}");
+        there
+    };
+    assert_eq!(prepares_there(), 1, "never prepared there");
+    assert_eq!(prepares_there(), 0, "nothing changed");
+    add("Shop");
+    let shop = "Projects/Shop/Project.swift";
+    File::open(repo.join(shop)).unwrap().set_modified(UNIX_EPOCH).unwrap();
+    assert_eq!(prepares_there(), 1, "a new match with an old modification time");
+    let copy = mini.0.join("mirror/proj");
+    let copied = fs::metadata(copy.join(shop)).unwrap().modified().unwrap();
+    assert_eq!(copied, UNIX_EPOCH, "B's copy of the new match is as old as A's");
+    assert_eq!(prepares_there(), 0, "nothing changed since the new match");
+    fs::remove_dir_all(repo.join("Projects/Cart")).unwrap();
+    assert_eq!(prepares_there(), 1, "a removed match");
+    assert!(!copy.join("Projects/Cart/Project.swift").exists(), "removed from B's copy too");
+    assert!(!laptop.0.join("prepared.json").exists(), "A never prepared");
+}
+
+#[test]
 fn a_worktree_removed_here_is_deleted_on_the_remote_unless_something_runs_there() {
     let (laptop, mini) = pair("cleanup");
     let (gone, busy) = (work_repo(&laptop, "gone", None), work_repo(&laptop, "busy", None));

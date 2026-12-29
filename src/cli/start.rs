@@ -1,15 +1,18 @@
 use super::print;
 use crate::daemon::{self, At as _, Coded};
+use crate::eco;
 use crate::tui::SEP;
 use crate::{Cmd, request, tui};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::env;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// `collie run` and `collie exec`, the CLI started at `started`: prints the process, or with
-/// `--wait` its verdict (`cmd_verdict`); gives the exit code.
+/// `--wait` its verdict (`cmd_verdict`); gives the exit code. A run also warns on stderr of each
+/// `[prepare]` `watch` entry that matches nothing.
 pub(crate) fn cmd_start(json: bool, cmd: &Cmd, started: Instant) -> Result<i32> {
     let env: HashMap<_, _> = env::vars().collect();
     let (method, params, wait) = match cmd {
@@ -79,6 +82,18 @@ pub(crate) fn cmd_start(json: bool, cmd: &Cmd, started: Instant) -> Result<i32> 
         | Cmd::Skill { .. } => bail!("not a command that starts a process"),
     };
     let reply = request(method, params)?;
+    if method != "exec"
+        && let Some(dir) = reply.at("dir").as_str()
+        && let Ok(Some((root, prepare))) = eco::prepare_of(Path::new(dir))
+    {
+        for warning in eco::watch_warnings(&root, &prepare) {
+            if json {
+                eprintln!("{}", json!({"warning": warning}));
+            } else {
+                eprintln!("warning: {warning}");
+            }
+        }
+    }
     wait.map_or_else(
         || {
             print(json, &reply);

@@ -2,6 +2,7 @@ use crate::harness::{Daemon, lines, work_repo};
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
@@ -71,6 +72,100 @@ fn prepare_runs_before_a_build_only_when_a_watched_path_changed() {
         "logged with the build: {}",
         String::from_utf8_lossy(&out.stdout)
     );
+}
+
+#[test]
+fn a_match_that_the_prepare_command_adds_does_not_make_prepare_due_again() {
+    let daemon = Daemon::new("prepare-adds");
+    let repo = work_repo(&daemon, "prepare-adds", None);
+    fs::write(
+        repo.join("collie.toml"),
+        "[prepare]\ncmd = \"echo gen >> generated.txt; mkdir -p App/Core; touch App/Core/a.gen\"\n\
+        watch = [\"**/a.gen\"]\n[tasks.hi]\ncmd = \"true\"\n",
+    )
+    .unwrap();
+    for run in ["a run that prepares", "a run with nothing new"] {
+        let out = daemon
+            .cmd("t:p1", &["run", "hi", "--wait"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{run}: {out:?}");
+        assert_eq!(fs::read_to_string(repo.join("generated.txt")).unwrap(), "gen\n", "{run}");
+    }
+    drop(daemon);
+}
+
+#[test]
+fn a_run_warns_once_of_each_watch_entry_that_matches_nothing() {
+    let daemon = Daemon::new("watch-warn");
+    let repo = work_repo(&daemon, "watch-warn", None);
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("collie.toml"),
+        "[prepare]\ncmd = \"echo gen >> generated.txt\"\n\
+        watch = [\"src\", \"s*\", \"Gone.swift\", \"Projects/*/Project.swift\"]\n\
+        [tasks.hi]\ncmd = \"true\"\n",
+    )
+    .unwrap();
+    let texts = ["Gone.swift", "Projects/*/Project.swift"].map(|entry| {
+        let file = repo.join("collie.toml");
+        format!("[prepare] in {}: watch entry \"{entry}\" matches nothing", file.display())
+    });
+    let start_in = |cwd: &Path, dir: &Path, args: &[&str]| {
+        let out = daemon.cmd("t:p1", args).current_dir(cwd).output().unwrap();
+        assert!(out.status.success(), "a warning doesn't fail {args:?}: {out:?}");
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(reply["dir"], *dir.to_string_lossy(), "stdout is the process alone: {reply}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        let warnings = err.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
+        warnings
+            .map(|line| line["warning"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let start = |args: &[&str]| start_in(&repo, &repo, args);
+    assert_eq!(start(&["run", "hi", "--wait"]), texts, "a run that prepares");
+    assert_eq!(start(&["run", "hi", "--wait"]), texts, "a run that has nothing to prepare");
+    let logs = daemon.cmd("t:p1", &["logs", "hi"]).current_dir(&repo).output().unwrap().stdout;
+    assert_eq!(start(&["run", "hi"]), texts, "without --wait");
+    assert_eq!(start(&["exec", "--name", "own", "--wait", "--", "true"]), [""; 0], "an exec");
+    let (web, pages) = (repo.join("web"), repo.join("web/pages"));
+    fs::create_dir_all(&pages).unwrap();
+    fs::write(web.join("package.json"), "{\"scripts\": {\"lint\": \"true\"}}").unwrap();
+    fs::write(pages.join("collie.toml"), "").unwrap();
+    assert_eq!(
+        start_in(&pages, &web, &["run", "lint"]),
+        texts,
+        "the collie.toml above the target's dir, not the one in the caller's"
+    );
+    let mut plain = Command::new(env!("CARGO_BIN_EXE_collie"));
+    _ = plain
+        .args(["run", "hi", "--wait"])
+        .current_dir(&repo)
+        .env("COLLIE_STATE_DIR", &daemon.0)
+        .env("HERDR_SOCKET_PATH", daemon.0.join("no-herdr.sock"))
+        .env("HERDR_PANE_ID", "t:p1");
+    let out = plain.output().unwrap();
+    let (nope_ok, nope) = daemon.collie_in(&repo, &["run", "nope"]);
+    let prepared = fs::read_to_string(repo.join("generated.txt")).unwrap();
+    drop(daemon);
+    let logged = String::from_utf8(logs).unwrap();
+    let records = logged.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
+    let warned: Vec<_> = records
+        .filter(|record| record["level"] == "warn")
+        .map(|record| record["line"].as_str().unwrap().to_owned())
+        .collect();
+    let want = texts.each_ref().map(|text| format!("collie: {text}"));
+    assert_eq!(warned, want, "once each in the run's log: {logged}");
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(err.lines().collect::<Vec<_>>(), texts.map(|text| format!("warning: {text}")));
+    assert!(out.status.success() && out.stdout.starts_with(b"hi: ok"), "{:?}", out.stdout);
+    assert_eq!(
+        (nope_ok, &nope["error"]["code"]),
+        (false, &"not_found".into()),
+        "a refused run prints its error alone: {nope}"
+    );
+    assert_eq!(prepared, "gen\n", "an entry that matches nothing doesn't make prepare due");
 }
 
 #[test]
