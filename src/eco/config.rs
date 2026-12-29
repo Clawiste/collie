@@ -7,8 +7,12 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io;
+use std::panic;
 use std::path::{Component, Path, PathBuf};
+use std::thread;
 use std::time::SystemTime;
+
+const WALK_THREADS: usize = 4;
 
 /// `collie.toml`: `[targets.<name>]` overrides, `[tasks.<name>]` declared tasks, `[prepare]` and
 /// `[profiles.<name>]`.
@@ -206,21 +210,35 @@ pub(crate) fn watch_matches(root: &Path, entry: &str) -> Vec<PathBuf> {
                 if parts.peek().is_none_or(|next| next.as_os_str() == "**") {
                     continue;
                 }
-                let mut dirs = HashSet::new();
-                while let Some(base) = found.pop() {
-                    if dirs.contains(&base) {
-                        continue;
-                    }
+                let children = |base: &PathBuf| {
                     let real_dir =
-                        || fs::symlink_metadata(root.join(&base)).map(|meta| meta.is_dir());
-                    if !after_star || real_dir().unwrap_or(false) {
-                        let children = names(&base).flatten().filter(|child| {
-                            child.file_type().is_ok_and(|kind| kind.is_dir())
-                                && !child.file_name().to_string_lossy().starts_with('.')
-                        });
-                        found.extend(children.map(|child| base.join(child.file_name())));
-                    }
-                    _ = dirs.insert(base);
+                        || fs::symlink_metadata(root.join(base)).map(|meta| meta.is_dir());
+                    let entries =
+                        (!after_star || real_dir().unwrap_or(false)).then(|| names(base).flatten());
+                    let dirs = entries.into_iter().flatten().filter(|child| {
+                        child.file_type().is_ok_and(|kind| kind.is_dir())
+                            && !child.file_name().to_string_lossy().starts_with('.')
+                    });
+                    dirs.map(|child| base.join(child.file_name())).collect::<Vec<_>>()
+                };
+                let mut dirs = HashSet::new();
+                while !found.is_empty() {
+                    found.retain(|base| dirs.insert(base.clone()));
+                    let share = found.len().div_ceil(WALK_THREADS).max(1);
+                    found = thread::scope(|scope| {
+                        let mut walks = vec![];
+                        for bases in found.chunks(share) {
+                            walks.push(scope.spawn(move || {
+                                bases.iter().flat_map(children).collect::<Vec<_>>()
+                            }));
+                        }
+                        walks
+                            .into_iter()
+                            .flat_map(|walk| {
+                                walk.join().unwrap_or_else(|cause| panic::resume_unwind(cause))
+                            })
+                            .collect()
+                    });
                 }
                 dirs.into_iter().collect()
             } else if pattern.contains('*') {
@@ -260,12 +278,12 @@ fn segment_matches(pattern: &str, name: &str) -> bool {
 
 pub(crate) fn watch_warnings(root: &Path, prepare: &Prepare) -> Vec<String> {
     let unmatched = prepare.watch.iter().filter(|entry| watch_matches(root, entry).is_empty());
+    unmatched.map(|entry| watch_warning(root, entry)).collect()
+}
+
+pub(crate) fn watch_warning(root: &Path, entry: &str) -> String {
     let file = root.join("collie.toml");
-    unmatched
-        .map(|entry| {
-            format!("[prepare] in {}: watch entry \"{entry}\" matches nothing", file.display())
-        })
-        .collect()
+    format!("[prepare] in {}: watch entry \"{entry}\" matches nothing", file.display())
 }
 
 #[derive(Deserialize)]
@@ -516,6 +534,26 @@ mod tests {
         is("Projects/C**t/Project.swift", &["Projects/Cart/Project.swift"]);
         is("Missing/**", &[]);
         is("Missing/**/Project.swift", &[]);
+    }
+
+    #[test]
+    fn two_stars_in_watch_find_every_match_among_many_directories() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp/watch-wide-matches");
+        drop(fs::remove_dir_all(&dir));
+        let mut want = vec![];
+        for module in 0_i32..11_i32 {
+            for path in [format!("m{module}"), format!("m{module}/deep/er")] {
+                fs::create_dir_all(dir.join(&path)).unwrap();
+                fs::write(dir.join(&path).join("Project.swift"), "").unwrap();
+                want.push(PathBuf::from(path).join("Project.swift"));
+            }
+        }
+        want.sort();
+        for entry in ["**/Project.swift", "*/**/Project.swift"] {
+            let mut found = watch_matches(&dir, entry);
+            found.sort();
+            assert_eq!(found, want, "{entry}");
+        }
     }
 
     #[test]

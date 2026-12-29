@@ -29,42 +29,53 @@ struct Prepared {
     matches: BTreeSet<String>,
 }
 
-/// The paths `watch` names, and those of them that a wildcard matched, as `prepared.json` keeps
-/// them.
-fn watched(root: &Path, watch: &[String]) -> (Vec<PathBuf>, BTreeSet<String>) {
-    let (mut paths, mut matches) = (vec![], BTreeSet::new());
+/// The paths `watch` names, those of them that a wildcard matched, as `prepared.json` keeps
+/// them, and a warning for each entry that matches nothing.
+fn watched(root: &Path, watch: &[String]) -> (Vec<PathBuf>, BTreeSet<String>, Vec<String>) {
+    let (mut paths, mut matches, mut warnings) = (vec![], BTreeSet::new(), vec![]);
     for entry in watch {
         let found = eco::watch_matches(root, entry);
         if entry.contains('*') {
             matches.extend(found.iter().map(|path| path.to_string_lossy().into_owned()));
         }
+        if found.is_empty() {
+            warnings.push(eco::watch_warning(root, entry));
+        }
         paths.extend(found);
     }
-    (paths, matches)
+    (paths, matches, warnings)
 }
 
-/// The `[prepare]` covering `dir` when it is due: it never succeeded, has no `watch`, or since it
-/// last did, a watched path changed or a wildcard's matches did.
+/// The `[prepare]` covering `dir` when it is due.
 pub(super) fn prepare_due(state: &Path, dir: &Path) -> Result<Option<(PathBuf, eco::Prepare)>> {
-    let Some((root, prep)) = eco::prepare_of(dir)? else {
-        return Ok(None);
-    };
+    Ok(eco::prepare_of(dir)?.filter(|(root, prep)| {
+        is_due(state, root, prep, || {
+            let (paths, matches, _) = watched(root, &prep.watch);
+            (paths, matches)
+        })
+    }))
+}
+
+/// Whether `root`'s `prep` never succeeded, has no `watch`, or since it last did, a watched path
+/// changed or a wildcard's matches did.
+fn is_due(
+    state: &Path,
+    root: &Path,
+    prep: &eco::Prepare,
+    now: impl FnOnce() -> (Vec<PathBuf>, BTreeSet<String>),
+) -> bool {
     let stamps: HashMap<String, Prepared> = fs::read(state.join("prepared.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
     let changed = |paths: &[PathBuf], at: u64| {
-        let newest = eco::newest_change(&root, paths);
+        let newest = eco::newest_change(root, paths);
         newest.is_some_and(|time| unix_ms(time.duration_since(UNIX_EPOCH).unwrap_or_default()) > at)
     };
-    let due = match stamps.get(&*root.to_string_lossy()) {
-        Some(last) => {
-            let (paths, matches) = watched(&root, &prep.watch);
-            prep.watch.is_empty() || last.matches != matches || changed(&paths, last.at)
-        }
-        None => true,
-    };
-    Ok(due.then_some((root, prep)))
+    stamps.get(&*root.to_string_lossy()).is_none_or(|last| {
+        let (paths, matches) = now();
+        prep.watch.is_empty() || last.matches != matches || changed(&paths, last.at)
+    })
 }
 
 /// Records that `root`'s `[prepare]` succeeded now. Taken at the end, not the start: the command
@@ -75,7 +86,7 @@ pub(super) fn prepared(state: &Path, root: &Path, watch: &[String]) {
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
-    let (_, matches) = watched(root, watch);
+    let (_, matches, _) = watched(root, watch);
     drop(stamps.insert(root.to_string_lossy().into(), Prepared { at: now_ms(), matches }));
     if let Err(err) = fs::write(&path, json!(stamps).to_string()) {
         elog!("collie: couldn't write {}: {err}", path.display());
@@ -107,19 +118,21 @@ pub(super) async fn prepare(
             },
         );
     };
-    if let Ok(Some((root, prep))) = eco::prepare_of(dir) {
-        for warning in eco::watch_warnings(&root, &prep) {
-            say(Level::Warn, format!("collie: {warning}"));
-        }
-    }
-    let (root, prep) = match prepare_due(&daemon.dir, dir) {
-        Ok(Some(due)) => due,
+    let (root, prep) = match eco::prepare_of(dir) {
+        Ok(Some(found)) => found,
         Ok(None) => return Ok(()),
         Err(x) => {
             say(Level::Error, format!("collie: {x:#}"));
             return Err(None);
         }
     };
+    let (paths, matches, warnings) = watched(&root, &prep.watch);
+    for warning in warnings {
+        say(Level::Warn, format!("collie: {warning}"));
+    }
+    if !is_due(&daemon.dir, &root, &prep, || (paths, matches)) {
+        return Ok(());
+    }
     say(Level::Info, format!("collie: prepare: {} (in {})", prep.cmd, root.display()));
     let mut cmd = Command::new("sh");
     _ = cmd.args(["-c", &prep.cmd]).current_dir(&root);

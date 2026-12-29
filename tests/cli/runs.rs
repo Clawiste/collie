@@ -75,6 +75,28 @@ fn prepare_runs_before_a_build_only_when_a_watched_path_changed() {
 }
 
 #[test]
+fn a_match_that_the_prepare_command_adds_does_not_make_prepare_due_again() {
+    let daemon = Daemon::new("prepare-adds");
+    let repo = work_repo(&daemon, "prepare-adds", None);
+    fs::write(
+        repo.join("collie.toml"),
+        "[prepare]\ncmd = \"echo gen >> generated.txt; mkdir -p App/Core; touch App/Core/a.gen\"\n\
+        watch = [\"**/a.gen\"]\n[tasks.hi]\ncmd = \"true\"\n",
+    )
+    .unwrap();
+    for run in ["a run that prepares", "a run with nothing new"] {
+        let out = daemon
+            .cmd("t:p1", &["run", "hi", "--wait"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{run}: {out:?}");
+        assert_eq!(fs::read_to_string(repo.join("generated.txt")).unwrap(), "gen\n", "{run}");
+    }
+    drop(daemon);
+}
+
+#[test]
 fn a_run_warns_once_of_each_watch_entry_that_matches_nothing() {
     let daemon = Daemon::new("watch-warn");
     let repo = work_repo(&daemon, "watch-warn", None);

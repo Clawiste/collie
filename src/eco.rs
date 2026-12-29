@@ -32,7 +32,8 @@ use config::config;
 pub(crate) use cargo::{Cargo, CargoTool, cargo_progress_env};
 pub(crate) use classify::{failed_banner, waits_for_lock};
 pub(crate) use config::{
-    Prepare, Profile, newest_change, prepare_of, profiles_of, watch_matches, watch_warnings,
+    Prepare, Profile, newest_change, prepare_of, profiles_of, watch_matches, watch_warning,
+    watch_warnings,
 };
 pub(crate) use diagnostics::diagnostic;
 #[cfg(test)]
