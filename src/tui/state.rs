@@ -1,6 +1,6 @@
 use super::fmt::{SEP, text};
 use super::sidebar::no_targets;
-use super::{App, ContainerTab, Focus, Input, Item, SECTIONS, VIEW_CAP};
+use super::{App, ContainerTab, Focus, Input, Item, Recent, RunRow, SECTIONS, VIEW_CAP};
 use crate::daemon::At as _;
 use crate::daemon::Coded;
 use crate::daemon::pick;
@@ -202,8 +202,8 @@ impl App {
                 })
                 .collect();
         }
-        self.rebuild_running();
         self.rebuild_runs();
+        self.rebuild_running();
         if self.picked().is_none() {
             self.run = None;
         }
@@ -211,8 +211,8 @@ impl App {
             let live = self
                 .running
                 .iter()
-                .find(|(section, _)| matches!(*section, "yours" | "agents"))
-                .map(|(_, proc)| proc);
+                .find(|row| matches!(row, RunRow::Run("yours" | "agents", _)))
+                .and_then(RunRow::run);
             self.sel = live.and_then(|proc| {
                 let runs = |it: &&Item| {
                     it.name == text(&proc["target"]) && it.dir == Path::new(text(&proc["dir"]))
@@ -231,8 +231,9 @@ impl App {
     }
 
     /// Every live process (`ended_at` null: an ended `collie exec` command stays in `status`),
-    /// commands included, from anywhere, grouped by `SECTIONS`.
-    fn rebuild_running(&mut self) {
+    /// commands included, from anywhere, grouped by `SECTIONS`, under headers unless all are
+    /// yours; then "recent": the ended `runs` of this repository, from any of its worktrees.
+    pub(super) fn rebuild_running(&mut self) {
         let live = self
             .status
             .at("processes")
@@ -251,17 +252,69 @@ impl App {
             })
             .collect();
         running.sort_by_key(|(section, _)| SECTIONS.iter().position(|x| x == section));
-        self.running = running;
+        let headed = running.iter().any(|(section, _)| *section != "yours");
+        let mut rows: Vec<RunRow> = vec![];
+        let mut last = "";
+        for (section, proc) in running {
+            if headed && section != last {
+                rows.push(RunRow::Section(section));
+            }
+            last = section;
+            rows.push(RunRow::Run(section, proc));
+        }
+        let recent: Vec<&Value> = self
+            .runs
+            .iter()
+            .filter(|run| {
+                let dir = Path::new(text(&run["dir"]));
+                inside(&self.root, dir) || self.place(dir, "elsewhere") == "other worktrees"
+            })
+            .collect();
+        let label = |run: &Value| {
+            let dir = Path::new(text(&run["dir"]));
+            let name = text(&run["target"]);
+            if inside(&self.root, dir) {
+                return name.to_owned();
+            }
+            let of_dir = dir.file_name().unwrap_or_default().to_string_lossy();
+            format!("{name} {}", run["branch"].as_str().unwrap_or(&of_dir))
+        };
+        // Runs that ended since don't push the picked one out of the group.
+        let kept = self
+            .run
+            .as_ref()
+            .and_then(|id| recent.iter().position(|run| text(&run["id"]) == id))
+            .map_or(0, |at| at.saturating_add(1));
+        let state = match self.recent {
+            Recent::Folded => Recent::Folded,
+            Recent::Open(count) => Recent::Open(count.max(kept)),
+        };
+        match (state, recent.first()) {
+            (_, None) => {}
+            (Recent::Folded, Some(newest)) => {
+                rows.push(RunRow::Folded((*newest).clone(), label(newest)));
+            }
+            (Recent::Open(count), Some(_)) => {
+                rows.push(RunRow::Unfolded { older: recent.len() > count });
+                rows.extend(
+                    recent
+                        .iter()
+                        .take(count)
+                        .map(|run| RunRow::RecentRun((*run).clone(), label(run))),
+                );
+            }
+        }
+        (self.recent, self.running) = (state, rows);
         if self.focus == Focus::Running
-            && self.running.is_empty()
+            && !self.has_run_rows()
             && self.status.at("processes").is_array()
         {
             self.focus_on(Focus::Logs);
         }
     }
 
-    /// Every ended run, this session's (still in `status`) or recorded (`history`): this
-    /// worktree's, the repo's other worktrees', then other projects'; newest first in each.
+    /// Every ended run, this session's (still in `status`) or recorded (`history`), from anywhere;
+    /// the last to end first.
     fn rebuild_runs(&mut self) {
         let ended: Vec<Value> = self
             .status
@@ -273,33 +326,16 @@ impl App {
             .cloned()
             .collect();
         let ids: HashSet<String> = ended.iter().map(|proc| text(&proc["id"]).to_owned()).collect();
-        let mut runs: Vec<(usize, Value)> = ended
+        let mut runs: Vec<Value> = ended
             .into_iter()
             .chain(self.history.iter().filter(|run| !ids.contains(text(&run["id"]))).cloned())
-            .map(|run| {
-                (
-                    SECTIONS
-                        .iter()
-                        .position(|section| *section == self.run_place(&run))
-                        .unwrap_or(0),
-                    run,
-                )
-            })
             .collect();
-        runs.sort_by_key(|(group, run)| {
-            (*group, Reverse(run["since"].as_u64().unwrap_or_default()))
-        });
-        self.runs = runs.into_iter().map(|(_, run)| run).collect();
+        runs.sort_by_key(|run| Reverse(run["ended_at"].as_u64().unwrap_or_default()));
+        self.runs = runs;
     }
 
-    /// A history row's section: `yours` in this worktree, else where `place` puts it.
-    pub(super) fn run_place(&self, run: &Value) -> &'static str {
-        let dir = Path::new(text(&run["dir"]));
-        self.place(dir, if inside(&self.root, dir) { "yours" } else { "elsewhere" })
-    }
-
-    /// The process picked in the running block or the history, while one is. Looked up in `status`
-    /// too, so it stays shown when it ends.
+    /// The process picked in the running block, while one is. Looked up in `status` too, so it
+    /// stays shown when it ends.
     pub(super) fn picked(&self) -> Option<&Value> {
         let id = self.run.as_ref()?;
         self.status
@@ -333,6 +369,7 @@ impl App {
     /// Picks process `id` and, given a `cursor`, loads its log from there, that record on top: the
     /// view holds only the last records. Err when the log is gone (pruned).
     pub(super) fn show_record(&mut self, id: String, cursor: Option<&str>) -> Result<()> {
+        self.recent_from = None;
         if self.proc_id.as_ref() != Some(&id) {
             self.run = Some(id);
             self.sync();
@@ -801,7 +838,7 @@ mod tests {
     }
 
     #[test]
-    fn running_targets_and_history_split_live_from_ended() {
+    fn the_running_block_lists_live_runs_then_the_ended_ones_of_this_repository() {
         let mut app = App::new(mpsc::channel().0, "/w/repo".into());
         let target = |name: &str| {
             let target = json!({
@@ -829,23 +866,49 @@ mod tests {
             make_proc("5", "web", "/w/repo", "binary", "w1:p1", Some(6)),
             make_proc("6", "check", "/w/repo", "exec", "w1:p1", Some(7)),
         ]});
-        app.history = vec![make_proc("0", "api", "/w/repo", "binary", "w1:p1", Some(1))];
+        app.history = vec![
+            make_proc("0", "api", "/w/repo", "binary", "w1:p1", Some(9)),
+            make_proc("5", "web", "/w/repo", "binary", "w1:p1", Some(6)),
+            make_proc("7", "srv", "/w/other", "binary", "w1:p1", Some(10)),
+            make_proc("8", "web", "/w/fix", "binary", "w1:p1", Some(8)),
+        ];
+        app.repos.borrow_mut().extend([
+            ("/w/repo".into(), Some("/w/repo/.git".into())),
+            ("/w/fix".into(), Some("/w/repo/.git".into())),
+            ("/w/other".into(), Some("/w/other/.git".into())),
+        ]);
+        app.recent = Recent::Open(3);
         app.rebuild_items();
-        let running: Vec<_> =
-            app.running.iter().map(|(section, run)| (*section, text(&run["id"]))).collect();
-        assert_eq!(
-            running,
-            [
-                ("yours", "1"),
-                ("yours", "4"),
-                ("agents", "3"),
-                ("other projects", "2")
-            ]
-        );
+        let rows = |pane: &App| -> Vec<String> {
+            pane.running
+                .iter()
+                .map(|row| match row {
+                    RunRow::Section(name) => format!("# {name}"),
+                    RunRow::Run(section, run) => format!("{section} {}", text(&run["id"])),
+                    RunRow::Folded(run, label) => format!("folded {} {label}", text(&run["id"])),
+                    RunRow::Unfolded { older } => format!("unfolded, older: {older}"),
+                    RunRow::RecentRun(run, label) => format!("{} {label}", text(&run["id"])),
+                })
+                .collect()
+        };
+        let live = [
+            "# yours",
+            "yours 1",
+            "yours 4",
+            "# agents",
+            "agents 3",
+            "# other projects",
+            "other projects 2",
+        ];
+        let open = ["unfolded, older: true", "0 api", "8 web fix", "6 check"];
+        assert_eq!(rows(&app), [&live[..], &open].concat(), "each id once, the last to end first");
+        app.recent = Recent::Folded;
+        app.rebuild_items();
+        assert_eq!(rows(&app), [&live[..], &["folded 0 api"]].concat());
         assert_eq!(app.items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["api", "web"]);
         assert_eq!(
             app.runs.iter().map(|run| text(&run["id"])).collect::<Vec<_>>(),
-            ["6", "5", "0"]
+            ["7", "0", "8", "6", "5"]
         );
         // A picked process that ends stays picked, found in `status`; then in `history` once a
         // rerun drops it from `status`.

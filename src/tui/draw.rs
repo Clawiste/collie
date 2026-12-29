@@ -1,5 +1,5 @@
 use super::fmt::{SEP, ago, level_style, text};
-use super::sidebar::{badge, heads, queue_note, quiet_text};
+use super::sidebar::{badge, queue_note, quiet_text};
 use super::{Act, App, ContainerTab, Focus, Input, Item, MSG_FOR, NARROW, Prompt, TestRow, WIDE};
 use crate::daemon::{At as _, now_ms, who};
 use crate::eco::{Level, Source};
@@ -45,15 +45,10 @@ impl App {
         let narrow = area.width < NARROW;
         let [main, bottom] =
             Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
-        let secs: Vec<&str> = self.running.iter().map(|(section, _)| *section).collect();
-        let running_rows = u16::try_from(if secs.is_empty() {
-            0
-        } else {
-            secs.len()
-                .saturating_add((0..secs.len()).filter(|&i| heads(&secs, i)).count())
-                .saturating_add(2)
-        })
-        .unwrap_or(u16::MAX);
+        let running_rows = match self.running.len() {
+            0 => 0,
+            rows => u16::try_from(rows.saturating_add(2)).unwrap_or(u16::MAX),
+        };
         let (running_area, tabs_area, right) = if !self.sidebar {
             (Rect::default(), Rect::default(), main)
         } else if area.width >= WIDE {
@@ -67,7 +62,6 @@ impl App {
             (running, tabs, right)
         } else {
             let tab_rows = u16::try_from(match self.tab {
-                Focus::History => self.runs.len(),
                 Focus::Dibs => self
                     .leases()
                     .saturating_add(self.status.at("queue").as_array().map_or(0, Vec::len)),
@@ -82,7 +76,7 @@ impl App {
                 Layout::vertical([Constraint::Length(band), Constraint::Min(1)]).areas(main);
             let [tabs, running] = match running_rows {
                 0 => [top, Rect::default()],
-                _ => Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)])
+                _ => Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)])
                     .areas(top),
             };
             (running, tabs, right)
@@ -113,7 +107,7 @@ impl App {
         if !self.sidebar {
             first.push((" \u{2630} ".reversed(), Some(Act::Sidebar)));
             first.push((" ".into(), None));
-            let n = self.running.len();
+            let n = self.live_runs();
             first.push((
                 if n > 0 {
                     format!(" \u{27f3} {n} running ").reversed()
@@ -533,6 +527,7 @@ impl App {
     /// `width` is the room they have.
     fn hint(&self, width: usize) -> String {
         let run = self.r_runs().map_or(String::new(), |(words, _)| format!("r {words}  "));
+        let ended = self.shown().is_some_and(|proc| !proc["ended_at"].is_null());
         match self.input {
             Some(Input::Targets { .. }) => "type to filter  enter choose  esc close".into(),
             Some(Input::Runtime) => "\u{2191}/\u{2193} move  enter pick  esc close".into(),
@@ -580,13 +575,14 @@ impl App {
             }
             _ if self.focus == Focus::Logs => {
                 let back = if self.sidebar { "esc back" } else { "z sidebar" };
-                format!("\u{2191}/\u{2193} line  enter expand  {run}s stop  {back}")
-            }
-            _ if self.focus == Focus::History => {
-                format!("\u{2191}/\u{2193} run  \u{2190}/\u{2192} section  {run}tab next")
+                let stop = if ended { "" } else { "s stop  " };
+                format!("\u{2191}/\u{2193} line  enter expand  {run}{stop}{back}")
             }
             _ if self.focus == Focus::Dibs => {
                 "\u{2191}/\u{2193} select  enter release/renew  tab next".into()
+            }
+            _ if ended => {
+                format!("\u{2191}/\u{2193} run  \u{2190}/\u{2192} section  {run}tab next")
             }
             _ => {
                 let sim = match self.sim_choice() {
@@ -744,12 +740,20 @@ mod tests {
     #[test]
     fn the_hint_line_shows_at_most_five_keys() {
         let mut app = App::new(mpsc::channel().0, "/w".into());
-        for focus in [Focus::Running, Focus::History, Focus::Dibs, Focus::Logs] {
+        for focus in [Focus::Running, Focus::Dibs, Focus::Logs] {
             app.focus = focus;
             let hint = app.hint(112);
             assert!(hint.split("  ").count() <= 5, "{hint}");
         }
-        app.container = ContainerTab::Problems { from_tests: false };
+        let run = serde_json::json!({"id": "e1", "target": "api", "dir": "/w", "ended_at": 1_i32});
+        app.runs = vec![run];
+        (app.run, app.focus) = (Some("e1".into()), Focus::Running);
+        let ended = app.hint(112);
+        assert!(ended.split("  ").count() <= 5 && ended.contains("  \u{2190}/\u{2192} section  "));
+        app.focus = Focus::Logs;
+        let logs = app.hint(112);
+        assert!(!logs.contains("s stop"), "a finished run can't be stopped: {logs}");
+        (app.focus, app.container) = (Focus::Logs, ContainerTab::Problems { from_tests: false });
         let problems = app.hint(112);
         assert!(problems.split("  ").count() <= 5 && problems.ends_with("p back"), "{problems}");
         app.container = ContainerTab::Tests;

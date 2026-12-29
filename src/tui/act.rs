@@ -1,8 +1,9 @@
 use super::fmt::text;
 use super::{
-    Act, App, Col, ContainerTab, Expanded, Focus, Input, Item, OnFailure, Prompt, save_ui,
+    Act, App, Col, ContainerTab, Expanded, Focus, Input, Item, OnFailure, Prompt, RECENT_STEP,
+    Recent, RunRow,
 };
-use crate::daemon::{At as _, Coded, state_dir, who};
+use crate::daemon::{At as _, Coded, who};
 use crate::eco::Level;
 use crate::{holder, request, send};
 use anyhow::Context as _;
@@ -16,22 +17,37 @@ impl App {
     pub(super) fn act(&mut self, act: Act) {
         let item = self.current();
         match (act, item) {
-            (Act::Past(i), _) => {
-                let Some(id) = self.runs.get(i).map(|run| text(&run["id"]).to_owned()) else {
-                    return;
-                };
-                (self.focus, self.tab) = (Focus::History, Focus::History);
-                self.run = Some(id);
+            (Act::Show(id), _) => {
+                (self.focus, self.run) = (Focus::Running, Some(id));
                 self.sync_picked();
             }
-            (Act::Live(i), _) => {
-                let Some(id) = self.running.get(i).map(|(_, proc)| text(&proc["id"]).to_owned())
-                else {
+            (Act::Recent, _) => {
+                let listed = |row| matches!(row, &RunRow::Folded(..) | &RunRow::Unfolded { .. });
+                if !self.running.iter().any(listed) {
+                    self.msg = "no finished runs in this repository".into();
                     return;
+                }
+                self.recent = match self.recent {
+                    Recent::Open(_) if self.sidebar => Recent::Folded,
+                    Recent::Open(count) => Recent::Open(count),
+                    Recent::Folded => Recent::Open(RECENT_STEP),
                 };
-                self.focus = Focus::Running;
-                self.run = Some(id);
-                self.sync_picked();
+                self.recent_from = None;
+                if self.recent != Recent::Folded {
+                    (self.sidebar, self.focus) = (true, Focus::Running);
+                    self.recent_from = Some(0);
+                }
+                self.rebuild_running();
+                if let Err(err) = self.save_ui() {
+                    self.msg = format!("couldn't save whether the recent runs show: {err}");
+                }
+            }
+            (Act::Older, _) => {
+                if let Recent::Open(count) = &mut self.recent {
+                    self.recent_from = Some(count.saturating_add(1));
+                    *count = count.saturating_add(RECENT_STEP);
+                }
+                self.rebuild_running();
             }
             (Act::Tab(tab), _) => {
                 if !self.sidebar {
@@ -44,7 +60,7 @@ impl App {
                 if !self.sidebar {
                     self.focus_on(Focus::Logs);
                 }
-                if let Err(err) = save_ui(&state_dir().join("tui.json"), &self.meta, self.sidebar) {
+                if let Err(err) = self.save_ui() {
                     self.msg = format!("couldn't save the sidebar choice: {err}");
                 }
             }
@@ -98,10 +114,11 @@ impl App {
         }
     }
 
-    /// `sync` after the user picked a process in the running block, the history or the target list:
-    /// another one's tests start with nothing selected, and one that `opens_tests` opens them, or
-    /// its logs when the person chose those.
+    /// `sync` after the user picked a process in the running block or the target list: another
+    /// one's tests start with nothing selected, and one that `opens_tests` opens them, or its logs
+    /// when the person chose those.
     fn sync_picked(&mut self) {
+        self.recent_from = None;
         let before = self.proc_id.clone();
         self.sync();
         if self.proc_id != before {
@@ -158,7 +175,8 @@ impl App {
                 }
             }
             Act::Failure(id, _) if self.proc_id.as_ref() != Some(&id) => {
-                self.msg = "it failed in another run: open that one from the history (3)".into();
+                self.msg =
+                    "it failed in another run: open that one from the recent runs (3)".into();
             }
             Act::Failure(id, cursor) => {
                 if let Err(err) = self.show_record(id, cursor.as_deref()) {
@@ -190,8 +208,9 @@ impl App {
             | Act::Slim(_)
             | Act::Meta(_)
             | Act::Cursor(_)
-            | Act::Past(_)
-            | Act::Live(_)
+            | Act::Show(_)
+            | Act::Recent
+            | Act::Older
             | Act::Tab(_)
             | Act::Sidebar
             | Act::Problem(_)
@@ -255,8 +274,9 @@ impl App {
             | Act::Slim(_)
             | Act::Meta(_)
             | Act::Cursor(_)
-            | Act::Past(_)
-            | Act::Live(_)
+            | Act::Show(_)
+            | Act::Recent
+            | Act::Older
             | Act::Tab(_)
             | Act::Sidebar
             | Act::Test(_)
@@ -356,10 +376,10 @@ impl App {
         self.msg = format!("started {name}{what}");
     }
 
-    /// `act`'s `Stop` of `it`, unless the run picked is one that ended.
+    /// `act`'s `Stop` of `it`, unless the run on show is one that ended.
     fn stop_target(&mut self, it: &Item) {
         // `stop` goes by name, so it would hit the target's live run instead.
-        if self.picked().is_some_and(|proc| !proc["ended_at"].is_null()) {
+        if self.shown().is_some_and(|proc| !proc["ended_at"].is_null()) {
             self.msg = format!("this run of {} has ended", it.name);
             return;
         }
@@ -450,8 +470,9 @@ impl App {
             | Act::Slim(_)
             | Act::Meta(_)
             | Act::Cursor(_)
-            | Act::Past(_)
-            | Act::Live(_)
+            | Act::Show(_)
+            | Act::Recent
+            | Act::Older
             | Act::Tab(_)
             | Act::Sidebar
             | Act::Test(_)
@@ -538,7 +559,7 @@ impl App {
                 {
                     _ = self.meta.shown.insert(col);
                 }
-                if let Err(err) = save_ui(&state_dir().join("tui.json"), &self.meta, self.sidebar) {
+                if let Err(err) = self.save_ui() {
                     self.msg = format!("couldn't save the metadata choice: {err}");
                 }
             }
@@ -555,8 +576,9 @@ impl App {
             | Act::Cancel
             | Act::Toggle(_)
             | Act::Cursor(_)
-            | Act::Past(_)
-            | Act::Live(_)
+            | Act::Show(_)
+            | Act::Recent
+            | Act::Older
             | Act::Tab(_)
             | Act::Sidebar
             | Act::Test(_)
@@ -764,6 +786,7 @@ mod tests {
             "id": "t1", "target": "app-tests", "dir": "/w", "kind": "test", "state": "exited",
             "since": 0_i32, "ended_at": 1_i32, "tests": {"failed": 4_i32}
         })];
+        app.rebuild_running();
         app.problems = json!({"items": [{
             "path": "a.swift", "kind": "error", "line": 3_i32, "message": "m",
             "sources": [{"process": "t1", "target": "app-tests"}]
@@ -775,11 +798,12 @@ mod tests {
         assert!(open(&app), "another process, no failed run: open");
         // t1 already loaded, as the preview leaves it, so no pick below asks a daemon for its log.
         (app.run, app.proc_id) = (Some("t1".into()), Some("t1".into()));
-        (app.report_data, app.tab) = (Some(("t1".into(), json!({}).into())), Focus::History);
+        app.report_data = Some(("t1".into(), json!({}).into()));
+        app.act(Act::Recent);
         app.act(Act::Problem(1));
         assert!(open(&app), "the preview stays");
         _ = app.key(KeyCode::Tab);
-        assert!(app.focus == Focus::History, "tab: the history, t1 still picked");
+        assert!(app.focus == Focus::Running, "tab: the recent runs, t1 still picked");
         assert!(open(&app), "the same run: still open");
     }
 

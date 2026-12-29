@@ -364,7 +364,7 @@ MyApp DEV: launched on iPhone 17 · 1m
 - Lines that report a failed test (e.g. `test x ... FAILED` from cargo, `not ok` from node:test,
   `FAILED` from pytest, `--- FAIL:` from go test) are `error` records:
   `collie logs --level error <name>` lists the failures.
-- The Collie pane lists a live `exec` run under "running" and an ended one in its history, not
+- The Collie pane lists a live `exec` run under "running" and an ended one under "recent", not
   with the targets. It can stop one but not rerun it. Rerun it with `collie exec`.
 
 A repo can declare its usual commands as tasks in `collie.toml`, at or above where you run collie:

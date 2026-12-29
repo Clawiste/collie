@@ -2,8 +2,8 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌ history  dibs ───────────────────┐Project.swift found, run `tuist generate` ▾                                         "
-"│ no ended runs                    │┌ ▏ 0 of 0 ────────────────────────────────────────────────┐                        "
+"┌ dibs ────────────────────────────┐Project.swift found, run `tuist generate` ▾                                         "
+"│ no dibs                          │┌ ▏ 0 of 0 ────────────────────────────────────────────────┐                        "
 "│                                  ││ Project.swift found, run `tuist generate`                │───────────────── logs ┐"
 "│                                  │└──────────────────────────────────────────────────────────┘build  out  err    meta│"
 "│                                  ││                                                                                  │"

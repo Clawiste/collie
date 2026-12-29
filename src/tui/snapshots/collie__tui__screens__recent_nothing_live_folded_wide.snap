@@ -2,9 +2,9 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌ history  dibs ───────────────────┐no targets found in /w/shop ▾                                                       "
-"│ no ended runs                    │                                                                                    "
-"│                                  │┌ logs  problems ──────────────────────────────────────────────────────────── logs ┐"
+"┌ dibs ────────────────────────────┐☆ Core ▾ [failed(65)] (build only)  t1:p1  took 3m                                  "
+"│⇄ macmini: 1 of 2 slots free      │ ▶ build (r)   ⚑ mark (m)                                                           "
+"│                                  │┌ logs  problems ✗1 ⚠2 (+2) ───────────────────────────────────────────────── Core ┐"
 "│                                  ││filter   search    level all  err  warn  info  source all  build  out  err    meta│"
 "│                                  ││                                                                                  │"
 "│                                  ││                                                                                  │"
@@ -31,8 +31,8 @@ expression: terminal.backend()
 "│                                  ││                                                                                  │"
 "│                                  ││                                                                                  │"
 "│                                  ││                                                                                  │"
-"│                                  ││                                                                                  │"
-"│                                  ││                                                                                  │"
-"│                                  ││                                                                                  │"
+"└──────────────────────────────────┘│                                                                                  │"
+"┌running 0─────────────────────────┐│                                                                                  │"
+"│ ▸ recent  fmt ✓ 9m               ││                                                                                  │"
 "└──────────────────────────────────┘└──────────────────────────────────────────────────────────────────────────────────┘"
-"↑/↓ run  ←/→ section  r run  tab next                                                                             ? keys"
+"↑/↓ line  enter expand  r build  esc back                                                                         ? keys"

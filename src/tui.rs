@@ -37,6 +37,8 @@ mod log_view;
 mod picker;
 mod problems;
 #[cfg(test)]
+mod recent_tests;
+#[cfg(test)]
 mod screens;
 mod sidebar;
 mod state;
@@ -63,12 +65,11 @@ const NARROW: u16 = 70;
 /// `elsewhere` for the last two; `place` splits it.
 const SECTIONS: [&str; 4] = ["yours", "agents", "other worktrees", "other projects"];
 
-/// The sidebar's tabs, in strip order (keys `3` and `4`), with a label and a short one for a narrow
-/// strip.
-const TABS: [(Focus, &str, &str); 2] = [
-    (Focus::History, "history", "hist"),
-    (Focus::Dibs, "dibs", "dibs"),
-];
+/// How many finished runs "recent" shows once opened, and how many more each time.
+const RECENT_STEP: usize = 6;
+
+/// The sidebar's tabs, in strip order (key `4`), with a label and a short one for a narrow strip.
+const TABS: [(Focus, &str, &str); 1] = [(Focus::Dibs, "dibs", "dibs")];
 
 /// A target detected in this worktree; or, as `current` gives it, a picked process.
 #[derive(Clone, PartialEq)]
@@ -105,9 +106,42 @@ enum Input {
 #[derive(Clone, Copy, PartialEq)]
 enum Focus {
     Running,
-    History,
     Dibs,
     Logs,
+}
+
+/// The running block's last group, the finished runs of this repository; `tui.json` keeps whether
+/// it is open.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Recent {
+    Folded,
+    /// At most this many of them show.
+    Open(usize),
+}
+
+/// A row of the running block: see `rebuild_running`. A finished run comes with its label: its
+/// name, then its branch (else its dir) when it ran in another worktree.
+enum RunRow {
+    Section(&'static str),
+    /// A live process and its section.
+    Run(&'static str, Value),
+    /// "recent" folded, with the run that ended last.
+    Folded(Value, String),
+    /// "recent" open; `older`: there are more runs than it shows.
+    Unfolded {
+        older: bool,
+    },
+    RecentRun(Value, String),
+}
+
+impl RunRow {
+    /// The run that selecting this row shows; None for a row that can't be selected.
+    const fn run(&self) -> Option<&Value> {
+        match self {
+            Self::Run(_, run) | Self::RecentRun(run, _) => Some(run),
+            Self::Section(_) | Self::Folded(..) | Self::Unfolded { .. } => None,
+        }
+    }
 }
 
 /// The container's tab: the shown process's logs, this worktree's problems, or the test results of
@@ -246,10 +280,11 @@ enum Act {
     Meta(usize),
     /// Focus the logs with the cursor on this row, counted from the bottom.
     Cursor(usize),
-    /// Show row `i` of the history.
-    Past(usize),
-    /// Show row `i` of the running block.
-    Live(usize),
+    /// Show this run of the running block, by its id.
+    Show(String),
+    /// Open or fold "recent"; open it, showing the sidebar, when that is hidden.
+    Recent,
+    Older,
     /// Open this tab, showing the sidebar.
     Tab(Focus),
     /// Hide or show the sidebar.
@@ -359,6 +394,12 @@ struct App {
     meta: Meta,
     /// Whether the sidebar (running block and tabs) shows; kept in `tui.json`.
     sidebar: bool,
+    recent: Recent,
+    /// The running block's first row in view, counted from the line of an open "recent", from
+    /// opening it or showing more of it until the next move; None follows the selection.
+    recent_from: Option<usize>,
+    /// `tui.json`; None until `run` loads it, so a test never writes the person's.
+    ui_file: Option<PathBuf>,
     /// The open tab: one of `TABS`.
     tab: Focus,
     /// Seconds east of UTC, for log timestamps.
@@ -370,12 +411,12 @@ struct App {
     cursor: usize,
     /// Ended runs from `history`, oldest first; fetched on (re)connect.
     history: Vec<Value>,
-    /// The history tab's rows: see `rebuild_runs`.
+    /// Every ended run, the last to end first: see `rebuild_runs`.
     runs: Vec<Value>,
-    /// The running block's rows, with their section: see `rebuild_running`.
-    running: Vec<(&'static str, Value)>,
-    /// The id of the process picked in the running block or the history; its log shows instead of
-    /// the selected target's latest.
+    /// The running block's rows: see `rebuild_running`.
+    running: Vec<RunRow>,
+    /// The id of the process picked in the running block; its log shows instead of the selected
+    /// target's latest.
     run: Option<String>,
     /// Each local test target's results (`tests`' target form, null for none), by name, with the
     /// newest ended run they were fetched after.
@@ -510,7 +551,9 @@ pub(crate) fn run() -> Result<()> {
         }
     }));
     let mut app = App::new(app_tx, real_root);
-    (app.meta, app.sidebar) = load_ui(&state_dir().join("tui.json"));
+    let ui_file = state_dir().join("tui.json");
+    (app.meta, app.sidebar, app.recent) = load_ui(&ui_file);
+    app.ui_file = Some(ui_file);
     if !app.sidebar {
         app.focus = Focus::Logs;
     }
@@ -611,8 +654,9 @@ fn poll_targets(tx: &mpsc::Sender<Value>) {
     }
 }
 
-/// `tui.json` in `path`: the metadata columns and whether the sidebar shows (default: shown).
-fn load_ui(path: &Path) -> (Meta, bool) {
+/// `tui.json` in `path`: the metadata columns, whether the sidebar shows (default: shown) and
+/// "recent" (default: folded).
+fn load_ui(path: &Path) -> (Meta, bool, Recent) {
     let saved = fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -620,16 +664,27 @@ fn load_ui(path: &Path) -> (Meta, bool) {
     (
         serde_json::from_value(saved.at("meta").clone()).unwrap_or_default(),
         saved.at("sidebar").as_bool().unwrap_or(true),
+        if saved.at("recent") == true {
+            Recent::Open(RECENT_STEP)
+        } else {
+            Recent::Folded
+        },
     )
 }
 
-/// Writes the whole file, so every save passes both keys.
-fn save_ui(path: &Path, meta: &Meta, sidebar: bool) -> io::Result<()> {
-    fs::create_dir_all(path.parent().unwrap_or_else(|| Path::new(".")))?;
-    fs::write(path, json!({"meta": meta, "sidebar": sidebar}).to_string())
-}
-
 impl App {
+    fn save_ui(&self) -> io::Result<()> {
+        let Some(path) = &self.ui_file else {
+            return Ok(());
+        };
+        fs::create_dir_all(path.parent().unwrap_or_else(|| Path::new(".")))?;
+        let recent = matches!(self.recent, Recent::Open(_));
+        fs::write(
+            path,
+            json!({"meta": self.meta, "sidebar": self.sidebar, "recent": recent}).to_string(),
+        )
+    }
+
     fn new(tx: mpsc::Sender<Value>, root: PathBuf) -> Self {
         Self {
             tx,
@@ -670,7 +725,10 @@ impl App {
             dibs_sel: 0,
             meta: Meta::default(),
             sidebar: true,
-            tab: Focus::History,
+            recent: Recent::Folded,
+            recent_from: None,
+            ui_file: None,
+            tab: Focus::Dibs,
             utc_offset: utc_offset(),
             pid: None,
             focus: Focus::Running,
@@ -703,30 +761,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tui_json_keeps_meta_and_sidebar() {
+    fn tui_json_keeps_meta_sidebar_and_recent() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp/tui/tui.json");
         drop(fs::remove_dir_all(path.parent().unwrap()));
-        assert!(load_ui(&path).1, "shown without a file");
-        let mut with_pid = Meta::default();
-        _ = with_pid.shown.insert(Col::Pid);
-        save_ui(&path, &with_pid, false).unwrap();
+        let (_, shown, folded) = load_ui(&path);
+        assert!(shown && folded == Recent::Folded, "without a file");
+        let mut app = App::new(mpsc::channel().0, "/w".into());
+        app.ui_file = Some(path.clone());
+        _ = app.meta.shown.insert(Col::Pid);
+        (app.sidebar, app.recent) = (false, Recent::Open(12));
+        app.save_ui().unwrap();
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
-            r#"{"meta":["time","level","source","pid"],"sidebar":false}"#
+            r#"{"meta":["time","level","source","pid"],"recent":true,"sidebar":false}"#
         );
-        let (mut meta, sidebar) = load_ui(&path);
-        assert!(meta.shown.contains(&Col::Pid) && !sidebar);
-        _ = meta.shown.remove(&Col::Time);
-        save_ui(&path, &meta, sidebar).unwrap();
-        let (resaved_meta, resaved_sidebar) = load_ui(&path);
+        (app.meta, app.sidebar, app.recent) = load_ui(&path);
+        assert!(app.meta.shown.contains(&Col::Pid) && !app.sidebar);
+        assert_eq!(app.recent, Recent::Open(RECENT_STEP), "open, not how far");
+        app.act(Act::Meta(0));
+        let (resaved_meta, resaved_sidebar, resaved_recent) = load_ui(&path);
         assert_eq!(
-            (resaved_meta.shown, resaved_sidebar),
-            ([Col::Level, Col::Source, Col::Pid].into(), false),
-            "a meta save keeps the sidebar"
+            (resaved_meta.shown, resaved_sidebar, resaved_recent),
+            ([Col::Level, Col::Source, Col::Pid].into(), false, Recent::Open(RECENT_STEP)),
+            "a meta save keeps the others"
         );
         // A file from before the sidebar holds only `meta`.
         fs::write(&path, r#"{"meta":["pid"]}"#).unwrap();
-        let (old_meta, old_sidebar) = load_ui(&path);
+        let (old_meta, old_sidebar, _) = load_ui(&path);
         assert!(old_meta.shown == [Col::Pid].into() && old_sidebar);
         fs::write(&path, r#"{"meta":{"pid":true}}"#).unwrap();
         assert_eq!(
