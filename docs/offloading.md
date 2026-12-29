@@ -21,7 +21,9 @@ socket = "/Users/you/.local/state/collie/collie.sock"  # the mini daemon's socke
 
 The mirror dir on the mini must be collie's alone: never your own checkouts there. collie syncs with
 `--delete` and deletes copies of worktrees you remove, so it marks each copy it makes
-(`.collie-copy`) and refuses to sync over or delete a git checkout or a dir it didn't make.
+(`.collie-copy`) and refuses to sync over or delete a git checkout or a dir it didn't make. A copy's
+whole path on the mini may hold only letters, digits and `/ . _ - + @ % , = :`, so no spaces: a
+worktree whose path there has anything else isn't synced.
 
 `collie status --json` shows the mini's slots as `builds.remote` (`cap`, 1 while the mini is short
 of CPU or memory, `running`, `queued`, `version`, and `error` when it takes no work: unreachable, or
@@ -60,13 +62,19 @@ offload = true
   since it runs with `BatchMode`. Tailscale SSH may not forward Unix sockets; plain sshd over
   Tailscale does. Keep the socket paths under 104 bytes.
 - rsync: macOS's own (openrsync) does. The copy gets what git tracks and what it doesn't ignore,
-  never `.git`; what the tree ignores stays untouched on the mini (its `target/`, generated
-  projects), so its builds stay incremental.
+  never `.git`; what git ignores stays untouched on the mini (its `target/`, generated projects), so
+  its builds stay incremental. That covers all of git's lists: `.gitignore` files,
+  `.git/info/exclude` and your global excludes file. Not covered: ignored files inside a submodule
+  or a worktree nested in this one, which are still copied unless a `.gitignore` there names them.
+  A file that matches an ignore pattern stays on the mini after you delete it here, even if git
+  tracked it. If git can't list what it ignores, nothing is copied and the run stays on the laptop
+  (with `--remote` it fails).
 - For Xcode tests: the Xcode a project's `.xcode-version` names, and the simulator runtimes and
   device types its tests pin (snapshot suites). A run the mini can't do (a missing runtime) falls
   back to the laptop.
 - Files git ignores but the build needs (`.env`, `Secrets.xcconfig`) aren't synced: put them on the
-  mini once.
+  mini once. Before 0.3.0 those ignored only through `.git/info/exclude` or the global excludes file
+  were: such copies stay on the mini until you delete them.
 
 Not synced either: `.git`. Builds that read git themselves (a Cargo `build.rs` calling `git`, an
 Xcode run script running `git describe`) see no repo on the mini: give them `offload = false`.

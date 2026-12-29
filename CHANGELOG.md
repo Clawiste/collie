@@ -13,6 +13,16 @@ together: restart the daemon after an upgrade.
 - In `collie tui`, `r` in a test report reruns the whole target, or its marked tests, until you
   select a failure with `j`/`k` or `tab`. `tab` no longer changes which run shows. The pane starts on
   this worktree's first live run, else the first pinned target, else the first target.
+- Offloading could delete your files on the other Mac when a folder that `[remote.paths]` maps a
+  worktree to already held some and wasn't a copy of collie's. It now refuses such a folder. It also
+  refuses a path there with a space, a quote or another character the shell there could misread
+  (see [Offloading to another Mac](docs/offloading.md)). An existing empty folder there now works,
+  and so does `sh` or `bash` as the login shell there.
+- Offloading copied files that git ignores only through `.git/info/exclude` or your global excludes
+  file, such as a `.env`, to the other Mac, and deleted what the other Mac had built in folders
+  ignored that way. Now they aren't copied, and such folders there are left alone (not yet inside
+  submodules or a worktree nested in another). Files an earlier version already copied stay there
+  until you delete them.
 
 ## 0.2.0 — 2026-12-26
 
