@@ -2,7 +2,7 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌ history  dibs 4 ─────────────────┐☆ api ▾ [running :3001]  t1:p1  up 12m                                              "
+"┌ dibs 4 ──────────────────────────┐☆ api ▾ [running :3001]  t1:p1  up 12m                                              "
 "│postgres :54320 t1:p1 20m         │ ⟳ restart (r)   ■ stop (s)   ↗ open (o)   ⚑ mark (m)                               "
 "│collie-1 t1:p2 (claude) 2m        │┌ logs  problems ✗1 ⚠2 (+2) ────────────────────────────────────────────────── api ┐"
 "│  iPhone 17 · iOS 26.1            ││filter   search    level all  err  warn  info  source all  build  out  err    meta│"
@@ -11,7 +11,6 @@ expression: terminal.backend()
 "│… claude:s1 waits for a build slot││                                                                                  │"
 "│… t2:p1 (codex) waits for :3001   ││                                                                                  │"
 "│⇄ macmini: 1 of 2 slots free      ││                                                                                  │"
-"│                                  ││                                                                                  │"
 "│                                  ││                                                                                  │"
 "│                                  ││                                                                                  │"
 "│                                  ││                                                                                  │"
@@ -34,5 +33,6 @@ expression: terminal.backend()
 "│  web [running :5173] t2:p1 (codex││                                                                                  │"
 "│other projects                    ││                                                                                  │"
 "│  site-tests [queued] claude:s1 · ││                                                                                  │"
+"│ ▸ recent  fmt ✓ 9m               ││                                                                                  │"
 "└──────────────────────────────────┘└──────────────────────────────────────────────────────────────────────────────────┘"
 "dibs 8:  x release   n renew 2h   esc cancel                                                                            "
