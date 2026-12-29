@@ -34,6 +34,7 @@
     "fileless",
     "fstat",
     "getpid",
+    "gitdir",
     "herdr",
     "hinnant",
     "idents",
@@ -154,6 +155,7 @@
     "xcworkspace",
     "xcworkspacedata",
     "xfail",
-    "xrsimulator"
+    "xrsimulator",
+    "zdotdir"
   ]
 }
