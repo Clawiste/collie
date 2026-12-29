@@ -2,8 +2,8 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌ tests ✗2  history  dibs 4 ───────────────────────────────┐"
-"│› one-tests ✗ 101 1s ago · 1m                             │"
+"┌ history  dibs 4 ─────────────────────────────────────────┐"
+"│› one-tests ✗ 101 5m ago · 1m                             │"
 "│  fmt ✓ 9m ago · 0s                                       │"
 "│  shop-tests ✗ 101 35m ago · 2m (only)                    │"
 "│  Core ✗ 65 3h0m ago · 3m (build only)                    │"
@@ -11,7 +11,7 @@ expression: terminal.backend()
 "└──────────────────────────────────────────────────────────┘"
 "one-tests ▾ [failed(101)]  t1:p1  took 1m  /w/shop          "
 " ▶   ⚑                                                      "
-"┌ logs  report  problems ✗1 ⚠2 (+2) ───── one-tests report ┐"
+"┌ logs  problems ✗1 ⚠2 (+2)  tests ───────────── one-tests ┐"
 "│no test results: see the logs (t)                         │"
 "│                                                          │"
 "│                                                          │"
@@ -35,4 +35,4 @@ expression: terminal.backend()
 "│                                                          │"
 "│                                                          │"
 "└──────────────────────────────────────────────────────────┘"
-"↑/↓ failure  enter open in logs  r run  t logs  s st  ? keys"
+"r run  t logs                                         ? keys"

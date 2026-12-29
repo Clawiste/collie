@@ -10,9 +10,13 @@ together: restart the daemon after an upgrade.
 - In `collie tui`, a searchable list behind the target's name in the header replaces the Targets tab:
   `1` or a click opens it, pinned targets first, each with its latest result. A click on a star, or
   `P`, pins a target.
-- In `collie tui`, `r` in a test report reruns the whole target, or its marked tests, until you
-  select a failure with `j`/`k` or `tab`. `tab` no longer changes which run shows. The pane starts on
-  this worktree's first live run, else the first pinned target, else the first target.
+- In `collie tui`, `tab` no longer changes which run shows. The pane starts on this worktree's first
+  live run, else the first pinned target, else the first target.
+- In `collie tui`, test results are a tab beside the logs, for the target on show, instead of a tab
+  of the sidebar and a separate report: the counts, the failed tests with their message, every test
+  in a tree, and the slowest. `2` opens it and `t` switches between it and the logs; moving through
+  it no longer changes the run on show or what `s` stops. `r` runs the marked tests, else the
+  selected failure or row of the tree, else the whole target.
 
 ## 0.2.0 — 2026-12-26
 

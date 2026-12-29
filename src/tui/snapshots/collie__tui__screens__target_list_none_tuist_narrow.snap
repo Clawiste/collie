@@ -2,7 +2,7 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌ tests  history  dibs ────────────────────────────────────┐"
+"┌ history  dibs ───────────────────────────────────────────┐"
 "│ no ended runs                                            │"
 "│                                                          │"
 "│                                                          │"

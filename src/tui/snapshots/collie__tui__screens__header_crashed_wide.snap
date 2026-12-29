@@ -2,7 +2,7 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌ tests ✗2  history  dibs 4 ───────┐one ▾ [crashed(101)]  t1:p1  took 4m  /w/shop                                       "
+"┌ history  dibs 4 ─────────────────┐one ▾ [crashed(101)]  t1:p1  took 4m  /w/shop                                       "
 "│› one ✗ 101 5m ago · 4m           │ ▶ run (r)   ⚑ mark (m)                                                             "
 "│  fmt ✓ 9m ago · 0s               │┌ logs  problems ✗1 ⚠2 (+2) ────────────────────────────────────────────────── one ┐"
 "│  shop-tests ✗ 101 35m ago · 2m (o││filter   search    level all  err  warn  info  source all  build  out  err    meta│"

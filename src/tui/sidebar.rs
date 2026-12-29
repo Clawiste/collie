@@ -1,9 +1,8 @@
 use super::draw::{chip, fit_tabs, progress_text};
-use super::fmt::{SEP, ago, level_style, text};
+use super::fmt::{SEP, ago, text};
 use super::state::inside;
 use super::{Act, App, Focus, TABS};
 use crate::daemon::{At as _, now_ms, quiet, who};
-use crate::eco::Level;
 use ratatui_core::layout::Rect;
 use ratatui_core::style::{Style, Stylize as _};
 use ratatui_core::terminal::Frame;
@@ -122,26 +121,15 @@ impl App {
             width: area.width.saturating_sub(2),
             ..area
         };
-        let failed = self
-            .results
-            .values()
-            .flat_map(|(_, results)| results["tests"].as_array().into_iter().flatten())
-            .filter(|test| test["status"] == "failed")
-            .count();
         let chips_for = |counts: bool, short: bool| -> Vec<(Span<'static>, Option<Act>)> {
             let n = |tab| match tab {
-                Focus::Dibs if self.leases() > 0 => (format!(" {}", self.leases()), Style::new()),
-                Focus::Tests if failed > 0 => {
-                    (format!(" \u{2717}{failed}"), level_style(Level::Error))
-                }
-                Focus::Dibs | Focus::Tests | Focus::Running | Focus::History | Focus::Logs => {
-                    (String::new(), Style::new())
-                }
+                Focus::Dibs if self.leases() > 0 => format!(" {}", self.leases()),
+                Focus::Dibs | Focus::Running | Focus::History | Focus::Logs => String::new(),
             };
             TABS.iter()
                 .map(|&(tab, label, short_label)| {
-                    let (count, style) = n(tab);
-                    let (span, act) = chip(
+                    let count = n(tab);
+                    chip(
                         &format!(
                             "{}{}",
                             if short { short_label } else { label },
@@ -149,8 +137,7 @@ impl App {
                         ),
                         tab == self.tab,
                         Act::Tab(tab),
-                    );
-                    (span.patch_style(style), act)
+                    )
                 })
                 .collect()
         };
@@ -159,7 +146,6 @@ impl App {
         match self.tab {
             Focus::History => self.draw_history(frame, inner),
             Focus::Dibs => self.draw_leases(frame, inner),
-            Focus::Tests => self.draw_tests(frame, inner),
             Focus::Running | Focus::Logs => {}
         }
     }

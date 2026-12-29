@@ -2,7 +2,7 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌ tests  history  dibs ────────────┐Project.swift found, run `tuist generate` ▾                                         "
+"┌ history  dibs ───────────────────┐Project.swift found, run `tuist generate` ▾                                         "
 "│ no ended runs                    │┌ ▏ 0 of 0 ────────────────────────────────────────────────┐                        "
 "│                                  ││ Project.swift found, run `tuist generate`                │───────────────── logs ┐"
 "│                                  │└──────────────────────────────────────────────────────────┘build  out  err    meta│"

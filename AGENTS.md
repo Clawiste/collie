@@ -58,7 +58,7 @@ or `ADMIN` for them. When it says anything else, or you can't tell, follow
 - Daemon: a new socket method is one arm in `daemon/methods.rs` `call`, which parses `params` and
   calls a fn in its domain file (`dibs`, `run`, `sims`, `pins`, `problems`, `results`, `remote`, …);
   `Proc`/`State`/`Daemon` and their fields stay in `src/daemon.rs`.
-- TUI: a view (sidebar tab, pane) is one file in `src/tui/` holding its `draw_*` and the `impl App`
+- TUI: a view (a tab, a pane) is one file in `src/tui/` holding its `draw_*` and the `impl App`
   methods that build its rows; key and mouse handling stay in `tui/input.rs`, `act` and its
   sub-dispatchers in `tui/act.rs`; `App`'s fields stay in `src/tui.rs`.
   The pop-up list (targets, runtimes, devices) is `tui/picker.rs`: its drawing, rows and, unlike a
@@ -113,7 +113,7 @@ or `ADMIN` for them. When it says anything else, or you can't tell, follow
 - `key` in `tui/input.rs` routes a key to an open overlay first (list, metadata, help, text input,
   prompt), then to the global keys, then down the focused block's chain from `key_focused`. A new
   block or tab joins that routing: reachable by `tab`/`shift-tab`, and by number or letter like its
-  siblings (`2-4` for the sidebar tabs, `t` and `p` for the container's tabs).
+  siblings (`3-4` for the sidebar tabs, `2`, `t` and `p` for the container's tabs).
 
 ### Ecosystems and devices
 
