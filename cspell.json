@@ -63,6 +63,7 @@
     "pathable",
     "pathbuf",
     "pcpu",
+    "peekable",
     "pgdn",
     "pgid",
     "pgrep",

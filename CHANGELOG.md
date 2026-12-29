@@ -17,6 +17,12 @@ together: restart the daemon after an upgrade.
   in a tree, and the slowest. `2` opens it and `t` switches between it and the logs; moving through
   it no longer changes the run on show or what `s` stops. `r` runs the marked tests, else the
   selected failure or row of the tree, else the whole target.
+- `watch` in `[prepare]` takes `*` for any run of characters within one path segment
+  (`Projects/*/Project.swift`) and `**` for any number of directories
+  (`Projects/**/Project.swift`), and adding or removing a match runs the prepare step again. `**`
+  walks everything below it, so the lower it starts, the cheaper it is. Each project's prepare step
+  runs once more after the upgrade.
+- `collie run` warns about a `[prepare]` `watch` entry that matches nothing, exact paths included.
 
 ## 0.2.0 — 2026-12-26
 
