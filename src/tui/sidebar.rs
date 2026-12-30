@@ -342,13 +342,16 @@ fn live_line(section: &str, proc: &Value, wide: bool, width: usize, now: u64) ->
     if waits { line.yellow() } else { line }
 }
 
-/// What a live run's row says besides its state: its dir when that is outside this worktree, the
+/// The name of the folder of the worktree `run` belongs to, else of its dir.
+pub(super) fn worktree_folder(run: &Value) -> String {
+    let dir = run["worktree"].as_str().unwrap_or_else(|| text(&run["dir"]));
+    Path::new(dir).file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+/// What a live run's row says besides its state: its worktree's folder when that is another, the
 /// Mac it runs on, whose it is, and what it waits for, which comes first when not `wide`.
 pub(super) fn about(section: &str, proc: &Value, wide: bool) -> String {
-    let dir = section.starts_with("other").then(|| {
-        let name = Path::new(text(&proc["dir"])).file_name().unwrap_or_default();
-        name.to_string_lossy().into_owned()
-    });
+    let dir = section.starts_with("other").then(|| worktree_folder(proc));
     let remote = &proc["remote"];
     let host = remote["name"]
         .as_str()
