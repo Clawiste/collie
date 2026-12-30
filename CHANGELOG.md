@@ -37,8 +37,8 @@ together: move the daemon to the new build after an upgrade, with `collie daemon
 - Offloading copied files that git ignores only through `.git/info/exclude` or your global excludes
   file, such as a `.env`, to the other Mac, and deleted what the other Mac had built in folders
   ignored that way. Now they aren't copied, and such folders there are left alone (not yet inside
-  submodules or a worktree nested in another). Files an earlier version already copied stay there
-  until you delete them.
+  submodules or a separate clone in the checkout). Files an earlier version already copied stay
+  there until you delete them.
 - In `collie tui`, the finished runs of the repo and its worktrees are the last group of the running
   list, "recent", instead of a History tab: one line with the last run to end, which `3` or a click
   opens and folds. The pane remembers which. Finished runs of other projects are no longer listed.
@@ -49,6 +49,19 @@ together: move the daemon to the new build after an upgrade, with `collie daemon
   walks everything below it, so the lower it starts, the cheaper it is. Each project's prepare step
   runs once more after the upgrade.
 - `collie run` warns about a `[prepare]` `watch` entry that matches nothing, exact paths included.
+- What may move to the `[remote]` Mac no longer depends on its name. Any `collie exec` without
+  `--local` may, named or not: pass `--local` when it writes files you need or needs this machine. A
+  task in `collie.toml` moves only with `offload = true`, so one named `test` or `lint` now stays
+  here without it.
+- `offload = false` at the top of a `collie.toml` keeps everything of that project on this machine,
+  except what sets `offload = true` itself or runs with `--remote`
+  (see [Offloading to another Mac](docs/offloading.md)).
+- Only git checkouts are copied to the `[remote]` Mac. A run from a dir in none, such as a folder
+  that holds several checkouts, stays here, tests and framework builds included, and `--remote`
+  there is refused. Of a checkout and a separate clone or submodule inside it, only the one copied
+  first is copied, unless the checkout ignores that clone.
+- An `exec`, task or test that changed project files on the `[remote]` Mac says so in its log and in
+  the `--wait` verdict, and lists them as `not_copied_back` in its JSON: they aren't copied back.
 
 ## 0.2.0 — 2026-12-26
 

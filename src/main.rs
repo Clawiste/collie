@@ -136,7 +136,8 @@ enum Cmd {
         /// Run here even when the build slots are full and the `[remote]` Mac is free.
         #[arg(long, conflicts_with = "remote")]
         local: bool,
-        /// Run on the `[remote]` Mac even when a slot here is free; fails when it can't.
+        /// Run on the `[remote]` Mac even when a slot here is free; fails when it can't, as outside
+        /// a git checkout.
         #[arg(long)]
         remote: bool,
         /// Run with this `[profiles.<name>]` of the target's `collie.toml` (language, region,
@@ -206,11 +207,13 @@ enum Cmd {
         /// --sim's simulator stock (the default for exec).
         #[arg(long)]
         stock: bool,
-        /// Run here even when the build slots are full and the `[remote]` Mac is free.
+        /// Run here even when the build slots are full and the `[remote]` Mac is free: for a
+        /// command that writes files you need, or needs this machine (ignored files, `.git`,
+        /// `localhost`).
         #[arg(long, conflicts_with = "remote")]
         local: bool,
-        /// Run on the `[remote]` Mac even when a slot here is free, whatever the name; fails when
-        /// it can't.
+        /// Run on the `[remote]` Mac even when a slot here is free; fails when it can't, as outside
+        /// a git checkout.
         #[arg(long)]
         remote: bool,
         /// Wait until it ends, for at most MS (default 540000) from the start, then print a

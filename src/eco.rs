@@ -32,8 +32,8 @@ use config::config;
 pub(crate) use cargo::{Cargo, CargoTool, cargo_progress_env};
 pub(crate) use classify::{failed_banner, waits_for_lock};
 pub(crate) use config::{
-    Prepare, Profile, newest_change, prepare_of, profiles_of, watch_matches, watch_warning,
-    watch_warnings,
+    Prepare, Profile, newest_change, offload_of, prepare_of, profiles_of, watch_matches,
+    watch_warning, watch_warnings,
 };
 pub(crate) use diagnostics::diagnostic;
 #[cfg(test)]
@@ -61,7 +61,7 @@ pub(crate) struct Target {
     #[serde(rename = "target_dir")]
     pub cargo_target_dir: Option<PathBuf>,
     /// `collie.toml`'s `offload`: false keeps it on this machine, true lets a task run on the
-    /// `[remote]` whatever its name. None: by its kind and name.
+    /// `[remote]` and wins over the project's switch (`offload_of`). None: by its kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offload: Option<bool>,
     /// `collie.toml`'s `profile`: the `[profiles.*]` a run uses when it names none.

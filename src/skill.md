@@ -264,19 +264,30 @@ shows state `queued` with `"awaits_slot": true` and starts when one frees up, in
 
 ### On another Mac
 
-The user may have a second Mac collie hands slot work to when it would queue here: test targets,
-Xcode framework builds, and tasks or `exec --name` commands named `test`, `lint`, `typecheck` (or
-`test-…`, `lint-…`, `typecheck-…`). Such a process shows
+The user may have a second Mac collie hands slot work to when it would queue here: any `exec`, test
+targets, Xcode framework builds, and tasks with `offload = true` in `collie.toml`. The name doesn't
+matter. Only git checkouts are copied: a run from a dir in none, such as a folder that holds
+several, stays here, and `--remote` there fails with `bad_request`. A process on the other Mac shows
 `"remote": {"name": "<host>", "id": "<its id there>"}` (`id` null while a queued one moves there);
 nothing else changes: `wait`, `logs` (paths are this machine's), `tests`, `problems`, `stop` and
 `history` work as for any process. `status --json` shows the other Mac's slots as `builds.remote`.
 
-- Pass `--local` to `run`/`exec` when the command needs this machine: build output it will use here,
-  a server on this machine's `localhost`, or git during the build (the other Mac gets the tree
-  without `.git`).
-- Never pass `--remote` unless the user asks for it.
-- A command that writes to the tree (a formatter, `lint --fix`, codegen) must not be named `test`,
-  `lint` or `typecheck`: its writes would land in the other Mac's copy and be lost.
+- Pass `--local` to `run`/`exec` when the command:
+  - writes files you need: a formatter, `lint --fix`, codegen, build output you use afterwards.
+    Nothing is copied back from the other Mac;
+  - reads files git ignores (`.env`, `.tmp`): they aren't copied there;
+  - reads `.git`, which isn't copied either;
+  - uses something on this machine: its `localhost`, such as a dibs database (`DATABASE_URL` goes
+    along and would point at the other Mac), or files outside the project (`/tmp`, `~/bin`).
+- Otherwise pass neither flag: collie picks the Mac with room. Never pass `--remote` unless the user
+  asks for it.
+- `offload = false` at the top of a `collie.toml` keeps that project on this machine, except what
+  sets `offload = true` itself or runs with `--remote`.
+- A server started by `exec` can move too: run it as a target, or with `--local`.
+- When a run changed project files there, its log and verdict say `changed 3 files on <host>, not
+  copied back; rerun with --local: a.rs, …`, and its JSON has `not_copied_back`: `count`, `files`
+  (the first 5) and `with` (other runs in the same copy, any of which may have changed them); null
+  when none were lost. The exit code doesn't change. If you need those files, rerun with `--local`.
 - "Your next test run reuses the simulator" holds only on one machine: alternating machines means
   fresh simulators.
 

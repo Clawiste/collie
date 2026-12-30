@@ -21,7 +21,7 @@ use tokio::time::sleep;
 static FORWARD: AtomicU32 = AtomicU32::new(0);
 
 /// Why remote `name` takes no work from this daemon at commit `ours`, from its `status` answer.
-fn refusal(name: &str, ours: &str, frame: &Value) -> Option<String> {
+pub(super) fn refusal(name: &str, ours: &str, frame: &Value) -> Option<String> {
     let version = frame.at("version").as_str().unwrap_or("unknown");
     if version != ours || ours == "unknown" {
         return Some(format!(

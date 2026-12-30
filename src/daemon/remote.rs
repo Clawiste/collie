@@ -1,9 +1,11 @@
 use super::methods::send;
-use super::remote_copy::{safe_dir, sync};
+use super::remote_copy::{safe_dir, sync_for};
+use super::remote_watch::refusal;
 use super::sims::on_stored_physical;
-use super::{At as _, Coded, Proc, Shared, VERSION, coded, home, now_ms, worktree};
+use super::update::{Doing, Working};
+use super::{At as _, Coded, Proc, Shared, VERSION, coded, home, now_ms, toplevel};
 use crate::builds;
-use crate::eco::Target;
+use crate::eco::{self, Target};
 use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::cmp::Reverse;
@@ -34,17 +36,12 @@ fn hostname() -> &'static str {
 }
 
 /// Whether a run of `target` with `run`'s `params` may go to the `[remote]` (`choice`: its stored
-/// simulator choice): test and build targets, and tasks and named execs whose name's action is
-/// `test`, `lint` or `typecheck` (the word, or `<word>-…`); with `offload: "always"` (`--remote`)
-/// or a task's `offload = true`, any task or exec. Never with `offload = false` or `offload:
-/// "never"` (`--local`), a port, `--sim`/`--physical`, or a stored physical device the run doesn't
-/// trade for a simulator (`--device`/`--runtime`).
-fn offloadable(target: &Target, params: &Value, choice: &Value) -> bool {
-    let action = |name: &str| {
-        ["test", "lint", "typecheck"]
-            .iter()
-            .any(|kind| name == *kind || name.starts_with(&format!("{kind}-")))
-    };
+/// simulator choice, `project`: its project's `offload` switch): execs, test and build targets
+/// unless the project says false, and tasks that say `offload = true`; what `offload: "always"`
+/// (`--remote`) or the target's own `offload = true` asks for goes whatever the project says. Never
+/// with its own `offload = false` or `offload: "never"` (`--local`), a port, `--sim`/`--physical`,
+/// or a stored physical device the run doesn't trade for a simulator (`--device`/`--runtime`).
+fn offloadable(target: &Target, params: &Value, choice: &Value, project: Option<bool>) -> bool {
     let always = params["offload"] == "always";
     let never = params["offload"] == "never"
         || target.offload == Some(false)
@@ -53,11 +50,10 @@ fn offloadable(target: &Target, params: &Value, choice: &Value) -> bool {
         || params["simulator"] == true
         || params["physical"].is_string();
     let physical = on_stored_physical(params, choice);
+    let asked = always || target.offload == Some(true);
     let fits = match target.kind.as_str() {
-        "test" | "build" => true,
-        "task" => always || target.offload == Some(true) || action(&target.name),
-        // The default name (the command's first two words, `cargo test`) is no action.
-        "exec" => always || params["name"].is_string() && action(&target.name),
+        "exec" | "test" | "build" => asked || project != Some(false),
+        "task" => asked,
         _ => false,
     };
     fits && !never && !physical
@@ -227,13 +223,12 @@ pub(super) async fn remote_call(
         .with_context(|| format!("no answer within {} ms", limit.as_millis()))?
 }
 
-/// Ids of the processes the remote daemon at `sock` lists in its `status` of target `name` in `dir`
+/// Ids of the processes the remote daemon lists in `status`, its answer, of target `name` in `dir`
 /// held by `holder` (all as named there), oldest first.
-async fn remote_procs(sock: &Path, name: &str, dir: &str, holder: &str) -> Result<Vec<String>> {
-    let status = remote_call(sock, "status", &json!({}), Duration::from_secs(5)).await?;
+fn remote_procs(status: &Value, name: &str, dir: &str, holder: &str) -> Vec<String> {
     let ours =
         |proc: &&Value| proc["target"] == name && proc["dir"] == dir && proc["holder"] == holder;
-    Ok(status
+    status
         .at("result")
         .at("processes")
         .as_array()
@@ -241,19 +236,19 @@ async fn remote_procs(sock: &Path, name: &str, dir: &str, holder: &str) -> Resul
         .flatten()
         .filter(ours)
         .filter_map(|proc| proc["id"].as_str().map(String::from))
-        .collect())
+        .collect()
 }
 
 /// Stops remote process `rid`, `holder`'s run of `target` there, by its id, ended or not (which
-/// releases a simulator it kept there). Best effort: one out of reach is logged in the daemon's
-/// log.
+/// releases a simulator it kept there); true once it runs there no more. Best effort: one out of
+/// reach is logged in the daemon's log.
 pub(super) async fn remote_stop(
     daemon: &Shared,
     remote: &builds::Remote,
     target: &Target,
     holder: &str,
     rid: &str,
-) {
+) -> bool {
     let remote_holder = format!("{holder}@{}", hostname());
     let stopped = remote_call(
         &remote_sock(daemon, remote),
@@ -263,20 +258,46 @@ pub(super) async fn remote_stop(
     )
     .await;
     match stopped {
-        Err(err) if err.downcast_ref::<Coded>().is_some_and(|coded| coded.0 == "not_found") => {}
-        Err(err) => elog!("collie: couldn't stop {} on {}: {err:#}", target.name, remote.name()),
-        Ok(_) => {}
+        Err(err) if err.downcast_ref::<Coded>().is_some_and(|coded| coded.0 == "not_found") => true,
+        Err(err) => {
+            elog!("collie: couldn't stop {} on {}: {err:#}", target.name, remote.name());
+            false
+        }
+        Ok(_) => true,
     }
 }
 
 type OffloadPlan = (Option<Value>, Option<String>, Option<String>);
 
+/// What a run in `dir` copies to `remote`: `checkout`, the root of the git checkout `dir` is in.
+/// Errors without one, and for one that isn't wholly under a `[remote.paths]` prefix.
+fn copied_root(dir: &Path, checkout: Option<PathBuf>, remote: &builds::Remote) -> Result<PathBuf> {
+    let root = checkout.ok_or_else(|| {
+        coded(
+            "bad_request",
+            format!(
+                "{} is in no git checkout, and only those are copied to {}: run it from inside one",
+                dir.display(),
+                remote.name()
+            ),
+        )
+    })?;
+    ensure!(
+        remote.paths.keys().any(|prefix| root.starts_with(prefix)),
+        coded(
+            "bad_request",
+            format!("its worktree {} is under no [remote] paths prefix", root.display())
+        )
+    );
+    Ok(root)
+}
+
 /// Whether a run goes to the `[remote]`: the request that starts it there when it may
 /// (`forward_request`; method `build` for a `build_only` one), the remote's name when it goes now
 /// (this machine would queue it and the remote is idle, or `--remote`), and a warning for its log
-/// when it would go but the remote takes no work. Errors for `--remote` (`offload: "always"`) when
-/// it can't go.
-pub(super) fn offload_plan(
+/// when it would go but the remote takes no work, its project's `offload` can't be read or its dir
+/// can't be copied (`copied_root`). Errors for `--remote` (`offload: "always"`) when it can't go.
+pub(super) async fn offload_plan(
     daemon: &Shared,
     target: &Target,
     holder: &str,
@@ -290,7 +311,17 @@ pub(super) fn offload_plan(
         return Ok((None, None, None));
     };
     let mapped = remote.paths.keys().any(|prefix| target.dir.starts_with(prefix));
-    if !mapped || !offloadable(target, params, choice) {
+    let mut may = mapped && offloadable(target, params, choice, None);
+    if may && !always && target.offload.is_none() {
+        match eco::offload_of(&target.dir) {
+            Ok(project) => may = offloadable(target, params, choice, project),
+            Err(err) => {
+                let why = err.to_string().lines().next().unwrap_or_default().to_owned();
+                return Ok((None, None, Some(format!("collie: stays here: {why}"))));
+            }
+        }
+    }
+    if !may {
         ensure!(
             !always || mapped,
             coded(
@@ -303,14 +334,23 @@ pub(super) fn offload_plan(
             coded(
                 "bad_request",
                 format!(
-                    "{} runs here only: apps, servers, devices, --sim and --physical never go to \
-                    {}",
+                    "{} runs here only: apps, servers, devices, --sim, --physical and what \
+                    sets `offload = false` itself never go to {}",
                     target.name,
                     remote.name()
                 )
             )
         );
         return Ok((None, None, None));
+    }
+    let dir = target.dir.clone();
+    let checkout = task::spawn_blocking(move || toplevel(&dir)).await?;
+    if let Err(err) = copied_root(&target.dir, checkout, &remote) {
+        if always {
+            return Err(err);
+        }
+        let queues = daemon.lock().slots.would_queue();
+        return Ok((None, None, queues.then(|| format!("collie: stays here: {err}"))));
     }
     let prefixes: Vec<&str> = remote.paths.keys().map(String::as_str).collect();
     let mut forward = forward_request(target, params, holder, choice, &home(), &prefixes);
@@ -384,20 +424,17 @@ pub(super) async fn start_remote(daemon: &Shared, id: &str) -> Result<String> {
         got
     };
     let dir = target.dir.clone();
-    let root = task::spawn_blocking(move || worktree(&dir)).await?;
+    let checkout = task::spawn_blocking(move || toplevel(&dir)).await?;
+    let root = copied_root(&target.dir, checkout, &remote)?;
     let dest = PathBuf::from(map_paths(&root.to_string_lossy(), &remote.paths, false));
     let prefixes: Vec<PathBuf> = remote.paths.values().map(PathBuf::from).collect();
-    ensure!(
-        remote.paths.keys().any(|prefix| root.starts_with(prefix)),
-        "its worktree {} is under no [remote] paths prefix",
-        root.display()
-    );
     ensure!(
         safe_dir(&dest, Some(&prefixes)),
         "{} is no dir collie syncs over",
         dest.display()
     );
-    sync(&daemon.dir, &remote, &root, &dest).await?;
+    let _working = Working::begin(daemon, "remote start", Some(&holder), Doing::Works);
+    sync_for(daemon, &remote, &root, &dest, id).await?;
     ensure!(daemon.lock().procs.iter().any(|proc| proc.id == id), stopped());
     let req: Value = serde_json::from_str(&map_paths(&fwd.to_string(), &remote.paths, false))?;
     let sock = remote_sock(daemon, &remote);
@@ -408,7 +445,13 @@ pub(super) async fn start_remote(daemon: &Shared, id: &str) -> Result<String> {
     );
     // Its processes there before: an earlier run's, ended, is no proof this one started.
     // Unreachable: it can't start.
-    let before = remote_procs(&sock, &name, &cwd, &at).await?;
+    let no_params = json!({});
+    let status = || remote_call(&sock, "status", &no_params, Duration::from_secs(5));
+    let listed = status().await?;
+    if let Some(why) = refusal(remote.name(), VERSION, &listed) {
+        bail!(coded("unavailable", format!("{}: {why}", remote.name())));
+    }
+    let before = remote_procs(&listed, &name, &cwd, &at);
     let answer = remote_call(
         &sock,
         req.at("method").as_str().unwrap_or_default(),
@@ -428,9 +471,7 @@ pub(super) async fn start_remote(daemon: &Shared, id: &str) -> Result<String> {
             let why = failed
                 .err()
                 .map_or_else(|| "its reply names no process".into(), |err| format!("{err:#}"));
-            let started = remote_procs(&sock, &name, &cwd, &at)
-                .await
-                .unwrap_or_default()
+            let started = remote_procs(&status().await.unwrap_or_default(), &name, &cwd, &at)
                 .into_iter()
                 .rfind(|x| !before.contains(x));
             started.with_context(|| format!("{why}, and it doesn't run there"))?
@@ -445,7 +486,7 @@ pub(super) async fn start_remote(daemon: &Shared, id: &str) -> Result<String> {
         .map(|proc| proc.remote = Some(json!({"name": remote.name(), "id": rid})))
         .is_some();
     if !here {
-        remote_stop(daemon, &remote, &target, &holder, &rid).await;
+        _ = remote_stop(daemon, &remote, &target, &holder, &rid).await;
         bail!(stopped());
     }
     daemon.changed();
@@ -510,18 +551,14 @@ mod tests {
                 false,
                 "--local",
             ),
-            case(exec("test-x"), named("test-x"), true, "a named exec's test action"),
-            case(exec("lint"), named("lint"), true, "lint"),
-            case(exec("typecheck-web"), named("typecheck-web"), true, "typecheck-\u{2026}"),
-            case(exec("testing"), named("testing"), false, "a word that merely starts with test"),
-            case(exec("build"), named("build"), false, "a build exec: its output is wanted here"),
-            case(exec("cargo test"), json!({}), false, "the default name is no action"),
-            case(
-                exec("cargo test"),
-                json!({"offload": "always"}),
-                true,
-                "--remote, whatever the name",
-            ),
+            case(exec("test-x"), named("test-x"), true, "a named exec"),
+            case(exec("lint"), named("lint"), true, "an exec of any name: lint"),
+            case(exec("typecheck-web"), named("typecheck-web"), true, "typecheck-web"),
+            case(exec("testing"), named("testing"), true, "testing"),
+            case(exec("build"), named("build"), true, "build"),
+            case(exec("cargo test"), json!({}), true, "an exec without a name"),
+            case(exec("test-x"), json!({"offload": "never"}), false, "an exec with --local"),
+            case(exec("cargo test"), json!({"offload": "always"}), true, "--remote"),
             case(exec("test-x"), json!({"name": "test-x", "simulator": true}), false, "--sim"),
             case(
                 exec("test-x"),
@@ -529,8 +566,14 @@ mod tests {
                 false,
                 "--physical, even with --remote",
             ),
-            case(target("task", "lint", "task"), json!({}), true, "a task's lint action"),
-            case(target("task", "deploy", "task"), json!({}), false, "a task without one"),
+            case(target("task", "lint", "task"), json!({}), false, "a task, whatever its name"),
+            case(target("task", "deploy", "task"), json!({}), false, "a task"),
+            case(
+                target("task", "deploy", "task"),
+                json!({"offload": "always"}),
+                true,
+                "a task with --remote",
+            ),
             case(
                 with(target("task", "deploy", "task"), Some(true)),
                 json!({}),
@@ -566,8 +609,42 @@ mod tests {
             ),
         ];
         for (target, params, choice, want, why) in table {
-            assert_eq!(offloadable(&target, &params, &choice), want, "{why}");
+            assert_eq!(offloadable(&target, &params, &choice, None), want, "{why}");
         }
+    }
+
+    #[test]
+    fn the_projects_switch_keeps_runs_here_unless_they_ask_to_go() {
+        let with =
+            |kind: &str, offload: Option<bool>| Target { offload, ..target(kind, "x", "task") };
+        let (off, on) = (Some(false), Some(true));
+        let (none, remote, local) =
+            (json!({}), json!({"offload": "always"}), json!({"offload": "never"}));
+        for kind in ["exec", "test", "build"] {
+            for (offload, params, project, want, why) in [
+                (None, &none, off, false, "the project keeps it here"),
+                (None, &none, on, true, "the project's true"),
+                (on, &none, off, true, "its own true wins"),
+                (None, &remote, off, true, "--remote wins"),
+                (on, &local, on, false, "--local wins over all"),
+                (off, &none, on, false, "its own false wins"),
+                (off, &remote, on, false, "its own false refuses --remote"),
+            ] {
+                let got = offloadable(&with(kind, offload), params, &Value::Null, project);
+                assert_eq!(got, want, "{kind}: {why}");
+            }
+        }
+        for (offload, params, want, why) in [
+            (None, &none, false, "the project's true lets no task go"),
+            (on, &none, true, "a task's own does"),
+            (off, &remote, false, "its own false refuses --remote"),
+        ] {
+            let got = offloadable(&with("task", offload), params, &Value::Null, on);
+            assert_eq!(got, want, "{why}");
+        }
+        let own_true = with("task", on);
+        assert!(offloadable(&own_true, &none, &Value::Null, off), "over the project's false too");
+        assert!(!offloadable(&with("app", on), &remote, &Value::Null, on), "an app never goes");
     }
 
     #[test]
@@ -686,6 +763,33 @@ mod tests {
         assert!(
             test_q["head"].is_null() && test_q["template"].is_null(),
             "headless, from an empty simulator: {test_req}"
+        );
+    }
+
+    #[test]
+    fn only_a_git_checkout_inside_a_mapped_folder_is_copied() {
+        let remote = builds::Remote {
+            host: Some("mini".into()),
+            socket: String::new(),
+            paths: BTreeMap::from([("/w/apps".into(), "/m".into())]),
+        };
+        for (dir, checkout, want, why) in [
+            ("/w/apps", None, None, "a mapped folder that holds checkouts"),
+            ("/w/apps/notes", None, None, "a plain folder in it"),
+            ("/w/apps/one", Some("/w/apps/one"), Some("/w/apps/one"), "a checkout"),
+            ("/w/apps/one/src", Some("/w/apps/one"), Some("/w/apps/one"), "a dir inside one"),
+            ("/w/apps/one", Some("/w"), None, "a checkout around the mapped folder"),
+            ("/w/apps/one", Some("/w/apps-old"), None, "a folder that only starts the same"),
+        ] {
+            let got = copied_root(Path::new(dir), checkout.map(PathBuf::from), &remote);
+            assert_eq!(got.ok(), want.map(PathBuf::from), "{why}");
+        }
+        let refused = copied_root(Path::new("/w/apps"), None, &remote).unwrap_err();
+        assert_eq!(refused.downcast_ref::<Coded>().unwrap().0, "bad_request");
+        assert_eq!(
+            refused.to_string(),
+            "/w/apps is in no git checkout, and only those are copied to mini: run it from inside \
+            one"
         );
     }
 

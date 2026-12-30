@@ -204,6 +204,7 @@ async fn base_proc(start: &Start<'_>, since: u64, forward: Option<Value>) -> Pro
         usage: None,
         awaits_slot: false,
         remote: None,
+        not_copied_back: None,
         ending: None,
         forward,
         spec: target.clone(),
@@ -599,7 +600,7 @@ pub(super) async fn run_target(
     };
     let profile = run_profile(&target, params, &choice, build_only)?;
     let (forward, offload, mut warn) =
-        offload_plan(daemon, &target, holder, params, &choice, build_only)?;
+        offload_plan(daemon, &target, holder, params, &choice, build_only).await?;
     let now = now_ms();
     let id = format!("{}-{now}", target.name.replace('/', "_"));
     let agent = agent_name(holder).await;

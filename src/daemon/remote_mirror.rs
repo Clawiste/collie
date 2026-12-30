@@ -3,6 +3,7 @@ use super::methods::send;
 use super::output::{emit, emit_line};
 use super::problems::save_problems;
 use super::remote::{map_paths, remote_call, remote_sock, remote_stop, start_remote};
+use super::remote_copy::{leave_copy, lost_files};
 use super::{At as _, Shared, St, Stage, State, now_ms};
 use crate::builds;
 use crate::eco::Level;
@@ -321,11 +322,45 @@ async fn start_moved(
     }
 }
 
+/// Says in process `id`'s log which project files it left changed in its copy on `remote`, where it
+/// just ended, or that this couldn't be checked.
+async fn say_lost_files(
+    daemon: &Shared,
+    id: &str,
+    sock: &Path,
+    remote: &builds::Remote,
+    log: &Mutex<LogFile>,
+) {
+    let read = || {
+        daemon
+            .lock()
+            .procs
+            .iter()
+            .find(|proc| proc.id == id)
+            .map(|proc| (proc.worktree.clone(), json!(proc.not_copied_back)))
+    };
+    let Some((root, _)) = read() else {
+        return;
+    };
+    let dest = map_paths(&root.to_string_lossy(), &remote.paths, false);
+    let told = leave_copy(daemon, sock, &root, Path::new(&dest), id).await;
+    let Some((_, lost)) = read() else {
+        return;
+    };
+    if let Some(line) = lost_files(&lost, remote.name()) {
+        emit_line(daemon, id, log, Level::Warn, format!("collie: {line}"));
+    }
+    if !told {
+        let line = format!("collie: couldn't check for changed files on {}", remote.name());
+        emit_line(daemon, id, log, Level::Info, line);
+    }
+}
+
 /// Mirrors process `id` from its twin on the remote (`rid`) until that ends, then ends `id` the
-/// same way: with its test results, its problems found here in the mirrored log, and its exit. With
-/// no `rid` (a queued process `watch_remote` picked), it is synced and started there first, and put
-/// back in the queue here if that fails. Reconnects after losing the remote, which runs on
-/// meanwhile; gives up once `id` is gone here.
+/// same way: with its test results, its problems found here in the mirrored log, a warning for the
+/// project files it changed there, and its exit. With no `rid` (a queued process `watch_remote`
+/// picked), it is synced and started there first, and put back in the queue here if that fails.
+/// Reconnects after losing the remote, which runs on meanwhile; gives up once `id` is gone here.
 pub(super) async fn mirror(daemon: Shared, id: String, rid: Option<String>, log: Mutex<LogFile>) {
     let say = |level, line: String| emit_line(&daemon, &id, &log, level, line);
     let name = || {
@@ -388,7 +423,7 @@ pub(super) async fn mirror(daemon: Shared, id: String, rid: Option<String>, log:
                 if let (Some(remote), Some(owner)) =
                     (builds::remote(&builds::config_path()), holder)
                 {
-                    remote_stop(&daemon, &remote, &target, &owner, &remote_id).await;
+                    _ = remote_stop(&daemon, &remote, &target, &owner, &remote_id).await;
                 }
                 _ = daemon.lock().writing.remove(&id);
                 finish(&daemon, &id, None);
@@ -419,6 +454,9 @@ pub(super) async fn mirror(daemon: Shared, id: String, rid: Option<String>, log:
         // and for a failed build or prepare.
         let builds = failed || !matches!(target.ecosystem.as_str(), "node" | "task");
         save_problems(&daemon, &id, &target, builds, failed).await;
+    }
+    if matches!(target.kind.as_str(), "test" | "exec" | "task") {
+        say_lost_files(&daemon, &id, &sock, &remote, &log).await;
     }
     if let Some(proc) = daemon.lock().procs.iter_mut().find(|proc| proc.id == id) {
         proc.ending = ending;
