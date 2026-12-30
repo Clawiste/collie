@@ -102,8 +102,19 @@ pub(crate) fn until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// `git` apart from any repo the test run inherited, as a hook's `GIT_DIR`.
+pub(crate) fn own_git() -> Command {
+    let vars = Command::new("git").args(["rev-parse", "--local-env-vars"]).output().unwrap();
+    assert!(vars.status.success(), "git lists its repo variables");
+    let mut git = Command::new("git");
+    for var in String::from_utf8(vars.stdout).unwrap().lines() {
+        _ = git.env_remove(var);
+    }
+    git
+}
+
 /// `<A>/work/<name>`, a git repo of its own (a worktree is synced from its git root), with
-/// `fixture`'s files.
+/// `fixture`'s files. Its global excludes file is empty, not this machine's.
 pub(crate) fn work_repo(daemon: &Daemon, name: &str, fixture: Option<&str>) -> PathBuf {
     let dir = daemon.0.join("work").join(name);
     fs::create_dir_all(&dir).unwrap();
@@ -111,12 +122,23 @@ pub(crate) fn work_repo(daemon: &Daemon, name: &str, fixture: Option<&str>) -> P
         let src = format!("{}/tests/fixtures/{fixture_name}/.", env!("CARGO_MANIFEST_DIR"));
         assert!(Command::new("cp").args(["-R", &src]).arg(&dir).status().unwrap().success());
     }
-    let git = Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .status();
-    assert!(git.unwrap().success());
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "config",
+            "--file",
+            ".git/config",
+            "core.excludesFile",
+            "/dev/null",
+        ],
+    ] {
+        let git = own_git()
+            .args(args)
+            .current_dir(&dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status();
+        assert!(git.unwrap().success());
+    }
     fs::canonicalize(dir).unwrap()
 }

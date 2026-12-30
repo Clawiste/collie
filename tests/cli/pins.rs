@@ -1,10 +1,9 @@
-use crate::harness::{Daemon, work_repo};
+use crate::harness::{Daemon, own_git, work_repo};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::process::Command;
 
 /// The names `targets` in `dir` reports as pinned.
 fn pinned(daemon: &Daemon, dir: &Path) -> Vec<String> {
@@ -20,7 +19,7 @@ fn pinned(daemon: &Daemon, dir: &Path) -> Vec<String> {
 }
 
 fn git(dir: &Path, args: &[&str]) {
-    let status = Command::new("git")
+    let status = own_git()
         .args(["-c", "user.name=t", "-c", "user.email=t@t"])
         .args(args)
         .current_dir(dir)

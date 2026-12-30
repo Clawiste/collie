@@ -798,6 +798,7 @@ mod tests {
     use super::*;
     use crate::daemon::feed::Feed;
     use crate::daemon::leases::{Lease, Leases};
+    use crate::daemon::serve::GIT_REPO_VARS;
     use crate::daemon::testkit::*;
     use crate::daemon::{Coded, Daemon, St};
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -805,7 +806,11 @@ mod tests {
     use tokio::sync::broadcast;
 
     fn git_ok(root: &Path, args: &[&str]) {
-        let status = Command::new("git")
+        let mut git = Command::new("git");
+        for var in GIT_REPO_VARS {
+            _ = git.env_remove(var);
+        }
+        let status = git
             .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
             .args(args)
             .current_dir(root)

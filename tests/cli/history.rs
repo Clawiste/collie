@@ -1,8 +1,7 @@
-use crate::harness::{Daemon, lines, work_repo};
+use crate::harness::{Daemon, lines, own_git, work_repo};
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
 #[test]
 fn an_earlier_runs_log_stays_readable_through_history() {
@@ -41,7 +40,7 @@ fn a_run_stores_the_repo_its_worktree_belongs_to_and_null_outside_git() {
         &["commit", "-q", "--allow-empty", "-m", "init"][..],
         &["worktree", "add", "-q", "../linked"],
     ] {
-        let status = Command::new("git")
+        let status = own_git()
             .args(["-c", "user.name=t", "-c", "user.email=t@t"])
             .args(args)
             .current_dir(&repo)

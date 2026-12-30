@@ -1,8 +1,7 @@
-use crate::harness::Daemon;
+use crate::harness::{Daemon, own_git};
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
 #[test]
 fn a_targets_build_warning_is_a_problem_and_an_exec_adds_none() {
@@ -61,7 +60,7 @@ fn todos_are_scanned_and_those_a_branch_added_are_new() {
     fs::create_dir_all(&repo).unwrap();
     // Apart from the user's and the system's git config, which could sign, hook or rename things.
     let git = |args: &[&str]| {
-        let out = Command::new("git")
+        let out = own_git()
             .args(args)
             .current_dir(&repo)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
