@@ -593,7 +593,7 @@ fn an_update_waits_for_a_run_stopped_while_it_moves_to_the_remote() {
     let (ok, reply) = run(&["exec", "--name", "late", "--", "sleep", "60"]);
     assert!(ok && reply["remote"].is_null(), "it waits here at first: {reply}");
     // B looks up the branch after it took the request, before it answers.
-    stall(&mini, "git", "*branch*");
+    stall(&mini, "git", "*\"branch --show-current\"");
     kill("-KILL", &busy);
     until("B is starting the run", || mini.0.join("stalled").exists());
     assert!(run(&["stop", "late"]).0 && run(&["stop", "hold"]).0);
