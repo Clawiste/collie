@@ -118,8 +118,12 @@ struct Partial {
 }
 
 /// `~/.config/collie/config.toml` (or under `$XDG_CONFIG_HOME`); beside the state when
-/// `COLLIE_STATE_DIR` isolates a daemon (tests).
+/// `COLLIE_STATE_DIR` isolates a daemon (tests). Empty in unit tests, which no file can be read
+/// from or written to, so none sees the person's own config.
 pub(crate) fn config_path() -> PathBuf {
+    if cfg!(test) {
+        return PathBuf::new();
+    }
     if let Some(dir) = env::var_os("COLLIE_STATE_DIR") {
         return PathBuf::from(dir).join("config.toml");
     }
@@ -835,6 +839,13 @@ mod tests {
         slots.enqueue("b".into(), false);
         slots.put_back("a".into());
         assert_eq!(slots.queued, ["ci", "a", "b"]);
+    }
+
+    #[test]
+    fn unit_tests_read_no_config_of_the_persons() {
+        let path = config_path();
+        assert_eq!(path, PathBuf::new(), "no HOME or environment leads to a file");
+        assert_eq!(desktop(&path), Some(false), "it reads as no config, not a broken one");
     }
 
     #[test]
