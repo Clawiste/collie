@@ -44,6 +44,8 @@ mod skill;
 mod tui;
 #[path = "cli/update.rs"]
 mod update;
+#[path = "cli/update_reconnect.rs"]
+mod update_reconnect;
 #[path = "cli/update_wait.rs"]
 mod update_wait;
 #[path = "cli/wait.rs"]

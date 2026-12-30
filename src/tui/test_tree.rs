@@ -178,7 +178,7 @@ impl App {
         if !ended_test || self.report_data.as_ref().is_some_and(|(shown_id, _)| *shown_id == id) {
             return;
         }
-        let results = match request_with("tests", json!({"process": id}), false) {
+        let results = match request_with("tests", json!({"process": id}), false, false) {
             Ok(reply) => reply,
             Err(err) if err.is::<Coded>() => Value::Null,
             // The daemon is gone: asked again once it's back.
@@ -214,7 +214,7 @@ impl App {
                 continue;
             }
             let params = json!({"target": target.name, "cwd": dir});
-            let results = match request_with("tests", params, false) {
+            let results = match request_with("tests", params, false, false) {
                 Ok(reply) => reply,
                 Err(err) if err.is::<Coded>() => Value::Null,
                 // As in `load_report`.

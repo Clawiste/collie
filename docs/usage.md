@@ -79,9 +79,14 @@ waiting for APP-7, queued for iPhone (held by w1:p2); new runs start as normal, 
 ```
 
 - Held runs (`run`, `exec`, and dibs on a simulator or a database) start when the update is
-  cancelled. If it goes ahead instead, they fail with `unavailable` and started nothing: run them
-  again. So do a `wait`, `logs --follow` or queued dib that is open at that moment. The time limit
-  of `run/exec --wait` counts while a run is held; one whose limit runs out never starts.
+  cancelled, and once on the new build if it goes ahead. The time limit of `run/exec --wait` counts
+  while a run is held; one whose limit runs out while the update waits never starts.
+- A command that waits when the update goes ahead carries on by itself: `wait`, `run/exec --wait`,
+  `logs --follow`, `events` and a queued dib. The follow misses and repeats no line, a time limit
+  goes on counting, and a queued dib may lose its place in the queue. When the new build dies or
+  hangs, the command fails within about 30 s with `unavailable`: "the daemon did not come back from
+  moving to another build". That can be up to 30 s past a `--timeout` of its own. A held run then
+  started nothing; `daemon.log` says what went wrong.
 - A job may start runs and take dibs of its own while an update waits for it: a test script that
   calls `collie exec` goes on as soon as a build slot is free, and the update then waits for that
   run too. With a single slot, an `exec` that waits for another `exec` waits forever, with or
@@ -100,9 +105,10 @@ waiting for APP-7, queued for iPhone (held by w1:p2); new runs start as normal, 
 - A new build that can't read what this daemon hands over needs a full restart instead, and the
   error says so: `collie daemon stop` stops every process it runs, and the next command starts the
   new build.
-- A new build that passes that check but dies while loading loses the running processes. The next
-  `collie` command starts a new daemon, which stops what is left of them; `daemon.log` in the state
-  dir says what happened.
+- A new build that passes that check but dies while loading loses the running processes, and the
+  commands that waited fail as described above, without starting a daemon. The next `collie` command
+  starts a new one, which stops what is left of the processes; `daemon.log` in the state dir says
+  what happened.
 - The daemon keeps the environment it was started with, such as its `PATH`. Changing that takes a
   restart.
 - A daemon from before this command (0.2.0 or older) needs one full restart first:

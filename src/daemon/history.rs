@@ -1,5 +1,5 @@
 use super::methods::send;
-use super::update::closed;
+use super::update::{closed, moving};
 use super::{At as _, Proc, Shared, coded, newest, now_ms, toplevel};
 use crate::logs::{self, Filter, Record};
 use anyhow::{Result, bail};
@@ -316,7 +316,8 @@ pub(super) async fn follow(
     };
     // ponytail: stays on the cursor's process, with no `stale` warning when it has been restarted;
     // warn as `read_logs` does (`newer_run`) if agents follow stale cursors.
-    let (mut id, mut off) = if let Some(cursor) = params["since"].as_str() {
+    let from = params["resume"].as_str().or_else(|| params["since"].as_str());
+    let (mut id, mut off) = if let Some(cursor) = from {
         logs::parse_cursor(cursor)?
     } else {
         let id = newest(daemon, cwd, here.as_deref(), params["target"].as_str(), holder).map_err(
@@ -360,7 +361,9 @@ pub(super) async fn follow(
         // Any broadcast (or lag) is just a wake-up; the file is the source of truth.
         let woken = tokio::select! {
             woken = rx.recv() => woken,
-            () = &mut cut => Err(broadcast::error::RecvError::Closed),
+            () = &mut cut => {
+                return Err(moving(json!({"resume": logs::cursor(&id, off)})));
+            }
         };
         if woken == Err(broadcast::error::RecvError::Closed) {
             bail!("daemon shutting down");

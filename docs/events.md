@@ -100,4 +100,6 @@ Requests go over the same connection and are answered by `id`, between the messa
   ended.
 - An answer longer than 256 KB comes in several lines, `{"id":7,"part":"…","more":true}`, whose
   parts together are the answer's JSON.
-- An `error` holds a `code` and a `message`, as from the CLI with `--json`.
+- An `error` holds a `code` and a `message`, as from the CLI with `--json`. When the daemon refused
+  the request because it moves to another build, `resend` beside it holds the `params` to change
+  before you send it again once you are connected.

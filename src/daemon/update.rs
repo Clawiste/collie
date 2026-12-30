@@ -3,7 +3,7 @@ use super::herdr::{Pane, open_panes};
 use super::methods::send;
 use super::stop::started;
 use super::update_swap::{check, unavailable};
-use super::{At as _, Proc, Shared, St, State, built_at, coded, ends_by_itself, now_ms};
+use super::{At as _, Moving, Proc, Shared, St, State, built_at, coded, ends_by_itself, now_ms};
 use crate::eco::Sim;
 use anyhow::{Context as _, Error, Result, bail, ensure};
 use serde::Serialize;
@@ -157,8 +157,10 @@ impl Drop for Working {
     }
 }
 
-fn moving() -> Error {
-    coded("unavailable", "the daemon is moving to another build; run it again")
+const MOVING: &str = "the daemon is moving to another build; run it again";
+
+pub(super) fn moving(resend: Value) -> Error {
+    Moving(MOVING, resend).into()
 }
 
 /// Whether an update that waits may hold the request, which then names in `within` the run it was
@@ -193,8 +195,17 @@ pub(super) async fn working(
         "lease.acquire" if params["wait"] == true => Doing::Waits,
         _ => Doing::Works,
     };
+    let asked = Instant::now();
+    let refused = || match (method, params["timeout_ms"].as_u64()) {
+        ("subscribe", _) => coded("unavailable", MOVING),
+        ("wait" | "lease.acquire", Some(ms)) if doing == Doing::Waits => {
+            let gone = u64::try_from(asked.elapsed().as_millis()).unwrap_or(u64::MAX);
+            moving(json!({"timeout_ms": ms.saturating_sub(gone)}))
+        }
+        _ => moving(json!({})),
+    };
     let Some(guard) = Working::begin(daemon, method, params["holder"].as_str(), doing) else {
-        return (Err(moving()), None);
+        return (Err(refused()), None);
     };
     if doing == Doing::Held {
         let key = guard.1;
@@ -236,23 +247,24 @@ pub(super) async fn working(
         };
         if !admitted {
             let why = "the daemon is moving to another build and started nothing; run it again";
-            return (Err(coded("unavailable", why)), Some(guard));
+            return (Err(Moving(why, json!({})).into()), Some(guard));
         }
     }
     let waits = doing == Doing::Waits;
     let answered = REQUEST.scope(guard.1, work);
-    let res = if matches!(method, "wait" | "events") {
+    let res = if method == "events" {
         tokio::select! {
             res = answered => res,
-            () = closed(daemon) => Err(moving()),
+            () = closed(daemon) => Err(refused()),
         }
     } else {
         // Never dropped halfway: dibs granted just then would be held by nobody, and a line half
         // written would run into the answer. Closing the daemon empties the queue, which ends its
-        // wait, and `subscribe` and `follow` end themselves.
+        // wait, and `subscribe`, `wait` and `follow` end themselves; the last two say how to go on.
         let res = answered.await;
-        let cut = waits && res.is_err() && daemon.lock().swap.closed();
-        if cut { Err(moving()) } else { res }
+        let resumes = matches!(method, "wait" | "logs");
+        let cut = waits && !resumes && res.is_err() && daemon.lock().swap.closed();
+        if cut { Err(refused()) } else { res }
     };
     (res, Some(guard))
 }

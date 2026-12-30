@@ -1,4 +1,4 @@
-use crate::daemon::{ascii, coded};
+use crate::daemon::{Coded, ascii, coded};
 use crate::{Cmd, request_with};
 use anyhow::{Result, bail};
 use serde_json::json;
@@ -18,8 +18,8 @@ pub(crate) fn cmd_events(cmd: &Cmd) -> Result<()> {
         "timeout_ms": timeout,
         "log_group_ms": group
     });
-    let message = request_with("events", params, false).map_err(|err| {
-        if err.is::<io::Error>() {
+    let message = request_with("events", params, false, true).map_err(|err| {
+        if err.is::<io::Error>() && !err.is::<Coded>() {
             coded("unavailable", format!("no collie daemon answers: {err}"))
         } else {
             err

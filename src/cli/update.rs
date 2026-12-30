@@ -6,7 +6,7 @@ use std::env;
 use std::io;
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// What `update` (from its `waiting` frame, or `status`) waits for, and whether new runs start.
 pub(super) fn waiting_for(update: &Value) -> String {
@@ -36,7 +36,7 @@ pub(super) fn waiting_for(update: &Value) -> String {
 pub(crate) fn cmd_update(json: bool) -> Result<Value> {
     let binary = env::current_exe()?.canonicalize()?;
     let params = json!({"cwd": "/", "binary": binary.to_string_lossy()});
-    let mut frames = match send_with("daemon.update", params, false, None) {
+    let mut frames = match send_with("daemon.update", params, false, true, None) {
         Ok(frames) => frames,
         Err(err) if err.is::<io::Error>() => {
             return Ok(json!({"updated": false, "running": false}));
@@ -74,25 +74,30 @@ pub(crate) fn cmd_update(json: bool) -> Result<Value> {
     let (tx, rx) = mpsc::channel();
     // On a thread: a new build that hangs never answers.
     drop(thread::spawn(move || {
+        let mut refused = None;
         let status = loop {
-            let answer = match send_with("status", json!({"cwd": "/"}), false, None) {
+            let answer = match send_with("status", json!({"cwd": "/"}), false, true, None) {
                 Ok(mut answers) => answers.next(),
                 Err(err) => Some(Err(err)),
             };
-            match answer {
+            let why = match answer {
                 Some(Ok(status)) => break status,
-                // The socket stays open through an update, so the daemon is gone.
-                Some(Err(err))
-                    if err.downcast_ref::<io::Error>().is_some_and(|why| {
-                        let kind = why.kind();
-                        matches!(kind, io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound)
-                    }) =>
-                {
-                    break Value::Null;
+                Some(Err(err)) => err.downcast_ref::<io::Error>().map(io::Error::kind),
+                None => None,
+            };
+            match why {
+                Some(io::ErrorKind::NotFound) => break Value::Null,
+                // macOS 27.0 also refuses while 128 connections wait to be accepted.
+                Some(io::ErrorKind::ConnectionRefused) => {
+                    if refused.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(3)
+                    {
+                        break Value::Null;
+                    }
                 }
                 // One that connected to a daemon which then died: the next finds out.
-                Some(Err(_)) | None => thread::sleep(Duration::from_millis(100)),
+                Some(_) | None => refused = None,
             }
+            thread::sleep(Duration::from_millis(100));
         };
         tx.send(status)
     }));

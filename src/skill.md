@@ -67,10 +67,13 @@ keeps running servers and apps. Don't run it yourself.
 While such an update waits for builds and tests, a new `run` or `exec` prints nothing until the
 update is cancelled or done, and `collie status` ends with an `update: waiting for …` line. Only
 while a run is queued for a device do new ones start as normal. Let it wait; don't start the command
-another way. The limit of `--wait` counts meanwhile: when it runs out, the command exits 124, says
-that it did not start, and never starts; run it again. What a build or test that the update waits
-for starts itself isn't held. Once the update is done a held command fails with `unavailable` and
-started nothing, as do an open `wait` and `logs --follow`: run them again.
+another way. The limit of `--wait` counts meanwhile: when it runs out while the update waits, the
+command exits 124, says that it did not start, and never starts; run it again. What a build or test
+that the update waits for starts itself isn't held. Once the update is done a held command starts,
+and an open `wait`, `logs --follow` or queued dib carries on, by itself. Only when one fails with
+`unavailable`, "the daemon did not come back from moving to another build", did the new build die or
+hang: a held command started nothing, and if it died the processes that ran are lost. `daemon.log`
+says why; run it again.
 
 ```bash
 collie targets --json            # what can run here, and what each needs (e.g. a port)

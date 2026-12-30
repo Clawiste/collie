@@ -213,6 +213,19 @@ pub(crate) fn coded(code: &str, msg: impl Into<String>) -> anyhow::Error {
     Coded(code.into(), msg.into()).into()
 }
 
+/// The `unavailable` of a daemon that moves to another build, with the params to change when the
+/// request is sent again. Only it permits that: the daemon started nothing for the request.
+#[derive(Debug)]
+struct Moving(&'static str, Value);
+
+impl fmt::Display for Moving {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl Error for Moving {}
+
 /// `Value`'s `[]` as methods, for where `clippy::indexing_slicing` forbids the operator: `at` reads
 /// like `self[i]`; `at_mut` is `&mut self[key]` but never panics.
 pub(crate) trait At {

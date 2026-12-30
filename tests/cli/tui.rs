@@ -3,10 +3,11 @@ use crate::update::{build, kill};
 use crate::update_wait::waiting_update;
 use pty_process::Size;
 use pty_process::blocking::{Command, Pty, open};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::fs;
-use std::io::{Read as _, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::num::NonZero;
+use std::os::unix::net::UnixListener;
 use std::process::Child;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -313,6 +314,36 @@ fn a_click_takes_over_the_target_in_the_question_while_a_command_is_on_show() {
 }
 
 #[test]
+fn a_run_an_update_held_starts_once_after_it() {
+    let daemon = Daemon::new("pane-held");
+    let shop = work_repo(&daemon, "shop", Some("node-app"));
+    let tasks = "[tasks.api]\ncmd = \"echo ran >> ran; sleep 300\"\n";
+    fs::write(shop.join("collie.toml"), tasks).unwrap();
+    let by_other = |args: &[&str]| {
+        let out = daemon.cmd("t:p2", args).current_dir(&shop).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    by_other(&["exec", "--name", "hold", "--", "sleep", "300"]);
+    let mut updating = waiting_update(&daemon, &build(&daemon, "second", 60), &[]);
+    let pane = Pane::open(&daemon);
+    pane.shows("hold");
+    pane.press("1api\r");
+    pane.shows("\u{2606} api \u{25be} not running");
+    pane.press("r");
+    pane.shows("api waits for a collie daemon update");
+    assert!(!shop.join("ran").exists(), "it is held");
+    by_other(&["stop", "hold"]);
+    assert!(updating.wait().unwrap().success(), "the update went through");
+    until("the held run has written", || {
+        fs::read(shop.join("ran")).is_ok_and(|text| !text.is_empty())
+    });
+    pane.shows("\u{2606} api \u{25be} [");
+    assert_eq!(fs::read_to_string(shop.join("ran")).unwrap(), "ran\n", "once");
+    drop(pane);
+    drop(daemon);
+}
+
+#[test]
 fn a_run_asked_for_right_before_quitting_starts() {
     let daemon = Daemon::new("pane-run-quit");
     let pane = Pane::open(&daemon);
@@ -355,6 +386,38 @@ fn a_selected_dib_is_renewed_and_released_and_the_others_stay() {
     );
     assert_eq!(renewed[1], before[1], "n leaves the other dib alone");
     assert_eq!(after[0]["port"], kept, "x leaves the other dib alone: {after}");
+}
+
+#[test]
+fn a_key_that_an_update_refuses_says_so_at_once() {
+    let daemon = Daemon::new("pane-refused");
+    let (ok, lease) = daemon.collie("t:p2", &["dibs", "acquire", "port"]);
+    assert!(ok, "{lease}");
+    let pane = Pane::open(&daemon);
+    pane.shows("held without a run");
+    pane.press("4");
+    pane.shows("4 next dib");
+    let (sock, behind) = (daemon.0.join("collie.sock"), daemon.0.join("behind.sock"));
+    fs::rename(&sock, &behind).unwrap();
+    let listener = UnixListener::bind(&sock).unwrap();
+    drop(thread::spawn(move || {
+        while let Ok((stream, _)) = listener.accept() {
+            let mut line = String::new();
+            _ = BufReader::new(&stream).read_line(&mut line).unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            if request["method"] == "lease.renew" {
+                let error = json!({"code": "unavailable", "message": "moving to another build"});
+                writeln!(&stream, "{}", json!({"id": 1_i32, "error": error, "resend": {}}))
+                    .unwrap();
+            } else if request["method"] != "daemon.stop" {
+                drop(thread::spawn(move || BufReader::new(stream).lines().count()));
+            }
+        }
+    }));
+    pane.press("n");
+    pane.shows("moving to another build");
+    fs::rename(&behind, &sock).unwrap();
+    drop(daemon);
 }
 
 #[test]

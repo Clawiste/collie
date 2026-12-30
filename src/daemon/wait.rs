@@ -1,9 +1,11 @@
 use super::slots::slot_holders;
-use super::{Proc, Shared, St, Stage, coded, now_ms, port_open, quiet, who};
+use super::update::{closed, moving};
+use super::{At as _, Proc, Shared, St, Stage, coded, now_ms, port_open, quiet, who};
 use crate::logs::{self, Filter};
 use crate::tui::ago;
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
+use std::pin::pin;
 use std::time::{Duration, Instant};
 use tokio::time::sleep;
 
@@ -87,6 +89,7 @@ pub(super) async fn wait(
     timeout: Option<u64>,
 ) -> Result<Value> {
     let deadline = timeout.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
+    let mut cut = pin!(closed(daemon));
     // ponytail: 100ms poll inside the daemon; drive it from the broadcast channel if latency
     // matters
     loop {
@@ -126,7 +129,17 @@ pub(super) async fn wait(
         if deadline.is_some_and(|dl| Instant::now() >= dl) {
             return Err(timeout_error(daemon, id, &proc));
         }
-        sleep(Duration::from_millis(100)).await;
+        tokio::select! {
+            () = sleep(Duration::from_millis(100)) => {}
+            () = &mut cut => {
+                let mut resend = json!({"target": id});
+                if let Some(dl) = deadline {
+                    let left = dl.saturating_duration_since(Instant::now()).as_millis();
+                    *resend.at_mut("timeout_ms") = u64::try_from(left).unwrap_or(u64::MAX).into();
+                }
+                return Err(moving(resend));
+            }
+        }
     }
 }
 

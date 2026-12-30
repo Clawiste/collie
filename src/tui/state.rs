@@ -6,7 +6,7 @@ use crate::daemon::Coded;
 use crate::daemon::pick;
 use crate::eco::Target;
 use crate::logs::Record;
-use crate::{request, request_with};
+use crate::request_with;
 use anyhow::Result;
 use ratatui_crossterm::crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use ratatui_crossterm::crossterm::execute;
@@ -253,7 +253,7 @@ impl App {
             self.sync();
         }
         let Some(since) = cursor else { return Ok(()) };
-        let reply = match request_with("logs", json!({"since": since}), false) {
+        let reply = match request_with("logs", json!({"since": since}), false, false) {
             Err(err) if !err.is::<Coded>() => return Ok(()),
             reply => reply?,
         };
@@ -348,7 +348,7 @@ impl App {
     pub(super) fn req(method: &str, it: &Item, mut params: Value) -> Result<Value> {
         *params.at_mut("target") = it.name.clone().into();
         *params.at_mut("cwd") = it.dir.to_string_lossy().into();
-        request(method, params)
+        request_with(method, params, true, false)
     }
 
     /// Reloads the stream when the shown process changed, and its results once it is an ended test
@@ -376,7 +376,7 @@ impl App {
         let Some(shown_id) = self.proc_id.clone() else {
             return;
         };
-        match request_with("logs", json!({"process": shown_id}), false) {
+        match request_with("logs", json!({"process": shown_id}), false, false) {
             Ok(reply) => {
                 self.view = serde_json::from_value::<Vec<Record>>(reply.at("records").clone())
                     .unwrap_or_default()
@@ -402,7 +402,7 @@ impl App {
         #[cfg(test)]
         crate::no_daemon_in_tests("sims");
         let tx = self.tx.clone();
-        let sims = move || match request_with("sims", json!({}), false) {
+        let sims = move || match request_with("sims", json!({}), false, true) {
             Ok(reply) => tx.send(json!({"event": "sims", "data": reply})),
             Err(err) => tx.send(json!({"event": "sims", "error": format!("simulators: {err:#}")})),
         };
@@ -450,7 +450,7 @@ impl App {
                 };
                 // With `targets` because both come on (re)connect; runs ending later arrive in
                 // `status`.
-                if reload && let Ok(reply) = request_with("history", json!({}), false) {
+                if reload && let Ok(reply) = request_with("history", json!({}), false, false) {
                     self.history = reply.at("runs").as_array().cloned().unwrap_or_default();
                 }
                 self.rebuild_items();
@@ -536,7 +536,7 @@ impl App {
         let dropped =
             frame["dropped"] == true || !ids(&self.status).is_subset(&ids(&frame["data"]));
         self.status = frame["data"].clone();
-        if dropped && let Ok(reply) = request_with("history", json!({}), false) {
+        if dropped && let Ok(reply) = request_with("history", json!({}), false, false) {
             self.history = reply.at("runs").as_array().cloned().unwrap_or_default();
         }
         self.rebuild_items();
