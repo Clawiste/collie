@@ -68,7 +68,7 @@ pub(super) const fn background(_: u32, _: bool) {}
 
 /// What ties a git command to one repo (`git rev-parse --local-env-vars`); git sets some of them
 /// for its hooks.
-const GIT_REPO_VARS: [&str; 15] = [
+pub(super) const GIT_REPO_VARS: [&str; 15] = [
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_COMMON_DIR",
     "GIT_CONFIG",
