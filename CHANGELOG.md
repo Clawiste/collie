@@ -92,6 +92,10 @@ together: move the daemon to the new build after an upgrade, with `collie daemon
 - In `collie tui`, `r` and `F` on a finished run restarted the live run of the same target. They now
   start nothing and say that a newer run is live. After a start from a picked run, the pane shows
   the new run, so the next `r` restarts that one.
+- In `collie tui`, the message after picking a simulator or device said "r to restart" also when `r`
+  would not restart the live run, such as with a finished run on show. So did the `r` button and the
+  bottom line for a live build-only run, though `r` starts a full run beside it. They now say
+  "restart" only when `r` does that.
 
 ## 0.2.0 — 2026-12-26
 

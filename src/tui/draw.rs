@@ -220,7 +220,7 @@ impl App {
         };
         let mut buttons = vec![];
         if let Some((words, only)) = self.r_runs() {
-            let icon = if running { "\u{27f3}" } else { "\u{25b6}" };
+            let icon = if self.r_restarts() { "\u{27f3}" } else { "\u{25b6}" };
             buttons.push((button(icon, &words, "r"), Some(Act::Run(only))));
             buttons.push((" ".into(), None));
         }

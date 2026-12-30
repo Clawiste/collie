@@ -350,6 +350,63 @@ fn taking_over_the_live_run_is_not_refused_with_an_ended_one_on_show() {
     assert_eq!(app.msg, "", "the person was asked about the live run and said yes");
 }
 
+#[test]
+fn a_simulator_choice_names_r_only_when_r_restarts_the_live_run() {
+    let restart = " \u{2014} applies on next run (r to restart)";
+    let later = " \u{2014} applies on next run";
+    let refused = "this run of api has ended: a newer one is live";
+    let exec = "api is a `collie exec` command: rerun it with collie exec";
+    for (shown, field, value, hint, said, why) in [
+        ("l1", "state", "running", restart, "", "the live run is on show"),
+        ("e1", "state", "running", later, refused, "a finished one is, a newer is live"),
+        ("e1", "state", "exited", "", "", "a finished one is, none is live"),
+        ("l1", "scope", "build-only", later, "", "r starts a run beside a build-only one"),
+        ("l1", "kind", "exec", later, exec, "a command named like the target is on show"),
+    ] {
+        let mut app = starting(shown);
+        let first = app.status.pointer_mut("/processes/0").unwrap();
+        *first.at_mut(field) = json!(value);
+        if value == "exited" {
+            *first.at_mut("ended_at") = json!(200_i32);
+        }
+        assert_eq!(app.applies_later(&app.current().unwrap()), hint, "{why}");
+        _ = app.key(KeyCode::Char('r'));
+        assert_eq!(app.msg, said, "{why}: what r does");
+    }
+}
+
+#[test]
+fn r_is_called_restart_only_when_it_restarts_a_live_run() {
+    for (scope, more, button, line, why) in [
+        (
+            "full",
+            None,
+            "\u{27f3} restart (r)",
+            "r restart  ",
+            "the live run is a full one",
+        ),
+        ("build-only", None, "\u{25b6} run (r)", "r run  ", "r starts a run beside it"),
+        (
+            "build-only",
+            Some("l3"),
+            "\u{27f3} restart (r)",
+            "r restart  ",
+            "a full one is live too",
+        ),
+    ] {
+        let mut app = starting("l1");
+        *app.status.pointer_mut("/processes/0").unwrap().at_mut("scope") = json!(scope);
+        let procs = app.status.at_mut("processes").as_array_mut().unwrap();
+        procs.extend(more.map(|id| run(id, "api", None)));
+        let rows = drawn(&mut app, (120, 14));
+        assert!(shows(&rows, button), "the button, {why}:\n{}", rows.join("\n"));
+        assert!(shows(&rows, line), "the bottom line, {why}:\n{}", rows.join("\n"));
+        assert!(shows(&rows, "stop (s)"), "the run on show is live, {why}");
+        _ = app.key(KeyCode::Char('r'));
+        assert_eq!(app.msg, "", "{why}: r is not refused");
+    }
+}
+
 /// The daemon's answer to the start that `starting` marked, made from what `app` shows now.
 fn answer(app: &App, code: Option<&str>) -> Value {
     let it = app.current().unwrap();

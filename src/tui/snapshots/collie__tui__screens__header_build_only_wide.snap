@@ -3,7 +3,7 @@ source: src/tui/screens.rs
 expression: terminal.backend()
 ---
 "┌running 1─────────────────────────┐one ▾ [building] (build only) quiet 9m  t1:p1  up 9m  /w/shop                       "
-"│›one [building] (build only) quiet│ ⟳ restart (r)   ■ stop (s)   ⚑ mark (m)                                            "
+"│›one [building] (build only) quiet│ ▶ run (r)   ■ stop (s)   ⚑ mark (m)                                                "
 "│   t1:p1                          │┌ logs  problems ✗1 ⚠2 (+2) ────────────────────────────────────────────────── one ┐"
 "│                                  ││filter   search    level all  err  warn  info  source all  build  out  err    meta│"
 "│held without a run                ││                                                                                  │"
@@ -35,4 +35,4 @@ expression: terminal.backend()
 "│                                  ││                                                                                  │"
 "│                                  ││                                                                                  │"
 "└──────────────────────────────────┘└──────────────────────────────────────────────────────────────────────────────────┘"
-"↑/↓ run  ←/→ section  r restart  1 target  tab next                                                               ? keys"
+"↑/↓ run  ←/→ section  r run  1 target  tab next                                                                   ? keys"

@@ -289,13 +289,7 @@ impl App {
         // `run` goes by name, so it would restart the target's live run. `Take` is the answer to a
         // question about that very run.
         let ended = self.shown().is_some_and(|proc| !proc["ended_at"].is_null());
-        let live = |proc: &Value| {
-            matches!(text(&proc["state"]), "running" | "building" | "queued")
-                && proc["scope"] != "build-only"
-                && of(proc, &it)
-        };
-        let mut procs = self.status.at("processes").as_array().into_iter().flatten();
-        if !take && ended && procs.any(live) {
+        if !take && ended && self.run_replaces(&it) {
             self.msg = format!("this run of {} has ended: a newer one is live", it.name);
             return;
         }
@@ -324,6 +318,21 @@ impl App {
                 "error": error, "from": from}))
         };
         drop(thread::spawn(run));
+    }
+
+    /// Whether a live run of `it` is one that `run` would restart: not a build-only one.
+    pub(super) fn run_replaces(&self, it: &Item) -> bool {
+        let live = |proc: &Value| {
+            matches!(text(&proc["state"]), "running" | "building" | "queued")
+                && proc["scope"] != "build-only"
+                && of(proc, it)
+        };
+        self.status.at("processes").as_array().into_iter().flatten().any(live)
+    }
+
+    /// Whether `r` restarts a live run, rather than starting one or refusing.
+    pub(super) fn r_restarts(&self) -> bool {
+        self.live() && !self.shown_exec() && self.current().is_some_and(|it| self.run_replaces(&it))
     }
 
     /// The id of the picked run when it is one of `it`: what a start of `it` was made from.
