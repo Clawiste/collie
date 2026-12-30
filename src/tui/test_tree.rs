@@ -1,7 +1,7 @@
 use super::fmt::{SEP, ago, secs, text, text_form};
 use super::{Act, App, ContainerTab, Focus, OnFailure, TestRow, TestRows, TreeRow};
-use crate::daemon::{At as _, now_ms};
-use crate::request;
+use crate::daemon::{At as _, Coded, now_ms};
+use crate::request_with;
 use ratatui_core::layout::Rect;
 use ratatui_core::style::Stylize as _;
 use ratatui_core::terminal::Frame;
@@ -178,7 +178,12 @@ impl App {
         if !ended_test || self.report_data.as_ref().is_some_and(|(shown_id, _)| *shown_id == id) {
             return;
         }
-        let results = request("tests", json!({"process": id})).unwrap_or_default();
+        let results = match request_with("tests", json!({"process": id}), false) {
+            Ok(reply) => reply,
+            Err(err) if err.is::<Coded>() => Value::Null,
+            // The daemon is gone: asked again once it's back.
+            Err(_) => return,
+        };
         self.report_data = Some((id, Rc::new(results)));
         let failed = self.shown().and_then(|proc| proc.at("tests").at("failed").as_u64());
         if failed > Some(0)
@@ -208,8 +213,13 @@ impl App {
             if self.results.get(&target.name).is_some_and(|(id, _)| *id == newest) {
                 continue;
             }
-            let results =
-                request("tests", json!({"target": target.name, "cwd": dir})).unwrap_or_default();
+            let params = json!({"target": target.name, "cwd": dir});
+            let results = match request_with("tests", params, false) {
+                Ok(reply) => reply,
+                Err(err) if err.is::<Coded>() => Value::Null,
+                // As in `load_report`.
+                Err(_) => return,
+            };
             drop(self.results.insert(target.name.clone(), (newest, Rc::new(results))));
         }
     }

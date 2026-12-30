@@ -158,6 +158,38 @@ fn a_failed_test_run_leaves_the_logs_that_the_person_chose() {
 }
 
 #[test]
+fn a_daemon_stopped_while_the_pane_is_open_stays_stopped() {
+    let daemon = Daemon::new("pane-stop");
+    let pane = Pane::open(&daemon);
+    pane.shows("\u{25be} not running");
+    pane.press("1test\u{1b}[B\r");
+    pane.shows("\u{2606} test \u{25be} not running");
+    let listed = || {
+        let screen = pane.terminal.lock().unwrap().screen().contents();
+        let rows = screen.lines().map(|line| line.chars().take(36).collect::<String>());
+        rows.filter(|row| row.contains("test ") && row.contains(" \u{2717} 1 failed "))
+            .count()
+    };
+    pane.press("r");
+    pane.shows("all tests");
+    pane.press("r3");
+    until("recent lists both failed runs", || listed() == 2);
+    // The pane falls back to the first run, whose results it hasn't got, when the second goes.
+    assert!(daemon.collie("t:p2", &["daemon", "stop"]).0, "it stops");
+    pane.shows("daemon gone");
+    let (_, again) = daemon.collie("t:p2", &["daemon", "stop"]);
+    assert_eq!(again["running"], false, "the pane started no daemon: {again}");
+
+    assert!(daemon.collie("t:p2", &["status"]).0, "a command starts one");
+    until("the pane reconnects", || {
+        !pane.terminal.lock().unwrap().screen().contents().contains("daemon gone")
+    });
+    pane.press("2");
+    pane.shows("all tests");
+    drop(daemon);
+}
+
+#[test]
 fn recent_shows_a_run_as_it_ends_and_stays_open_in_the_next_pane() {
     let daemon = Daemon::new("pane-recent");
     let mut pane = Pane::open(&daemon);

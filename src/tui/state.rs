@@ -244,7 +244,8 @@ impl App {
     }
 
     /// Picks process `id` and, given a `cursor`, loads its log from there, that record on top: the
-    /// view holds only the last records. Err when the log is gone (pruned).
+    /// view holds only the last records. Err when the log is gone (pruned); without a daemon, which
+    /// the bottom line says, the log on show stays.
     pub(super) fn show_record(&mut self, id: String, cursor: Option<&str>) -> Result<()> {
         (self.recent_from, self.run_sel) = (None, RunSel::Shown);
         if self.proc_id.as_ref() != Some(&id) {
@@ -252,7 +253,10 @@ impl App {
             self.sync();
         }
         let Some(since) = cursor else { return Ok(()) };
-        let reply = request("logs", json!({"since": since}))?;
+        let reply = match request_with("logs", json!({"since": since}), false) {
+            Err(err) if !err.is::<Coded>() => return Ok(()),
+            reply => reply?,
+        };
         let recs =
             serde_json::from_value::<Vec<Record>>(reply.at("records").clone()).unwrap_or_default();
         self.view = recs.into_iter().take(VIEW_CAP).map(Some).collect();
@@ -372,7 +376,7 @@ impl App {
         let Some(shown_id) = self.proc_id.clone() else {
             return;
         };
-        match request("logs", json!({"process": shown_id})) {
+        match request_with("logs", json!({"process": shown_id}), false) {
             Ok(reply) => {
                 self.view = serde_json::from_value::<Vec<Record>>(reply.at("records").clone())
                     .unwrap_or_default()
@@ -381,7 +385,10 @@ impl App {
                     .collect();
             }
             Err(err) => {
-                self.msg = format!("{err:#}");
+                // Any other error is a daemon that is gone, which the bottom line says.
+                if err.is::<Coded>() {
+                    self.msg = format!("{err:#}");
+                }
                 // Unloaded, so the next status retries instead of waiting on the process's next
                 // line.
                 self.proc_id = None;
