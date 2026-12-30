@@ -1,6 +1,6 @@
 use super::sidebar::no_targets;
 use super::state::pin_error;
-use super::{Act, App, ContainerTab, Expanded, Focus, Input, Item, Meta, Prompt, Recent, TestRow};
+use super::{Act, App, ContainerTab, Expanded, Focus, Input, Item, Meta, Prompt, TestRow};
 use crate::STALE;
 use crate::daemon::{At as _, coded, now_ms};
 use crate::eco::Level;
@@ -19,11 +19,11 @@ use std::rc::Rc;
 use std::sync::{LazyLock, mpsc};
 
 const ROOT: &str = "/w/shop";
-const HEIGHT: u16 = 34;
+pub(super) const HEIGHT: u16 = 34;
 const LOG_START: u64 = 45_240_000;
 static STARTED: LazyLock<u64> = LazyLock::new(now_ms);
 
-fn check(name: &str, app: &mut App, height: u16) {
+pub(super) fn check(name: &str, app: &mut App, height: u16) {
     for (size, width) in [("wide", 120), ("narrow", 60)] {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         _ = terminal.draw(|frame| app.draw(frame)).unwrap();
@@ -47,7 +47,7 @@ fn target(name: &str, ecosystem: &str, kind: &str) -> Value {
         "needs_port": false, "port": null, "target_dir": null})
 }
 
-fn with(mut base: Value, extra: &Value) -> Value {
+pub(super) fn with(mut base: Value, extra: &Value) -> Value {
     base.as_object_mut().unwrap().extend(extra.as_object().cloned().unwrap());
     base
 }
@@ -59,12 +59,12 @@ fn proc(id: &str, name: &str, minutes: u64, extra: &Value) -> Value {
     with(base, extra)
 }
 
-fn run(id: &str, name: &str, minutes: u64, took: u64, extra: &Value) -> Value {
+pub(super) fn run(id: &str, name: &str, minutes: u64, took: u64, extra: &Value) -> Value {
     let ended = json!({"ended_at": ago(minutes)});
     with(proc(id, name, minutes.saturating_add(took), &ended), extra)
 }
 
-fn status() -> Value {
+pub(super) fn status() -> Value {
     json!({
         "processes": [
             proc("api1", "api", 12, &json!({"port": 3001_i32})),
@@ -178,7 +178,7 @@ fn problems() -> Value {
     })
 }
 
-fn shop_with(shown: &str, status: &Value) -> App {
+pub(super) fn shop_with(shown: &str, status: &Value) -> App {
     let mut app = empty();
     app.local = [
         target("api", "cargo", "binary"),
@@ -213,7 +213,7 @@ fn shop_with(shown: &str, status: &Value) -> App {
     app
 }
 
-fn shop(shown: &str) -> App {
+pub(super) fn shop(shown: &str) -> App {
     shop_with(shown, &status())
 }
 
@@ -222,7 +222,7 @@ fn shop_showing(proc: &Value) -> App {
     shop_with(proc["id"].as_str().unwrap(), &one)
 }
 
-fn empty() -> App {
+pub(super) fn empty() -> App {
     let mut app = App::new(mpsc::channel().0, ROOT.into());
     app.meta = Meta::default();
     app.sidebar = true;
@@ -238,7 +238,7 @@ fn log(app: &mut App, second: u64, source: &str, level: &str, line: &str) {
     app.on_event(&json!({"event": "log", "data": data}));
 }
 
-fn with_logs() -> App {
+pub(super) fn with_logs() -> App {
     let mut app = shop("api1");
     log(&mut app, 0, "build", "info", "   Compiling shop v0.4.0 (/w/shop)");
     let unused = "warning: unused variable: `currency`\n --> src/money.rs:7:9\n  |\n\
@@ -604,17 +604,6 @@ fn a_star_is_a_click_area_of_its_own() {
 }
 
 #[test]
-fn a_hidden_sidebar() {
-    let mut app = with_logs();
-    app.sidebar = false;
-    app.focus = Focus::Logs;
-    check("sidebar_hidden", &mut app, HEIGHT);
-    let mut idle = empty();
-    idle.sidebar = false;
-    check("sidebar_hidden_none", &mut idle, HEIGHT);
-}
-
-#[test]
 fn the_tests_tab() {
     let mut app = shop("rust1");
     for code in [KeyCode::Char('2'), KeyCode::Down] {
@@ -736,53 +725,6 @@ fn the_tests_tab_without_results() {
         _ = ended.key(KeyCode::Char('2'));
         check(&format!("tests_{name}"), &mut ended, HEIGHT);
     }
-}
-
-#[test]
-fn the_recent_runs() {
-    let idle = with(status(), &json!({"processes": [], "leases": [], "queue": []}));
-    let sources = [("recent", status()), ("recent_nothing_live", idle)];
-    for (name, status) in sources {
-        let mut app = shop_with("core1", &status);
-        app.history.extend([
-            run(
-                "api0",
-                "api",
-                185,
-                30,
-                &json!({"dir": "/w/shop-fix", "state": "crashed",
-                "signal": 9_i32, "branch": "feature/export"}),
-            ),
-            run(
-                "ios0",
-                "ShopApp",
-                300,
-                2,
-                &json!({"kind": "app", "state": "exited",
-                "code": 0_i32, "scope": "build-only"}),
-            ),
-            run("blog0", "site", 1, 2, &json!({"dir": "/w/blog", "state": "exited"})),
-            run("e2e0", "e2e", 4000, 2, &json!({"kind": "test", "state": "timed-out"})),
-        ]);
-        app.focus = Focus::Running;
-        app.rebuild_items();
-        check(&format!("{name}_folded"), &mut app, HEIGHT);
-        app.recent = Recent::Open(6);
-        app.rebuild_items();
-        check(&format!("{name}_open"), &mut app, HEIGHT);
-    }
-}
-
-#[test]
-fn the_dibs_tab() {
-    let mut app = shop("api1");
-    (app.tab, app.focus, app.dibs_sel) = (Focus::Dibs, Focus::Dibs, 1);
-    check("dibs", &mut app, HEIGHT);
-    app.prompt = Some(Prompt::Lease(8));
-    check("dibs_prompt", &mut app, HEIGHT);
-    let mut idle = empty();
-    (idle.tab, idle.focus) = (Focus::Dibs, Focus::Dibs);
-    check("dibs_none", &mut idle, HEIGHT);
 }
 
 #[test]

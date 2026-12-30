@@ -38,6 +38,9 @@ mod picker;
 mod problems;
 #[cfg(test)]
 mod recent_tests;
+mod running;
+#[cfg(test)]
+mod running_screens;
 #[cfg(test)]
 mod screens;
 mod sidebar;

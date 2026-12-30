@@ -60,7 +60,8 @@ or `ADMIN` for them. When it says anything else, or you can't tell, follow
   `Proc`/`State`/`Daemon` and their fields stay in `src/daemon.rs`.
 - TUI: a view (a tab, a pane) is one file in `src/tui/` holding its `draw_*` and the `impl App`
   methods that build its rows; key and mouse handling stay in `tui/input.rs`, `act` and its
-  sub-dispatchers in `tui/act.rs`; `App`'s fields stay in `src/tui.rs`.
+  sub-dispatchers in `tui/act.rs`; `App`'s fields stay in `src/tui.rs`. The running list is two
+  files: `tui/running.rs` builds its rows, `tui/sidebar.rs` draws them.
   The pop-up list (targets, runtimes, devices) is `tui/picker.rs`: its drawing, rows and, unlike a
   view, keys.
 - CLI: `src/main.rs` keeps `main`, the clap definitions, the dispatch and the daemon client; each
@@ -241,8 +242,8 @@ A behaviour change comes with a test of it that fails without the change.
 ### Screens
 
 - `src/tui/screens.rs` draws every screen of the pane at a wide and a narrow size and compares it
-  with `src/tui/snapshots/`. A new screen or state gets a `check` there. The snapshots hold text and
-  layout, not colours.
+  with `src/tui/snapshots/`; those of the running list are in `src/tui/running_screens.rs`. A new
+  screen or state gets a `check` there. The snapshots hold text and layout, not colours.
 - A changed screen fails the test and shows the difference. Write the new snapshots with
   `INSTA_UPDATE=always cargo test --locked screens`, then read `git diff src/tui/snapshots/` line by
   line, as you would code; with [cargo-insta](https://insta.rs) installed, `cargo insta review` shows
