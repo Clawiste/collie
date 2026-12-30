@@ -84,10 +84,16 @@ impl App {
         let label = |run: &Value| {
             let dir = Path::new(text(&run["dir"]));
             let name = text(&run["target"]);
-            if inside(&self.root, dir) {
+            let worktree = run["worktree"].as_str().map(Path::new);
+            let in_git = self.repo(&self.root).is_some();
+            let own = match worktree {
+                Some(of_run) if in_git => of_run == self.root,
+                _ => inside(&self.root, dir),
+            };
+            if own {
                 return name.to_owned();
             }
-            let of_dir = dir.file_name().unwrap_or_default().to_string_lossy();
+            let of_dir = worktree.unwrap_or(dir).file_name().unwrap_or_default().to_string_lossy();
             format!("{name} {}", run["branch"].as_str().unwrap_or(&of_dir))
         };
         // Runs that ended since don't push the picked one out of the group.
@@ -535,6 +541,78 @@ mod tests {
                 ("other worktrees", "live-ours"),
                 ("other projects", "live-theirs")
             ]
+        );
+    }
+
+    #[test]
+    fn a_recent_run_of_another_worktree_says_its_branch_or_else_that_worktrees_folder() {
+        let labels = |root: &str, repo: Option<&str>, runs: &[(&str, Option<&str>, Value)]| {
+            let mut app = App::new(mpsc::channel().0, root.into());
+            app.repos.borrow_mut().extend([
+                (root.into(), repo.map(PathBuf::from)),
+                ("/w/fix".into(), repo.map(PathBuf::from)),
+            ]);
+            app.status = json!({"processes": []});
+            app.history = runs
+                .iter()
+                .zip((1..=runs.len()).rev())
+                .map(|((dir, worktree, branch), ended)| {
+                    let stored = if *dir == "/w/other" {
+                        Some("/w/other/.git")
+                    } else {
+                        repo
+                    };
+                    json!({"id": ended.to_string(), "target": "hi", "dir": dir, "repo": stored,
+                        "worktree": worktree, "branch": branch, "ended_at": ended})
+                })
+                .collect();
+            app.recent = Recent::Open(runs.len());
+            app.rebuild_items();
+            app.running
+                .iter()
+                .filter_map(|row| match row {
+                    RunRow::RecentRun(_, label) => Some(label.clone()),
+                    RunRow::Section(_)
+                    | RunRow::Gap
+                    | RunRow::Run(..)
+                    | RunRow::About(_)
+                    | RunRow::Slot(..)
+                    | RunRow::Dib(..)
+                    | RunRow::HeldAlone
+                    | RunRow::Alone(_)
+                    | RunRow::Folded(..)
+                    | RunRow::Unfolded { .. } => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let nested = "/w/repo/.claude/worktrees/x";
+        let detached = "/w/repo/.claude/worktrees/y";
+        let runs = [
+            ("/w/repo", Some("/w/repo"), json!("main")),
+            ("/w/repo/crates/a", Some("/w/repo"), json!("main")),
+            (nested, Some(nested), json!("fix-nested")),
+            ("/w/repo/.claude/worktrees/y/app", Some(detached), Value::Null),
+            ("/w/fix", Some("/w/fix"), json!("fix-beside")),
+            (nested, None, json!("fix-nested")),
+            ("/w/gone/app", Some("/w/gone"), Value::Null),
+            ("/w/other", Some("/w/other"), json!("main")),
+        ];
+        assert_eq!(
+            labels("/w/repo", Some("/w/repo/.git"), &runs),
+            [
+                "hi",
+                "hi",
+                "hi fix-nested",
+                "hi y",
+                "hi fix-beside",
+                "hi",
+                "hi gone"
+            ]
+        );
+        assert_eq!(
+            labels("/w/plain", None, &[("/w/plain/sub", Some("/w/plain/sub"), Value::Null)]),
+            ["hi"],
+            "a subfolder of a pane outside git"
         );
     }
 

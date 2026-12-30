@@ -48,6 +48,9 @@ together: move the daemon to the new build after an upgrade, with `collie daemon
   list, "recent", instead of a History tab: one line with the last run to end, which `3` or a click
   opens and folds. The pane remembers which. Finished runs of other projects are no longer listed.
   Those of a worktree that has since been deleted are, if they started after the upgrade.
+- In `collie tui`, a run under "recent" from a worktree inside the repo's folder, such as
+  `.claude/worktrees/x`, now says its branch like one from a worktree beside the repo, so it no
+  longer looks like the repo's own.
 - In `collie tui`, `r` on a run of a deleted folder could start a target of the same name from a
   folder above it. It is now refused, and the message names the folder.
 - `run`, `exec`, `history` and `status --json` show the git dir that all worktrees of a process's repo
