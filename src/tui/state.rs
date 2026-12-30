@@ -399,6 +399,8 @@ impl App {
 
     /// Asks the daemon for the simulator runtimes and the devices, in the background.
     fn fetch_sims(&self) {
+        #[cfg(test)]
+        crate::no_daemon_in_tests("sims");
         let tx = self.tx.clone();
         let sims = move || match request_with("sims", json!({}), false) {
             Ok(reply) => tx.send(json!({"event": "sims", "data": reply})),
@@ -566,6 +568,12 @@ mod tests {
     use ratatui_crossterm::crossterm::event::KeyCode;
     use std::mem;
     use std::sync::mpsc;
+
+    #[test]
+    #[should_panic(expected = "a unit test sent `sims` to the collie daemon")]
+    fn a_unit_test_that_would_fetch_simulators_in_the_background_fails() {
+        App::new(mpsc::channel().0, "/w".into()).fetch_sims();
+    }
 
     #[test]
     fn a_record_past_the_cap_shifts_the_cached_log_rows() {

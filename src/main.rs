@@ -739,6 +739,8 @@ pub(crate) fn send_with(
     start: bool,
     gives_up: Option<Instant>,
 ) -> Result<impl Iterator<Item = Result<Value>> + use<>> {
+    #[cfg(test)]
+    no_daemon_in_tests(method);
     if params.at("cwd").is_null() {
         *params.at_mut("cwd") = env::current_dir()?.to_string_lossy().into();
     }
@@ -807,6 +809,14 @@ pub(crate) fn send_with(
     }))
 }
 
+#[cfg(test)]
+pub(crate) fn no_daemon_in_tests(method: &str) {
+    panic!(
+        "a unit test sent `{method}` to the collie daemon: move what it tests into a pure fn that \
+        needs none"
+    );
+}
+
 pub(crate) fn request(method: &str, params: Value) -> Result<Value> {
     request_with(method, params, true)
 }
@@ -822,6 +832,12 @@ pub(crate) fn request_with(method: &str, params: Value, start: bool) -> Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[should_panic(expected = "a unit test sent `status` to the collie daemon")]
+    fn a_unit_test_cannot_reach_the_daemon() {
+        drop(request_with("status", json!({}), false));
+    }
 
     #[test]
     fn warns_only_about_a_daemon_older_than_the_client() {
