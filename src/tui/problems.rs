@@ -48,6 +48,8 @@ impl App {
             return;
         }
         self.fetching = true;
+        #[cfg(test)]
+        crate::no_daemon_in_tests("problems");
         let tx = self.tx.clone();
         drop(thread::spawn(move || {
             drop(tx.send(match request_with("problems", json!({"rescan": rescan}), false) {
@@ -426,6 +428,13 @@ fn problem_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    #[should_panic(expected = "a unit test sent `problems` to the collie daemon")]
+    fn a_unit_test_that_would_fetch_problems_in_the_background_fails() {
+        App::new(mpsc::channel().0, "/w".into()).fetch_problems(false);
+    }
 
     #[test]
     fn problems_group_by_file_errors_and_new_first() {
