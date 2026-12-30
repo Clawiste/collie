@@ -103,7 +103,8 @@ fn forward_env(
 /// `run`'s `params` start it here: held by `<holder>@<this host>`, never offloaded again
 /// (`offload: "never"`), with the env `forward_env` keeps (`home`, `prefixes`: this side of
 /// `[remote] paths`), and for a simulator target the kind and slim setting stored here (`choice`)
-/// unless the run picks its own.
+/// unless the run picks its own. `forwarded` says that its cwd may be missing there: a dir that git
+/// ignores isn't copied.
 fn forward_request(
     target: &Target,
     params: &Value,
@@ -121,6 +122,7 @@ fn forward_request(
     *forwarded.at_mut("terminal") = Value::Null;
     *forwarded.at_mut("within") = Value::Null;
     *forwarded.at_mut("offload") = "never".into();
+    *forwarded.at_mut("forwarded") = true.into();
     for key in ["device", "runtime", "slim"].into_iter().filter(|_| choice.is_object()) {
         if forwarded.at(key).is_null() {
             *forwarded.at_mut(key) = choice[key].clone();
@@ -736,6 +738,7 @@ mod tests {
         );
         assert_eq!(forwarded["terminal"], Value::Null, "t7 is a terminal of this machine");
         assert_eq!(forwarded["within"], Value::Null, "job-1 is a run of this machine");
+        assert_eq!(forwarded["forwarded"], true, "its cwd may be missing there");
         assert_eq!(
             (&forwarded["device"], &forwarded["runtime"]),
             (&Value::Null, &Value::Null),

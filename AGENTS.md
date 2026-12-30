@@ -339,7 +339,9 @@ the same change.
   `collie daemon update`. That handover is the one place where two builds meet: the old build writes
   it, the new build reads it. It starts with a format number, and a build reads only its own number,
   so an update across a changed format is refused and the user restarts instead. Raise the number
-  with any change to its shape. It gets no aliases, defaults or readers for older formats either.
+  with any change to its shape, except an added `Option` that both builds can do without: that keeps
+  it, with a test that a handover without it still loads. It gets no aliases, defaults or readers for
+  older formats either.
 - Saved state lives in the state dir: `leases.json`, `devices.json`, `sims.json`, `pins.json`,
   `history.jsonl`, `prepared.json`, `stale-warned.json`, `desktop.json`, the pane's `tui.json`,
   and on a remote `copies/`, a private git index per copy.

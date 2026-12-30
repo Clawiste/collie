@@ -1,6 +1,8 @@
-use crate::harness::{Daemon, lines};
+use crate::harness::{Daemon, lines, work_repo};
 use serde_json::Value;
+use std::fs;
 use std::path::Path;
+use std::process::Command;
 
 #[test]
 fn an_earlier_runs_log_stays_readable_through_history() {
@@ -29,6 +31,48 @@ fn an_earlier_runs_log_stays_readable_through_history() {
         "{}",
         String::from_utf8_lossy(&out.stdout)
     );
+}
+
+#[test]
+fn a_run_stores_the_repo_its_worktree_belongs_to_and_null_outside_git() {
+    let daemon = Daemon::new("history-repo");
+    let repo = work_repo(&daemon, "history-repo", None);
+    for args in [
+        &["commit", "-q", "--allow-empty", "-m", "init"][..],
+        &["worktree", "add", "-q", "../linked"],
+    ] {
+        let status = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status();
+        assert!(status.unwrap().success(), "git {args:?}");
+    }
+    let linked = repo.parent().unwrap().join("linked");
+    let plain = daemon.0.join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    let stored = |dir: &Path| {
+        // The daemon, started by the first call, finds no repo above the state dir: without the
+        // ceiling it would find collie's own.
+        let out = daemon
+            .cmd("t:p1", &["exec", "--name", "say", "--wait", "--", "echo", "hi"])
+            .current_dir(dir)
+            .env("GIT_CEILING_DIRECTORIES", fs::canonicalize(&daemon.0).unwrap())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let (ok, history) = daemon.collie_in(dir, &["history", "say"]);
+        assert!(ok, "{history}");
+        history["runs"][0].as_object().unwrap().get("repo").cloned()
+    };
+    let (in_repo, in_linked, outside) = (stored(&repo), stored(&linked), stored(&plain));
+    drop(daemon);
+    let common = Some(Value::from(repo.join(".git").to_str().unwrap()));
+    assert_eq!(in_repo, common);
+    assert_eq!(in_linked, common, "a linked worktree's run stores the main repo's git dir");
+    assert_eq!(outside, Some(Value::Null), "not the folder itself");
 }
 
 #[test]

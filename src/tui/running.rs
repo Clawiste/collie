@@ -48,7 +48,7 @@ impl App {
                     dir: text(&proc["dir"]).into(),
                     local: false,
                 };
-                (self.place(&it.dir, section(&self.root, &it, Some(proc))), proc.clone())
+                (self.place(proc, section(&self.root, &it, Some(proc))), proc.clone())
             })
             .collect();
         running.sort_by_key(|(section, _)| SECTIONS.iter().position(|x| x == section));
@@ -78,7 +78,7 @@ impl App {
             .iter()
             .filter(|run| {
                 let dir = Path::new(text(&run["dir"]));
-                inside(&self.root, dir) || self.place(dir, "elsewhere") == "other worktrees"
+                inside(&self.root, dir) || self.place(run, "elsewhere") == "other worktrees"
             })
             .collect();
         let label = |run: &Value| {
@@ -249,12 +249,14 @@ impl App {
     }
 
     /// `section` as `section()` gives it, with `elsewhere` split into the repo's other worktrees
-    /// and other projects.
-    fn place(&self, dir: &Path, section: &'static str) -> &'static str {
+    /// and other projects. `run`'s repo is the one stored when it started, else its dir's.
+    fn place(&self, run: &Value, section: &'static str) -> &'static str {
+        let repo = || {
+            let stored = run["repo"].as_str().map(PathBuf::from);
+            stored.or_else(|| self.repo(Path::new(text(&run["dir"]))))
+        };
         match section {
-            "elsewhere"
-                if self.repo(dir).is_some_and(|repo| self.repo(&self.root) == Some(repo)) =>
-            {
+            "elsewhere" if repo().is_some_and(|its| self.repo(&self.root) == Some(its)) => {
                 "other worktrees"
             }
             "elsewhere" => "other projects",
@@ -460,6 +462,80 @@ mod tests {
         drop(app.history.pop());
         app.rebuild_items();
         assert_eq!(app.run, None);
+    }
+
+    #[test]
+    fn a_run_belongs_to_the_repo_stored_with_it_also_once_its_worktree_is_gone() {
+        let mut app = App::new(mpsc::channel().0, "/w/repo".into());
+        let run = |id: &str, dir: &str, repo: Option<&str>, ended: Option<u64>| {
+            json!({
+                "id": id, "target": id, "dir": dir, "branch": "fix/it", "repo": repo,
+                "holder": "w1:p1", "ended_at": ended
+            })
+        };
+        let (ours, theirs) = (Some("/w/repo/.git"), Some("/w/other/.git"));
+        app.repos.borrow_mut().extend([
+            ("/w/repo".into(), ours.map(Into::into)),
+            ("/w/fix".into(), ours.map(Into::into)),
+            ("/w/now-theirs".into(), theirs.map(Into::into)),
+            ("/w/now-ours".into(), ours.map(Into::into)),
+            ("/w/gone".into(), None),
+            ("/w/gone-too".into(), None),
+        ]);
+        app.status = json!({"processes": [
+            run("live-ours", "/w/now-theirs", ours, None),
+            run("live-theirs", "/w/now-ours", theirs, None),
+        ]});
+        // Saved before collie stored the repo.
+        let mut older = run("gone-older", "/w/gone", None, Some(3));
+        drop(older.as_object_mut().unwrap().remove("repo"));
+        app.history = vec![
+            run("gone-ours", "/w/gone", ours, Some(8)),
+            run("gone-theirs", "/w/gone-too", theirs, Some(7)),
+            run("reused-by-them", "/w/now-theirs", ours, Some(6)),
+            run("reused-by-us", "/w/now-ours", theirs, Some(5)),
+            run("fix-older", "/w/fix", None, Some(4)),
+            older,
+        ];
+        app.recent = Recent::Open(10);
+        app.rebuild_items();
+        let recent: Vec<&str> = app
+            .running
+            .iter()
+            .filter_map(|row| {
+                if let RunRow::RecentRun(_, label) = row {
+                    Some(&**label)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(
+            recent,
+            [
+                "gone-ours fix/it",
+                "reused-by-them fix/it",
+                "fix-older fix/it"
+            ]
+        );
+        let live: Vec<(&str, &str)> = app
+            .running
+            .iter()
+            .filter_map(|row| {
+                if let RunRow::Run(section, proc) = row {
+                    Some((*section, text(&proc["id"])))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(
+            live,
+            [
+                ("other worktrees", "live-ours"),
+                ("other projects", "live-theirs")
+            ]
+        );
     }
 
     #[test]
