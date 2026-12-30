@@ -1,4 +1,4 @@
-use super::{Act, App, ContainerTab, Focus, RECENT_STEP, Recent, RunSel};
+use super::{Act, App, ContainerTab, Focus, Item, RECENT_STEP, Recent, RunSel};
 use crate::daemon::At as _;
 use ratatui_core::backend::TestBackend;
 use ratatui_core::terminal::Terminal;
@@ -286,6 +286,166 @@ fn a_click_on_the_line_of_recent_opens_and_folds_it() {
     click(&mut app, &opened, "\u{25be} recent");
     assert!(app.recent == Recent::Folded, "a click folds it");
     assert_eq!(app.run.as_deref(), Some("l1"), "neither changes the run on show");
+}
+
+/// `pane_showing` `shown`, with a failed test, and its target marked as being started, so that a
+/// start that isn't refused ends there and sends the daemon nothing.
+fn starting(shown: &str) -> App {
+    let mut app = pane_showing(shown);
+    let results = json!({"tests": [{"id": "a", "name": "a", "status": "failed"}]});
+    app.report_data = Some((shown.into(), results.into()));
+    let it = app.current().unwrap();
+    app.starting.push((it, vec![]));
+    app
+}
+
+#[test]
+fn r_and_f_on_an_ended_run_leave_the_live_run_of_the_same_target_alone() {
+    let refused = "this run of api has ended: a newer one is live";
+    for state in ["running", "building", "queued"] {
+        for (key, button) in [('r', "(r)"), ('F', "(F)")] {
+            let mut app = starting("e1");
+            *app.status.pointer_mut("/processes/0/state").unwrap() = json!(state);
+            _ = app.key(KeyCode::Char(key));
+            assert_eq!(app.msg, refused, "{state}: {key}");
+            app.msg.clear();
+            let rows = drawn(&mut app, (120, 14));
+            click(&mut app, &rows, button);
+            assert_eq!(app.msg, refused, "{state}: a click on {button}");
+        }
+    }
+}
+
+#[test]
+fn r_and_f_start_as_before_unless_an_ended_run_hides_a_live_one() {
+    for key in ['r', 'F'] {
+        for (shown, field, value, why) in [
+            ("l1", "state", "running", "the live run itself is on show"),
+            ("e1", "state", "exited", "no run of the target is live"),
+            ("e1", "dir", "/other", "the live run is of another folder's target"),
+            ("e1", "scope", "build-only", "the live run only builds"),
+        ] {
+            let mut app = starting(shown);
+            let first = app.status.pointer_mut("/processes/0").unwrap();
+            *first.at_mut(field) = json!(value);
+            if value == "exited" {
+                *first.at_mut("ended_at") = json!(200_i32);
+            }
+            _ = app.key(KeyCode::Char(key));
+            let said = if shown == "l1" && key == 'F' {
+                "this run isn't over: F reruns the failed tests once it is"
+            } else {
+                ""
+            };
+            assert_eq!(app.msg, said, "{key}: {why}");
+        }
+    }
+}
+
+#[test]
+fn taking_over_the_live_run_is_not_refused_with_an_ended_one_on_show() {
+    let mut app = starting("e1");
+    let it = app.current().unwrap();
+    app.act(Act::Take(it, vec![]));
+    assert_eq!(app.msg, "", "the person was asked about the live run and said yes");
+}
+
+/// The daemon's answer to the start that `starting` marked, made from what `app` shows now.
+fn answer(app: &App, code: Option<&str>) -> Value {
+    let it = app.current().unwrap();
+    json!({"event": "ran", "name": it.name, "dir": it.dir.to_string_lossy(), "code": code,
+        "error": code, "from": app.picked_of(&it)})
+}
+
+#[test]
+fn r_on_a_picked_run_shows_the_new_run_so_that_the_next_r_is_not_refused() {
+    let mut app = starting("l1");
+    let mut old = "l1";
+    for new in ["l3", "l4", "l5"] {
+        let ran = answer(&app, None);
+        app.on_ran(&ran);
+        assert_eq!(app.run, None, "{new}: nothing is picked");
+        assert_eq!(app.current().unwrap().name, "api", "{new}: before `status` has the new run");
+
+        app.status = json!({"processes": [run("l2", "web", None), run(new, "api", None)]});
+        app.history.insert(0, run(old, "api", Some(200)));
+        app.rebuild_items();
+        assert_eq!(app.shown().unwrap()["id"], new);
+        loaded(&mut app, new);
+        app.starting.push((app.current().unwrap(), vec![]));
+        app.msg.clear();
+        _ = app.key(KeyCode::Char('r'));
+        assert_eq!(app.msg, "", "{new}: r is not refused");
+        old = new;
+    }
+}
+
+#[test]
+fn a_start_leaves_alone_what_the_person_moved_to_before_the_answer() {
+    let mut app = starting("l1");
+    let ran = answer(&app, None);
+    app.run = Some("l2".into());
+    app.on_ran(&ran);
+    assert_eq!(app.run.as_deref(), Some("l2"), "another run was picked meanwhile");
+    assert!(app.starting.is_empty(), "the start was answered");
+
+    let mut chosen = starting("l1");
+    let answered = answer(&chosen, None);
+    let web = Item {
+        name: "web".into(),
+        dir: "/w".into(),
+        local: false,
+    };
+    (chosen.sel, chosen.run) = (Some(web), None);
+    chosen.on_ran(&answered);
+    assert_eq!(chosen.current().unwrap().name, "web", "another target was chosen meanwhile");
+
+    let api = Item {
+        name: "api".into(),
+        dir: "/w".into(),
+        local: false,
+    };
+    assert_eq!(app.picked_of(&api), None, "a yes to take over, with another target on show");
+}
+
+#[test]
+fn a_start_that_fails_or_is_held_moves_nothing() {
+    for code in ["failed", "held"] {
+        let mut app = starting("l1");
+        let ran = answer(&app, Some(code));
+        app.on_ran(&ran);
+        assert_eq!(app.run.as_deref(), Some("l1"), "{code}");
+    }
+}
+
+#[test]
+fn a_start_from_a_finished_run_with_nothing_live_shows_the_new_run() {
+    let mut app = starting("e1");
+    app.status = json!({"processes": [run("l2", "web", None)]});
+    app.rebuild_items();
+    let ran = answer(&app, None);
+    app.on_ran(&ran);
+    app.rebuild_items();
+    assert_eq!(app.run, None);
+    assert_eq!(app.current().unwrap().name, "api", "before `status` has the new run");
+    app.status = json!({"processes": [run("l2", "web", None), run("l3", "api", None)]});
+    app.rebuild_items();
+    assert_eq!(app.shown().unwrap()["id"], "l3");
+}
+
+#[test]
+fn a_start_of_another_folders_target_shows_its_new_run() {
+    let mut app = pane_showing("e1");
+    *app.history[0].at_mut("dir") = json!("/other");
+    app.rebuild_items();
+    app.starting.push((app.current().unwrap(), vec![]));
+    let ran = answer(&app, None);
+    app.on_ran(&ran);
+    let mut theirs = run("o1", "api", None);
+    *theirs.at_mut("dir") = json!("/other");
+    app.status.at_mut("processes").as_array_mut().unwrap().push(theirs);
+    app.rebuild_items();
+    assert_eq!(app.shown().unwrap()["id"], "o1", "not `l1`, this folder's `api`");
 }
 
 #[test]

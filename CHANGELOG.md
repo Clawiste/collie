@@ -78,6 +78,9 @@ together: move the daemon to the new build after an upgrade, with `collie daemon
 - On macOS, a waiting command could in rare cases hang until an unrelated run ended:
   `collie exec --wait` after its own command had ended, or `collie logs --follow` after the daemon
   had crashed. A run no longer inherits the daemon's connections and other runs' output.
+- In `collie tui`, `r` and `F` on a finished run restarted the live run of the same target. They now
+  start nothing and say that a newer run is live. After a start from a picked run, the pane shows
+  the new run, so the next `r` restarts that one.
 
 ## 0.2.0 — 2026-12-26
 
