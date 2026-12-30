@@ -66,6 +66,26 @@ pub(super) fn background(pid: u32, on: bool) {
 #[cfg(not(target_os = "macos"))]
 pub(super) const fn background(_: u32, _: bool) {}
 
+/// What ties a git command to one repo (`git rev-parse --local-env-vars`); git sets some of them
+/// for its hooks.
+const GIT_REPO_VARS: [&str; 15] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_DIR",
+    "GIT_GRAFT_FILE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+    "GIT_WORK_TREE",
+];
+
 /// Blocks until no daemon holds `daemon.lock`, up to 20 s: a stopped daemon answers first, then
 /// drains (simulators, containers) before it exits, and a command starting one meanwhile would lose
 /// the lock to it and fail.
@@ -99,6 +119,10 @@ pub(crate) fn start(foreground: bool) -> Result<()> {
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log);
+        // Started from a git hook, it would ask git about the hook's repo, not the one a run is in.
+        for var in GIT_REPO_VARS {
+            _ = cmd.env_remove(var);
+        }
         // Its own session: closing a herdr pane sends SIGHUP, SIGTERM, then SIGKILL to the pane's
         // whole session, which would end the daemon (and every process it runs) that a command in
         // that pane happened to start.
