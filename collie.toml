@@ -1,3 +1,6 @@
+# The tests need this machine's git checkout and its `target/`.
+offload = false
+
 # The repo's checks, in scripts/checks.sh. Kept here: their tools are pinned through this machine's
 # mise, which a remote may not have.
 [tasks.fmt]

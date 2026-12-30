@@ -240,6 +240,16 @@ fn cmd_verdict(json: bool, started: &Value, deadline: Option<Instant>) -> Result
     let since = proc.at("since").as_u64().unwrap_or_default();
     let end = proc.at("ended_at").as_u64().unwrap_or_else(daemon::now_ms);
     println!("{name}: {head}{tests}{count}{SEP}{}", tui::ago(end.saturating_sub(since)));
+    let remote = proc.at("remote").at("name").as_str().unwrap_or_default();
+    if let Some(line) = daemon::lost_files(proc.at("not_copied_back"), remote) {
+        println!("  {line}");
+    }
+    print_errors(&errors, &quoted);
+    Ok(i32::from(!ok))
+}
+
+/// The first 5 of the `errors` target `quoted` logged, a line each, and how to read the rest.
+fn print_errors(errors: &[Value], quoted: &str) {
     for error in errors.iter().take(5) {
         let line = error.at("line").as_str().unwrap_or_default().lines().next().unwrap_or_default();
         println!("  {}", line.chars().take(200).collect::<String>());
@@ -248,7 +258,6 @@ fn cmd_verdict(json: bool, started: &Value, deadline: Option<Instant>) -> Result
         let more = errors.len().saturating_sub(5);
         println!("  \u{2026} {more} more: collie logs --level error {quoted}");
     }
-    Ok(i32::from(!ok))
 }
 
 /// `run`'s `slim` from `--slim[=<categories to keep>]` and `--stock`: null for neither (the stored

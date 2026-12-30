@@ -76,8 +76,8 @@ collie is the shared layer underneath:
   holders' processes use too much CPU or memory, with every build but one slowed to background
   priority (never below one), and one at a time while the whole machine is short of CPU or memory.
   CI jobs on the same machine join the queue, ahead of agents.
-- **Offloading** — with no slot free, tests, lints and framework builds run on another Mac over SSH
-  (see [Offloading to another Mac](docs/offloading.md)), mirrored locally.
+- **Offloading** — with no slot free, `exec` commands, tests and framework builds run on another Mac
+  over SSH (see [Offloading to another Mac](docs/offloading.md)), mirrored locally.
 - **History** — ended runs and their logs, kept 7 days; each target's latest run stays while its dir
   exists.
 - **Updates without a restart** — `collie daemon update` moves the daemon to a new build and keeps

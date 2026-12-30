@@ -108,7 +108,8 @@ or `ADMIN` for them. When it says anything else, or you can't tell, follow
   hook: see the comment in `daemon/serve.rs`.
 - The daemon answers JSON; the CLI formats it.
 - Offloading: `daemon/remote.rs` decides what may go to the `[remote]` Mac and forwards it,
-  `remote_copy.rs` syncs the worktree with rsync, `remote_mirror.rs` mirrors the remote process here,
+  `remote_copy.rs` syncs the worktree with rsync and finds the files a run changed in the copy,
+  `remote_mirror.rs` mirrors the remote process here,
   and `remote_watch.rs` watches the remote's slots and moves queued work to it.
 
 ### The pane
@@ -151,8 +152,8 @@ on macOS and Linux with `cargo test --locked`:
 | Apply formatting | `collie run format --wait` | `scripts/checks.sh format` |
 | All linters | `collie run lint --wait` | `scripts/checks.sh lint` |
 | Debug build | `collie exec --name build --local --wait -- cargo build --locked` | `cargo build --locked` |
-| One test | `collie exec --name t --wait -- cargo test --locked <filter>` | `cargo test --locked <filter>` |
-| Full suite | `collie exec --name suite --wait -- cargo test --locked --no-fail-fast` | `cargo test --locked --no-fail-fast` |
+| One test | `collie exec --name t --local --wait -- cargo test --locked <filter>` | `cargo test --locked <filter>` |
+| Full suite | `collie exec --name suite --local --wait -- cargo test --locked --no-fail-fast` | `cargo test --locked --no-fail-fast` |
 
 - When collie is installed, build, run and test through it, so others see the run and it takes a
   build slot. `--wait` exits 0 ok, 1 failed, 124 still running (run the `continue:` line it prints).
@@ -280,7 +281,7 @@ rm -rf .tmp/state
 
 ```sh
 ln -sfn "$PWD/target" "/tmp/cl-$(printf %s "$PWD" | shasum | cut -c1-8)" && touch tests/cli.rs
-collie exec --name suite --wait -- \
+collie exec --name suite --local --wait -- \
   env CARGO_TARGET_DIR="/tmp/cl-$(printf %s "$PWD" | shasum | cut -c1-8)" \
   cargo test --locked --no-fail-fast
 rm "/tmp/cl-$(printf %s "$PWD" | shasum | cut -c1-8)"
@@ -336,7 +337,8 @@ the same change.
   so an update across a changed format is refused and the user restarts instead. Raise the number
   with any change to its shape. It gets no aliases, defaults or readers for older formats either.
 - Saved state lives in the state dir: `leases.json`, `devices.json`, `sims.json`, `pins.json`,
-  `history.jsonl`, `prepared.json`, `stale-warned.json`, `desktop.json`, and the pane's `tui.json`.
+  `history.jsonl`, `prepared.json`, `stale-warned.json`, `desktop.json`, the pane's `tui.json`,
+  and on a remote `copies/`, a private git index per copy.
   Change a shape there and in its readers in the same commit.
 - Two such reads predate this rule: `Sim.slim` and `Sim.platform` in `eco/platform.rs`.
   `platform`'s default also serves its current `skip_serializing_if = "is_ios"`, so it isn't purely

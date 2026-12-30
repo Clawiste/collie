@@ -14,10 +14,11 @@ use std::time::SystemTime;
 
 const WALK_THREADS: usize = 4;
 
-/// `collie.toml`: `[targets.<name>]` overrides, `[tasks.<name>]` declared tasks, `[prepare]` and
-/// `[profiles.<name>]`.
+/// `collie.toml`: the project's `offload` switch, `[targets.<name>]` overrides, `[tasks.<name>]`
+/// declared tasks, `[prepare]` and `[profiles.<name>]`.
 #[derive(Deserialize, Default)]
 pub(super) struct Config {
+    offload: Option<bool>,
     #[serde(default)]
     pub(super) targets: HashMap<String, Overrides>,
     #[serde(default)]
@@ -169,6 +170,17 @@ pub(crate) fn prepare_of(dir: &Path) -> Result<Option<(PathBuf, Prepare)>> {
         return Ok(None);
     };
     Ok(config(root)?.prepare.map(|prepare| (root.to_path_buf(), prepare)))
+}
+
+/// The project's `offload` switch for `dir`: from the nearest `collie.toml` at or above it that
+/// sets one. Code `bad_config` when a file on the way there can't be parsed.
+pub(crate) fn offload_of(dir: &Path) -> Result<Option<bool>> {
+    for ancestor in dir.ancestors() {
+        if let Some(offload) = config(ancestor)?.offload {
+            return Ok(Some(offload));
+        }
+    }
+    Ok(None)
 }
 
 /// The newest modification time among `paths` (relative to `root`), recursing into directories;
@@ -364,6 +376,28 @@ mod tests {
             clash_msg.ends_with("collie.toml: task \"dev\" clashes with node target \"dev\""),
             "{clash_msg}"
         );
+    }
+
+    #[test]
+    fn the_nearest_collie_toml_that_sets_the_offload_switch_decides() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp/offload-switch");
+        drop(fs::remove_dir_all(&root));
+        let nested = root.join("app/src");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(root.join("collie.toml"), "offload = false\n").unwrap();
+        assert_eq!(offload_of(&nested).unwrap(), Some(false), "from a file above");
+        fs::write(root.join("app/collie.toml"), "[tasks.gen]\ncmd = \"x\"\noffload = true\n")
+            .unwrap();
+        assert_eq!(
+            offload_of(&nested).unwrap(),
+            Some(false),
+            "a nested file without the key inherits; a task's own offload isn't the switch"
+        );
+        fs::write(root.join("app/collie.toml"), "offload = true\n").unwrap();
+        assert_eq!(offload_of(&nested).unwrap(), Some(true), "a nested one undoes the parent's");
+        fs::write(root.join("app/collie.toml"), "offload = \"no\"\n").unwrap();
+        let err = offload_of(&nested).unwrap_err();
+        assert_eq!(err.downcast_ref::<Coded>().unwrap().0, "bad_config", "{err}");
     }
 
     #[test]

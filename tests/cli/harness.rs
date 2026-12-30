@@ -39,8 +39,8 @@ impl Daemon {
         drop(fs::remove_dir_all(&dir));
         fs::create_dir_all(&dir).unwrap();
         // Above every test's dir, which some tests list: their work repos never see the repo's own
-        // tasks.
-        fs::write(tmp.join("collie.toml"), "").unwrap();
+        // tasks, nor its `offload = false`.
+        fs::write(tmp.join("collie.toml"), "offload = true\n").unwrap();
         Self(dir, None)
     }
 

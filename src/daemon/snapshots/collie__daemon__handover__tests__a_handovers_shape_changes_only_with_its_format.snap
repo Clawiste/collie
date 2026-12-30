@@ -3,7 +3,7 @@ source: src/daemon/handover.rs
 expression: "serde_json::to_string_pretty(&handover).unwrap()"
 ---
 {
-  "format": 1,
+  "format": 2,
   "listener": 10,
   "lock": -1,
   "procs": [
@@ -65,6 +65,15 @@ expression: "serde_json::to_string_pretty(&handover).unwrap()"
         "awaits_slot": false,
         "remote": {
           "name": "mini"
+        },
+        "not_copied_back": {
+          "count": 1,
+          "files": [
+            "a"
+          ],
+          "with": [
+            "b"
+          ]
         }
       },
       "spec": {

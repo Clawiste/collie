@@ -9,7 +9,8 @@ collie dibs acquire postgres --json
 # redis:7
 collie dibs acquire redis --json
 # the result's service.url, e.g. postgres://collie:collie@127.0.0.1:54320/collie or redis://127.0.0.1:63790
-DATABASE_URL=<service.url> collie exec --name migrate -- diesel migration run
+# --local: the database is on this machine's localhost
+DATABASE_URL=<service.url> collie exec --local --name migrate -- diesel migration run
 # deletes the container and its data
 collie dibs release <id>
 ```

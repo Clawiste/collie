@@ -3,7 +3,7 @@ use super::feed::events;
 use super::history::{follow, history, read_logs};
 use super::pins::set_pin;
 use super::problems::problems;
-use super::remote_copy::prune_dir;
+use super::remote_copy::{copy_changes, prune_dir};
 use super::results::tests;
 use super::run::{run, run_exec};
 use super::sim_templates::template;
@@ -133,6 +133,8 @@ pub(super) async fn call(daemon: &Shared, method: &str, params: &Value) -> Resul
             let snapshot = daemon.snapshot();
             Ok(json!({"leases": snapshot.at("leases"), "queue": snapshot.at("queue")}))
         }
+        // From another daemon's `sync_for` and `leave_copy`; no CLI.
+        "copy.changes" => copy_changes(daemon, params).await,
         // From another daemon's `watch_remote`; no CLI.
         "prune.dir" => {
             prune_dir(

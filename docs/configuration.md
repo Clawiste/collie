@@ -3,6 +3,9 @@
 Everything is detected; `collie.toml` (at or above where you run collie) only adds to it.
 
 ```toml
+# Nothing of this project moves to the `[remote]` Mac on its own. Above every [table].
+offload = false
+
 # Override a detected target
 [targets.api]
 port = 3000
@@ -39,6 +42,9 @@ It enters no directory whose name starts with a dot and follows no symlink. At t
 nothing: `Projects/**` is the same as `Projects`. Each check walks every directory below the `**`,
 build output and dependencies too, so `Projects/**/Project.swift` is cheaper than
 `**/Project.swift`.
+
+`offload` also goes in a `[targets.*]` or `[tasks.*]` table, for that one alone: a task moves only
+with `offload = true` (see [Offloading to another Mac](offloading.md)).
 
 Profiles are read from the `collie.toml` in the target's own directory. iOS applies them as the
 app's launch arguments, `simctl` settings on the simulator and `xcodebuild -configuration`; a key a

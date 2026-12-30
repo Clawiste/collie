@@ -20,7 +20,7 @@ use tokio::net::unix::pipe::Receiver;
 use tokio::sync::mpsc;
 
 /// Raised with any change to it: a build reads only its own.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
 const F_SETFD: i32 = 2;
 const FD_CLOEXEC: i32 = 1;
@@ -291,6 +291,9 @@ mod tests {
         app.problems = Some(json!({"error": 0_i32}));
         app.usage = Some(Usage { cpu: 1.5, mem: 2 });
         app.remote = Some(json!({"name": "mini"}));
+        app.not_copied_back = Some(
+            serde_json::from_value(json!({"count": 1_i32, "files": ["a"], "with": ["b"]})).unwrap(),
+        );
         app.spec.package = Some("app".into());
         app.spec.port = Some(3000);
         app.spec.cargo_target_dir = Some("/r/target".into());
@@ -349,8 +352,8 @@ mod tests {
     #[test]
     fn another_format_is_refused_whatever_follows_it() {
         let file = scratch().join("handover.json");
-        fs::write(&file, r#"{"format": 2, "procs": "of another shape"}"#).unwrap();
+        fs::write(&file, r#"{"format": 3, "procs": "of another shape"}"#).unwrap();
         let refused = check_handover(&file).unwrap_err();
-        assert_eq!(refused.to_string(), "it reads handover format 1, the daemon writes 2");
+        assert_eq!(refused.to_string(), "it reads handover format 2, the daemon writes 3");
     }
 }
