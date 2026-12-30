@@ -69,9 +69,9 @@ collie daemon update    # moves the running daemon to the build you just install
 
 Servers and apps run on, with the same pid, port, dibs and logs. What can't move with them is waited
 for: builds, tests, `exec` commands, `collie.toml` tasks, runs queued for a device, and collie's own
-short work, such as deleting a simulator. A server you started as a task or with `exec` never ends
-by itself, so stop it first. The command says what it waits for, a line each time that changes, and
-so does the last line of `collie status`:
+short work, such as deleting a simulator or stopping a run on the other Mac. A server you started as
+a task or with `exec` never ends by itself, so stop it first. The command says what it waits for, a
+line each time that changes, and so does the last line of `collie status`:
 
 ```text
 waiting for test-1798450000000 (claude:4f2); new runs are held, Ctrl-C cancels

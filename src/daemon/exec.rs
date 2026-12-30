@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+use super::handover::{F_SETFD, FD_CLOEXEC, fcntl};
 use super::handover::{Frozen, Pipe};
 use super::history::{prune_soon, record};
 use super::output::{Cut, Sink, Stream, emit, emit_line, pump};
@@ -8,11 +10,15 @@ use super::{Proc, Shared, St, Stage, State, now_ms};
 use crate::eco::{Level, Source};
 use crate::logs::Record;
 use std::collections::HashMap;
+#[cfg(target_os = "macos")]
+use std::ffi::c_void;
 use std::future;
 use std::io;
 use std::mem;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::process::{Command, ExitStatus, Stdio};
+#[cfg(target_os = "macos")]
+use std::ptr;
 use std::time::Duration;
 use tokio::net::unix::pipe::Receiver;
 use tokio::signal::unix;
@@ -24,6 +30,40 @@ use tokio::time;
 // From libc, which std has no stable wrapper for.
 unsafe extern "C" {
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    #[cfg(target_os = "macos")]
+    fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut c_void, size: i32) -> i32;
+}
+
+/// Keeps `cmd`'s child from inheriting more than its stdin, stdout and stderr. macOS can't open a
+/// socket or pipe and mark it close-on-exec in one call, so a child started in between would keep
+/// it: a client waiting for the daemon to close its connection would wait for that child.
+#[cfg(target_os = "macos")]
+pub(crate) fn inherit_stdio_only(cmd: &mut Command) -> &mut Command {
+    use std::process;
+
+    let mark = || {
+        const PROC_PIDLISTFDS: i32 = 1;
+        const ENTRY: i32 = 8;
+        // SAFETY: without a buffer it writes nothing, and returns the size of one that has room
+        // for the whole descriptor table, so no open descriptor is past it.
+        let size = unsafe {
+            proc_pidinfo(process::id().cast_signed(), PROC_PIDLISTFDS, 0, ptr::null_mut(), 0)
+        };
+        for fd in 3_i32..size.div_euclid(ENTRY) {
+            // SAFETY: it sets a flag in the child's own table. Closing would take the pipe that
+            // std reports a failed exec over.
+            _ = unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) };
+        }
+        Ok(())
+    };
+    // SAFETY: the hook allocates and locks nothing: getpid and fcntl are async-signal-safe, and
+    // proc_pidinfo, which POSIX doesn't know, only wraps a system call.
+    unsafe { cmd.pre_exec(mark) }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) const fn inherit_stdio_only(cmd: &mut Command) -> &mut Command {
+    cmd
 }
 
 struct Spawned {
@@ -40,7 +80,7 @@ fn spawn(mut cmd: Command) -> io::Result<Spawned> {
     let (err_read, err_write) = io::pipe()?;
     let stdout = Stream::new(Receiver::from_owned_fd(out_read.into())?, vec![]);
     let stderr = Stream::new(Receiver::from_owned_fd(err_read.into())?, vec![]);
-    let pid = cmd.stdout(out_write).stderr(err_write).spawn()?.id();
+    let pid = inherit_stdio_only(&mut cmd).stdout(out_write).stderr(err_write).spawn()?.id();
     Ok(Spawned { pid, stdout, stderr, exits })
 }
 

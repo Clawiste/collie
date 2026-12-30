@@ -1,3 +1,4 @@
+use super::exec::inherit_stdio_only;
 use super::remote::{remote_call, remote_sock};
 use super::stop::stop_where;
 use super::{At as _, Proc, Shared, State, coded, git, home, now_ms};
@@ -133,7 +134,7 @@ fn left_out(root: &Path) -> Result<Vec<Vec<u8>>> {
             format!("git can't list what it ignores in {}: {why}", root.display()),
         )
     };
-    let out = Command::new("git")
+    let out = inherit_stdio_only(&mut Command::new("git"))
         .arg("-C")
         .arg(root)
         .args([
@@ -374,6 +375,7 @@ async fn sync(dir: &Path, remote: &builds::Remote, root: &Path, dest: &Path) -> 
         .into_iter()
         .partition(|rule| rule.contains(&b'\n') || rule.contains(&b'\r'));
     let mut cmd = AsyncCommand::new("rsync");
+    _ = inherit_stdio_only(cmd.as_std_mut());
     _ = cmd
         .args([
             "-a",
@@ -652,7 +654,7 @@ pub(super) async fn copy_changes(daemon: &Shared, params: &Value) -> Result<Valu
 /// Of files it stores names, sizes, times and hashes, never their contents; of symlinks the target.
 fn changes_since(index: &Path, copy: &Path, exclude: Option<&str>) -> Result<Vec<String>> {
     let run = |args: &[&str], input: &[u8]| -> Result<Vec<u8>> {
-        let mut child = Command::new("git")
+        let mut child = inherit_stdio_only(&mut Command::new("git"))
             .args(["-c", "core.excludesFile=/dev/null"])
             .arg(format!("--git-dir={}", index.display()))
             .arg(format!("--work-tree={}", copy.display()))

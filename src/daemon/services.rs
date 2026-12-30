@@ -1,3 +1,4 @@
+use super::exec::inherit_stdio_only;
 use super::leases::{Lease, POSTGRES_PORTS, REDIS_PORTS, Service};
 use super::{Shared, coded, now_ms};
 use anyhow::{Context as _, Result, bail, ensure};
@@ -11,7 +12,7 @@ use tokio::time::sleep;
 
 /// `docker <args>`'s trimmed stdout; an error with its stderr when it fails.
 pub(super) fn docker(args: &[&str]) -> Result<String> {
-    let out = Command::new("docker")
+    let out = inherit_stdio_only(&mut Command::new("docker"))
         .args(args)
         .output()
         .map_err(|err| coded("no_docker", format!("docker: {err}; install Docker Desktop")))?;
@@ -212,10 +213,9 @@ pub(super) async fn new_service(
 /// Removes the containers of released service leases.
 pub(super) async fn remove_containers(daemon: Shared, mut rx: mpsc::UnboundedReceiver<String>) {
     while let Some(container) = rx.recv().await {
-        let removal = AsyncCommand::new("docker")
-            .args(["rm", "-f", &container])
-            .kill_on_drop(true)
-            .output();
+        let mut cmd = AsyncCommand::new("docker");
+        _ = inherit_stdio_only(cmd.as_std_mut());
+        let removal = cmd.args(["rm", "-f", &container]).kill_on_drop(true).output();
         // An update waits for it; the sweep of the next daemon removes what a hung Docker left.
         match time::timeout(Duration::from_secs(60), removal).await {
             Ok(Ok(out)) => {

@@ -73,6 +73,11 @@ together: move the daemon to the new build after an upgrade, with `collie daemon
   first is copied, unless the checkout ignores that clone.
 - An `exec`, task or test that changed project files on the `[remote]` Mac says so in its log and in
   the `--wait` verdict, and lists them as `not_copied_back` in its JSON: they aren't copied back.
+- In `collie tui`, `y` or a click on "y take over" takes over the target that the question names. It
+  took over the selected one, or did nothing while a `collie exec` command was on show.
+- On macOS, a waiting command could in rare cases hang until an unrelated run ended:
+  `collie exec --wait` after its own command had ended, or `collie logs --follow` after the daemon
+  had crashed. A run no longer inherits the daemon's connections and other runs' output.
 
 ## 0.2.0 — 2026-12-26
 

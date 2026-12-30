@@ -229,10 +229,8 @@ fn servers_keep_running_through_two_updates() {
 
 #[test]
 fn a_child_started_after_an_update_gets_none_of_the_daemons_descriptors() {
-    if Command::new("python3").arg("--version").output().is_err() {
-        eprintln!("skipped: no python3");
-        return;
-    }
+    let python = Command::new("python3").arg("--version").output();
+    drop(python.expect("this test needs python3"));
     let daemon = Daemon::new("update-descriptors");
     let repo = app(&daemon, &[("count", COUNT)]);
     drop(start(&daemon, &repo, &["run", "count"]));
@@ -526,10 +524,8 @@ fn a_daemon_told_to_stop_during_the_swap_stops_as_always() {
 
 #[test]
 fn a_daemon_told_to_stop_while_it_closes_down_answers_and_stops_its_servers() {
-    if Command::new("python3").arg("--version").output().is_err() {
-        eprintln!("skipped: no python3");
-        return;
-    }
+    let python = Command::new("python3").arg("--version").output();
+    drop(python.expect("this test needs python3"));
     let daemon = Daemon::new("update-stopped-closing");
     let repo = app(&daemon, &[("quiet", "sleep 60"), ("leave", "exec python3 leave.py")]);
     fs::write(repo.join("leave.py"), LEAVE).unwrap();
@@ -705,10 +701,8 @@ fn servers_of_a_build_that_dies_taking_over_are_stopped_by_the_next_daemon() {
 
 #[test]
 fn a_process_left_behind_by_an_ended_run_keeps_its_pipe() {
-    if Command::new("python3").arg("--version").output().is_err() {
-        eprintln!("skipped: no python3");
-        return;
-    }
+    let python = Command::new("python3").arg("--version").output();
+    drop(python.expect("this test needs python3"));
     let daemon = Daemon::new("update-left");
     let repo = app(&daemon, &[("leave", "exec python3 leave.py")]);
     fs::write(repo.join("leave.py"), LEAVE).unwrap();

@@ -742,7 +742,8 @@ mod tests {
         assert_eq!(end.cpu_since(end), None, "no time passed");
         let (first, before) = machine_load(None);
         assert_eq!(first.cpu, None, "one reading alone says nothing");
-        thread::sleep(Duration::from_millis(300));
+        // As far apart as the daemon's: macOS (27.0) repeats a reading for about a second.
+        thread::sleep(Duration::from_millis(EVERY_MS));
         let cpu = machine_load(before).0.cpu;
         assert!(cpu.is_some_and(|share| (0.0_f64..=100.0_f64).contains(&share)), "{cpu:?}");
     }

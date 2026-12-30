@@ -1,4 +1,4 @@
-use super::exec::exec;
+use super::exec::{exec, inherit_stdio_only};
 use super::output::{Sink, emit};
 use super::remote::moved;
 use super::update::{REQUEST, prepare_id};
@@ -162,6 +162,7 @@ pub(super) async fn prepare_up_front(daemon: &Shared, cwd: &Path, params: &Value
     let env: HashMap<String, String> =
         serde_json::from_value(params["env"].clone()).unwrap_or_default();
     let mut cmd = AsyncCommand::new("sh");
+    _ = inherit_stdio_only(cmd.as_std_mut());
     let id = REQUEST.try_with(|key| prepare_id(*key)).unwrap_or_default();
     _ = cmd
         .args(["-c", &prep.cmd])

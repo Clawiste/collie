@@ -94,7 +94,9 @@ impl App {
         }
         if let Some(prompt) = &self.prompt {
             let picked = match (prompt, code) {
-                (Prompt::Take(_, _, only), KeyCode::Char('y')) => Some(Act::Take(only.clone())),
+                (Prompt::Take(it, _, only), KeyCode::Char('y')) => {
+                    Some(Act::Take(it.clone(), only.clone()))
+                }
                 (_, KeyCode::Esc | KeyCode::Char('n')) => Some(Act::Cancel),
                 _ => None,
             };

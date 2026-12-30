@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::io::{AsyncWrite, BufReader, split};
+use tokio::io::{AsyncWrite, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -156,7 +156,7 @@ async fn write(out: &mut (impl AsyncWrite + Unpin), message: &Value) -> Result<(
 /// the order they are ready.
 async fn connection(daemon: Shared, stream: TcpStream, expected: &str) -> Result<()> {
     stream.set_nodelay(true)?;
-    let (read_half, mut out) = split(stream);
+    let (read_half, mut out) = stream.into_split();
     let mut input = BufReader::new(read_half);
     let opened = async {
         let hello = time::timeout(PATIENCE, line(&mut input)).await??.context("no hello")??;
@@ -252,9 +252,23 @@ mod tests {
     use crate::daemon::feed::Feed;
     use crate::daemon::leases::Leases;
     use crate::daemon::testkit::*;
+    use std::os::fd::AsFd as _;
     use std::sync::Mutex;
+    use tokio::io::split;
     use tokio::sync::{Notify, broadcast};
     use tokio::time::Instant;
+
+    fn quiet() -> Shared {
+        Arc::new(Daemon {
+            st: Mutex::new(state(Leases::default())),
+            tx: broadcast::channel(16).0,
+            dir: scratch(),
+            logs: scratch(),
+            built: 0,
+            wake: Notify::default(),
+            feed: Feed::new(),
+        })
+    }
 
     /// How long a window of `daemon` hears nothing after its first message, when it sends a slow
     /// request after each of the `pauses`.
@@ -286,20 +300,30 @@ mod tests {
 
     #[tokio::test]
     async fn a_quiet_connection_hears_something_in_time_whatever_it_asks_meanwhile() {
-        let daemon = Arc::new(Daemon {
-            st: Mutex::new(state(Leases::default())),
-            tx: broadcast::channel(16).0,
-            dir: scratch(),
-            logs: scratch(),
-            built: 0,
-            wake: Notify::default(),
-            feed: Feed::new(),
-        });
+        let daemon = quiet();
         let pauses = [Duration::from_secs(7); 2];
         let (quiet, asking) = tokio::join!(silence(&daemon, &[]), silence(&daemon, &pauses));
         // Herdr's reads give up after 30 s.
         for (waited, about) in [(quiet, "a quiet window"), (asking, "one that asks")] {
             assert!((19..30).contains(&waited.as_secs()), "{about} waited {waited:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_closed_connection_ends_for_the_app_though_a_process_still_has_a_copy() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let mut near = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (far, _) = listener.accept().await.unwrap();
+        let copy = far.as_fd().try_clone_to_owned().unwrap();
+        let daemon = quiet();
+        let served = tokio::spawn(async move { drop(connection(daemon, far, "secret").await) });
+        let greeting = json!({"protocol": PROTOCOL, "token": "secret"});
+        write(&mut near, &greeting).await.unwrap();
+        let mut input = BufReader::new(near).lines();
+        assert!(input.next_line().await.unwrap().is_some(), "the hello is answered");
+        served.abort();
+        let end = time::timeout(Duration::from_secs(20), input.next_line()).await;
+        assert!(end.expect("the connection ends").unwrap().is_none(), "nothing more is sent");
+        drop(copy);
     }
 }

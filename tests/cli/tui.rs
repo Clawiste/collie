@@ -4,6 +4,7 @@ use crate::update_wait::waiting_update;
 use pty_process::Size;
 use pty_process::blocking::{Command, Pty, open};
 use serde_json::json;
+use std::fs;
 use std::io::{Read as _, Write as _};
 use std::num::NonZero;
 use std::process::Child;
@@ -58,6 +59,64 @@ impl Pane {
             thread::sleep(Duration::from_millis(50));
         }
     }
+
+    /// Clicks where `text` first shows.
+    fn click(&self, text: &str) {
+        self.shows(text);
+        let rows: Vec<String> = self.terminal.lock().unwrap().screen().rows(0, 120).collect();
+        let (row, column) = (1_u16..)
+            .zip(&rows)
+            .find_map(|(row, line)| Some((row, line.split_once(text)?.0.chars().count())))
+            .unwrap();
+        self.press(&format!("\u{1b}[<0;{};{row}M", column.checked_add(1).unwrap()));
+    }
+}
+
+/// `api`, which `t:p2` holds, is asked for in the pane, and `leave` picks another run before the
+/// daemon answers: `answer`, a yes to the pane's question, must take over `api` and nothing else.
+fn takes_over_only_api(name: &str, leave: impl FnOnce(&Pane), answer: impl FnOnce(&Pane)) {
+    let daemon = Daemon::new(name);
+    let shop = work_repo(&daemon, "shop", Some("node-app"));
+    let tasks = "[tasks.api]\ncmd = \"sleep 300\"\n\n[tasks.web]\ncmd = \"sleep 300\"\n";
+    fs::write(shop.join("collie.toml"), tasks).unwrap();
+    let command = ["exec", "--name", "hold", "--", "sleep", "300"];
+    for args in [&["run", "api"][..], &["run", "web"], &command] {
+        assert!(daemon.cmd("t:p2", args).current_dir(&shop).output().unwrap().status.success());
+    }
+    let holders = || -> Vec<(String, String)> {
+        let (_, status) = daemon.collie("t:p2", &["status"]);
+        let live = status["processes"].as_array().unwrap().iter();
+        let mut held: Vec<_> = live
+            .filter(|proc| proc["ended_at"].is_null())
+            .map(|proc| (proc["target"].to_string(), proc["holder"].to_string()))
+            .collect();
+        held.sort();
+        held
+    };
+    // The update holds the answer to `r` back until it is cancelled.
+    let mut updating = waiting_update(&daemon, &build(&daemon, "second", 60), &[]);
+    let pane = Pane::open(&daemon);
+    pane.shows("hold");
+    pane.press("1api\r");
+    pane.shows("\u{2606} api \u{25be} [");
+    pane.press("r");
+    pane.shows("api waits for a collie daemon update");
+    leave(&pane);
+    kill("-INT", &updating.id().to_string());
+    _ = updating.wait().unwrap();
+    pane.shows("api is held by t:p2. Take it over?");
+    answer(&pane);
+    let mine = |held: &[(String, String)]| held.iter().any(|(_, by)| by == "\"t:p1\"");
+    until("the pane took a run over", || mine(&holders()));
+    let held = holders();
+    until("the question is closed", || {
+        !pane.terminal.lock().unwrap().screen().contents().contains("Take it over?")
+    });
+    drop(pane);
+    drop(daemon);
+    let expected = [("api", "t:p1"), ("hold", "t:p2"), ("web", "t:p2")]
+        .map(|(target, by)| (format!("\"{target}\""), format!("\"{by}\"")));
+    assert_eq!(held, expected, "only api is taken over");
 }
 
 impl Drop for Pane {
@@ -152,6 +211,7 @@ fn a_failed_test_run_leaves_the_logs_that_the_person_chose() {
         });
     }
     let chosen = shown();
+    drop(pane);
     drop(daemon);
     assert!(!ended.contains("all tests"), "the logs stay on show:\n{ended}");
     assert!(!chosen.contains("all tests"), "a recent run picked too:\n{chosen}");
@@ -231,6 +291,25 @@ fn the_pane_goes_on_while_its_run_waits_for_an_update() {
     _ = updating.wait().unwrap();
     pane.shows("listening on ");
     drop(daemon);
+}
+
+#[test]
+fn y_takes_over_the_target_in_the_question_not_the_selected_one() {
+    let select_web = |pane: &Pane| {
+        pane.press("1web\r");
+        pane.shows("\u{2606} web \u{25be} [");
+    };
+    takes_over_only_api("pane-take", select_web, |pane| pane.press("y"));
+}
+
+#[test]
+fn a_click_takes_over_the_target_in_the_question_while_a_command_is_on_show() {
+    let show_hold = |pane: &Pane| {
+        pane.click("hold");
+        pane.press("r");
+        pane.shows("hold is a `collie exec` command");
+    };
+    takes_over_only_api("pane-take-exec", show_hold, |pane| pane.click("y take over"));
 }
 
 #[test]

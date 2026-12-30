@@ -1,5 +1,5 @@
 use super::{Ctx, Target, Xcode};
-use crate::daemon::At as _;
+use crate::daemon::{At as _, inherit_stdio_only};
 use anyhow::{Result, bail};
 use serde_json::Value;
 use std::fs;
@@ -71,7 +71,10 @@ fn generic_destination(mut xb: Command) -> Option<&'static str> {
         return dest;
     }
     let mut ask = || -> Option<&'static str> {
-        let out = xb.args(["-showBuildSettings", "-json"]).output().ok()?;
+        let out = inherit_stdio_only(&mut xb)
+            .args(["-showBuildSettings", "-json"])
+            .output()
+            .ok()?;
         let all: Value = serde_json::from_slice(&out.stdout).ok()?;
         let platforms: Vec<&str> = all
             .as_array()?

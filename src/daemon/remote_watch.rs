@@ -1,3 +1,4 @@
+use super::exec::inherit_stdio_only;
 use super::remote::{on_the_way, remote_call, remote_sock};
 use super::remote_copy::{copy_lock, ledger, stale_copies};
 use super::remote_mirror::mirror;
@@ -81,6 +82,7 @@ fn keep_forward(
         (&*ssh, remote, remote.and_then(|config| config.host.clone()))
     {
         let mut cmd = AsyncCommand::new("ssh");
+        _ = inherit_stdio_only(cmd.as_std_mut());
         _ = cmd
             .args([
                 "-N",
