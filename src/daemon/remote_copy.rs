@@ -1390,6 +1390,7 @@ mod tests {
         for clone in ["clone", "clone/own", "ignored"] {
             fs::create_dir_all(root.join(clone)).unwrap();
             git_ok(&root.join(clone), &["init", "-q"]);
+            git_ok(&root.join(clone), &["config", "core.excludesFile", "/dev/null"]);
         }
         for (file, text) in [
             (".gitignore", "ignored/\n"),
