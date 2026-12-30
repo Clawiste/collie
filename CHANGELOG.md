@@ -42,6 +42,8 @@ together: move the daemon to the new build after an upgrade, with `collie daemon
 - A daemon first started from a git hook asked git about the hook's repo for every project. It could
   copy files ignored only through `.git/info/exclude` to the other Mac, and mix up the repos that
   pins and simulator choices belong to.
+- An open `collie tui` could start the daemon again right after `collie daemon stop`. It now waits for
+  another command to start one.
 - In `collie tui`, the finished runs of the repo and its worktrees are the last group of the running
   list, "recent", instead of a History tab: one line with the last run to end, which `3` or a click
   opens and folds. The pane remembers which. Finished runs of other projects are no longer listed.
