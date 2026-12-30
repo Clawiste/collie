@@ -2,9 +2,9 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-" ☰   ⟳ 5 running   ☆ ShopApp ▾ [building collie-1] 42/130 f" Hidden by multi-width symbols: [(2, " ")]
+"☆ ShopApp ▾ [building collie-1] 42/130 files  t1:p2 (claude)"
 " ⟳   ■   ↗   ⚑                                              "
 "26.1 ▾  iPhone 17 ▾ default  head off  on   slim off  on  ex"
 "┌ logs  problems ✗1 ⚠2 (+2) ────────────────────── ShopApp ┐"
 "└filter   search  ─────────────────────────────────────────┘"
-"pane too short for the list  │  ↑/↓ select  r restar  ? keys"
+"pane too short for the list  │  ↑/↓ run  ←/→ section  ? keys"

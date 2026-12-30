@@ -49,6 +49,12 @@ together: move the daemon to the new build after an upgrade, with `collie daemon
   walks everything below it, so the lower it starts, the cheaper it is. Each project's prepare step
   runs once more after the upgrade.
 - `collie run` warns about a `[prepare]` `watch` entry that matches nothing, exact paths included.
+- In `collie tui`, the row of tabs and `☰` are gone. What a run holds (ports, simulators, devices,
+  databases and its build slot) is listed under that run, and the rest under "held without a run".
+  `4` selects the next dib; on a selected one `n` renews it for 2 h and `x` releases it. That stops
+  the run that holds it, and deletes a simulator or a database; the key line names both before you
+  press `x`. In a pane narrower than 100 columns the running list is below the logs, at most half as
+  high as the pane; `z` folds it to one line there, and hides it in a wider pane.
 - What may move to the `[remote]` Mac no longer depends on its name. Any `collie exec` without
   `--local` may, named or not: pass `--local` when it writes files you need or needs this machine. A
   task in `collie.toml` moves only with `offload = true`, so one named `test` or `lint` now stays

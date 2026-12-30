@@ -2,8 +2,8 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌ dibs ────────────────────────────┐no targets found in /w/shop ▾                                                       "
-"│ no dibs                          │┌ ▏ 0 of 0 ────────────────────────────────────────────────┐                        "
+"┌running 0─────────────────────────┐no targets found in /w/shop ▾                                                       "
+"│ nothing running                  │┌ ▏ 0 of 0 ────────────────────────────────────────────────┐                        "
 "│                                  ││ no targets found in /w/shop                              │───────────────── logs ┐"
 "│                                  │└──────────────────────────────────────────────────────────┘build  out  err    meta│"
 "│                                  ││                                                                                  │"

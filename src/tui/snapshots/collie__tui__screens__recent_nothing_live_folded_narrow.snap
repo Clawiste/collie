@@ -2,11 +2,6 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌ dibs ────────────────┐┌running 0─────────────────────────┐"
-"│⇄ macmini: 1 of 2 slot││ ▸ recent  fmt ✓ 9m               │"
-"│                      ││                                  │"
-"│                      ││                                  │"
-"└──────────────────────┘└──────────────────────────────────┘"
 "☆ Core ▾ [failed(65)] (build only)  t1:p1  took 3m          "
 " ▶   ⚑                                                      "
 "┌ logs  problems ✗1 ⚠2 (+2) ───────────────────────── Core ┐"
@@ -35,4 +30,9 @@ expression: terminal.backend()
 "│                                                          │"
 "│                                                          │"
 "└──────────────────────────────────────────────────────────┘"
-"↑/↓ line  enter expand  r build  esc back             ? keys"
+"┌running 0─────────────────────────────────────────────────┐"
+"│held without a run                                        │"
+"│ ⇄ macmini: 1 of 2 slots free                             │"
+"│▸ recent  last: fmt ✓ · 9m                                │"
+"└──────────────────────────────────────────────────────────┘"
+"↑/↓ line  enter expand  r build                       ? keys"

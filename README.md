@@ -82,8 +82,9 @@ collie is the shared layer underneath:
   exists.
 - **Updates without a restart** — `collie daemon update` moves the daemon to a new build and keeps
   running servers and apps (see [Updating](docs/usage.md#updating)).
-- **A terminal UI** — a searchable list of targets, running and recent runs, build progress, tests,
-  problems and live logs in one pane (`collie tui`), standalone or inside herdr.
+- **A terminal UI** — a searchable list of targets, live runs with the dibs each holds, recent runs,
+  build progress, tests, problems and live logs in one pane (`collie tui`), standalone or inside
+  herdr.
 - **Built for agents** — every command takes `--json` (streams are NDJSON), errors carry stable
   codes, and `collie skill` prints a usage guide for an agent's context, with topics it reads as
   needed.

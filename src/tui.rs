@@ -38,6 +38,9 @@ mod picker;
 mod problems;
 #[cfg(test)]
 mod recent_tests;
+mod running;
+#[cfg(test)]
+mod running_screens;
 #[cfg(test)]
 mod screens;
 mod sidebar;
@@ -55,7 +58,7 @@ const VIEW_CAP: usize = 5000;
 const MSG_FOR: Duration = Duration::from_secs(4);
 /// How often an unchanged pane redraws anyway: its ages (`ago`) count seconds, and `msg` clears.
 const IDLE_REDRAW: Duration = Duration::from_secs(1);
-/// Below this width the sidebar moves from a side column to a band on top.
+/// Below this width the running list stands under the container instead of in a column on the left.
 const WIDE: u16 = 100;
 /// Below this width the filter chips get their own line and buttons drop their words.
 const NARROW: u16 = 70;
@@ -68,8 +71,7 @@ const SECTIONS: [&str; 4] = ["yours", "agents", "other worktrees", "other projec
 /// How many finished runs "recent" shows once opened, and how many more each time.
 const RECENT_STEP: usize = 6;
 
-/// The sidebar's tabs, in strip order (key `4`), with a label and a short one for a narrow strip.
-const TABS: [(Focus, &str, &str); 1] = [(Focus::Dibs, "dibs", "dibs")];
+const TOO_SHORT: &str = "the pane is too short for the running list";
 
 /// A target detected in this worktree; or, as `current` gives it, a picked process.
 #[derive(Clone, PartialEq)]
@@ -102,12 +104,20 @@ enum Input {
     Help,
 }
 
-/// The running block, one of the `TABS`, or the container (its logs, problems or tests tab).
+/// The running block, or the container (its logs, problems or tests tab).
 #[derive(Clone, Copy, PartialEq)]
 enum Focus {
     Running,
-    Dibs,
     Logs,
+}
+
+/// What is selected in the running block.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RunSel {
+    /// The run on show, live or recent (`App::shown`).
+    Shown,
+    /// A dib, by its lease's id; the run on show stays.
+    Dib(u64),
 }
 
 /// The running block's last group, the finished runs of this repository; `tui.json` keeps whether
@@ -123,8 +133,18 @@ enum Recent {
 /// name, then its branch (else its dir) when it ran in another worktree.
 enum RunRow {
     Section(&'static str),
+    Gap,
     /// A live process and its section.
     Run(&'static str, Value),
+    /// Under a run: where it runs, whose it is and what it waits for.
+    About(String),
+    /// Under the run with this id: the build slot it holds.
+    Slot(String, String),
+    /// A lease, under the live run with this id that holds it; None: no run does.
+    Dib(Option<String>, Value),
+    HeldAlone,
+    /// A waiter without a run, or the remote Mac's slots.
+    Alone(String),
     /// "recent" folded, with the run that ended last.
     Folded(Value, String),
     /// "recent" open; `older`: there are more runs than it shows.
@@ -139,7 +159,31 @@ impl RunRow {
     const fn run(&self) -> Option<&Value> {
         match self {
             Self::Run(_, run) | Self::RecentRun(run, _) => Some(run),
-            Self::Section(_) | Self::Folded(..) | Self::Unfolded { .. } => None,
+            Self::Section(_)
+            | Self::Gap
+            | Self::About(_)
+            | Self::Slot(..)
+            | Self::Dib(..)
+            | Self::HeldAlone
+            | Self::Alone(_)
+            | Self::Folded(..)
+            | Self::Unfolded { .. } => None,
+        }
+    }
+
+    fn dib(&self) -> Option<u64> {
+        match self {
+            Self::Dib(_, lease) => lease["id"].as_u64(),
+            Self::Section(_)
+            | Self::Gap
+            | Self::Run(..)
+            | Self::About(_)
+            | Self::Slot(..)
+            | Self::HeldAlone
+            | Self::Alone(_)
+            | Self::Folded(..)
+            | Self::Unfolded { .. }
+            | Self::RecentRun(..) => None,
         }
     }
 }
@@ -245,7 +289,6 @@ struct RowsKey {
 enum Prompt {
     /// The target, its holder, and the tests to run (`Act::Run`).
     Take(Item, String, Vec<String>),
-    Lease(u64),
 }
 
 #[derive(Clone)]
@@ -262,6 +305,7 @@ enum Act {
     Open,
     Level(Option<Level>),
     Source(Option<Source>),
+    /// Select this lease in the running block, showing the block.
     Lease(u64),
     Release(u64),
     Renew(u64),
@@ -285,9 +329,7 @@ enum Act {
     /// Open or fold "recent"; open it, showing the sidebar, when that is hidden.
     Recent,
     Older,
-    /// Open this tab, showing the sidebar.
-    Tab(Focus),
-    /// Hide or show the sidebar.
+    /// Hide or show the sidebar; below `WIDE`, fold it to a line or unfold it.
     Sidebar,
     /// Select this row of the tests tab.
     Test(TestRow),
@@ -386,13 +428,12 @@ struct App {
     /// Clickable regions of the last frame.
     hits: Vec<(Rect, Act)>,
     logs_area: Rect,
-    /// The running block and the tab block as last drawn, for the wheel; empty when not drawn.
+    /// The running block as last drawn, for the wheel; empty when not drawn.
     running_area: Rect,
-    tabs_area: Rect,
-    /// The selected lease in the dibs tab.
-    dibs_sel: usize,
+    list_room: u16,
+    run_sel: RunSel,
     meta: Meta,
-    /// Whether the sidebar (running block and tabs) shows; kept in `tui.json`.
+    /// Whether the sidebar (the running block) shows; kept in `tui.json`.
     sidebar: bool,
     recent: Recent,
     /// The running block's first row in view, counted from the line of an open "recent", from
@@ -400,8 +441,6 @@ struct App {
     recent_from: Option<usize>,
     /// `tui.json`; None until `run` loads it, so a test never writes the person's.
     ui_file: Option<PathBuf>,
-    /// The open tab: one of `TABS`.
-    tab: Focus,
     /// Seconds east of UTC, for log timestamps.
     utc_offset: i64,
     /// The shown process's pid, kept after it exits (status then reports none).
@@ -721,14 +760,13 @@ impl App {
             hits: vec![],
             logs_area: Rect::default(),
             running_area: Rect::default(),
-            tabs_area: Rect::default(),
-            dibs_sel: 0,
+            list_room: u16::MAX,
+            run_sel: RunSel::Shown,
             meta: Meta::default(),
             sidebar: true,
             recent: Recent::Folded,
             recent_from: None,
             ui_file: None,
-            tab: Focus::Dibs,
             utc_offset: utc_offset(),
             pid: None,
             focus: Focus::Running,

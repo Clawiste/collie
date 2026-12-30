@@ -2,7 +2,7 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-" ☰   ⟳ 5 running   ☆ api ▾ [running :3001]  t1:p1  up 12m  " Hidden by multi-width symbols: [(2, " ")]
+"☆ api ▾ [running :3001]  t1:p1  up 12m                      "
 " ⟳   ■   ↗   ⚑                                              "
 "┌ logs  problems ✗1 ⚠2 (+2) ────────────────────────── api ┐"
 "│filter   search                                           │"
@@ -33,6 +33,6 @@ expression: terminal.backend()
 "│                                                          │"
 "│                                                          │"
 "│                                                          │"
-"│                                                          │"
 "└──────────────────────────────────────────────────────────┘"
-"↑/↓ line  enter expand  r restart  s stop  z sidebar  ? keys"
+"▸ running 5 · 1 waiting                                     "
+"↑/↓ line  enter expand  r restart  s stop  z running  ? keys"

@@ -116,7 +116,7 @@ fn a_failed_test_run_opens_its_results_by_itself() {
     pane.shows("\u{2717} 1 failed  \u{2713} 1");
     pane.shows("all tests");
     pane.press("t");
-    pane.shows("esc back");
+    pane.shows("enter expand");
     pane.press("2");
     pane.shows("all tests");
     drop(daemon);
@@ -132,7 +132,7 @@ fn a_failed_test_run_leaves_the_logs_that_the_person_chose() {
     pane.press("r");
     pane.shows("all tests");
     pane.press("t");
-    pane.shows("esc back");
+    pane.shows("enter expand");
     pane.press("r3");
     let shown = || pane.terminal.lock().unwrap().screen().contents();
     let recent = || -> Vec<String> {
@@ -140,7 +140,7 @@ fn a_failed_test_run_leaves_the_logs_that_the_person_chose() {
             .lines()
             .skip_while(|line| !line.contains("\u{25be} recent"))
             .map(|line| line.chars().take(36).collect::<String>())
-            .filter(|line| line.contains(" test ") && line.contains(" \u{2717} 1 failed "))
+            .filter(|line| line.contains("test ") && line.contains(" \u{2717} 1 failed "))
             .collect()
     };
     until("recent lists both failed runs", || recent().len() == 2);
@@ -148,7 +148,7 @@ fn a_failed_test_run_leaves_the_logs_that_the_person_chose() {
     for (keys, picked) in [("kj", 1), ("k", 0)] {
         pane.press(keys);
         until("recent marks the picked run", || {
-            recent().get(picked).is_some_and(|line| line.contains("\u{203a} test"))
+            recent().get(picked).is_some_and(|line| line.contains("\u{203a}test"))
         });
     }
     let chosen = shown();
@@ -212,6 +212,54 @@ fn a_run_asked_for_right_before_quitting_starts() {
     until("dev runs", || {
         daemon.collie("t:p2", &["status"]).1["processes"][0]["target"] == "dev"
     });
+    drop(daemon);
+}
+
+#[test]
+fn a_selected_dib_is_renewed_and_released_and_the_others_stay() {
+    let daemon = Daemon::new("pane-dibs");
+    let ports = [(), ()].map(|()| {
+        let (ok, lease) = daemon.collie("t:p2", &["dibs", "acquire", "port"]);
+        assert!(ok, "{lease}");
+        lease["port"].clone()
+    });
+    let leases = || daemon.collie("t:p2", &["status"]).1["leases"].clone();
+    let before = leases();
+    let pane = Pane::open(&daemon);
+    pane.shows("held without a run");
+    let [released, kept] = ports;
+    pane.press("4");
+    pane.shows("4 next dib");
+    pane.press("n");
+    pane.shows(&format!("renewed port {released} for 2h"));
+    let renewed = leases();
+    pane.press("x");
+    pane.shows(&format!("released port {released}"));
+    until("one lease is left", || leases().as_array().is_some_and(|left| left.len() == 1));
+    let after = leases();
+    drop(daemon);
+    assert!(
+        renewed[0]["expires_at"].as_u64() > before[0]["expires_at"].as_u64(),
+        "n renews: {before} {renewed}"
+    );
+    assert_eq!(renewed[1], before[1], "n leaves the other dib alone");
+    assert_eq!(after[0]["port"], kept, "x leaves the other dib alone: {after}");
+}
+
+#[test]
+fn releasing_the_port_of_a_run_says_that_it_stops_the_run_and_stops_it() {
+    let daemon = Daemon::new("pane-dib-run");
+    let pane = Pane::open(&daemon);
+    pane.shows("\u{25be} not running");
+    pane.press("1dev\r");
+    pane.shows("\u{2606} dev \u{25be} not running");
+    pane.press("r");
+    pane.shows("listening on ");
+    pane.press("4");
+    pane.shows("x release, stops dev  n renew 2h");
+    pane.press("x");
+    pane.shows(", stopped dev");
+    pane.shows("dev \u{25be} not running");
     drop(daemon);
 }
 

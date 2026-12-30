@@ -1,5 +1,7 @@
 use super::fmt::text;
-use super::{Act, App, Col, ContainerTab, Expanded, Focus, Input, Prompt, RunRow, TestRow};
+use super::{
+    Act, App, Col, ContainerTab, Expanded, Focus, Input, Prompt, RunRow, RunSel, TOO_SHORT, TestRow,
+};
 use crate::daemon::At as _;
 use ratatui_core::layout::Position;
 use ratatui_core::style::Modifier;
@@ -8,16 +10,16 @@ use std::collections::HashSet;
 
 /// Every key and mouse action as the help screen (`?`) lists them: where it works, the key, what
 /// it does. Here, beside `key`, so a key added to one is added to the other.
-pub(super) const KEYS: [(&str, &str, &str); 58] = [
+pub(super) const KEYS: [(&str, &str, &str); 60] = [
     ("anywhere", "q", "quit"),
     ("anywhere", "?", "these keys; ? or esc closes"),
     ("anywhere", "tab \u{21e7}tab", "next / previous block"),
     ("anywhere", "1", "choose a target"),
     ("anywhere", "2", "the target's tests"),
     ("anywhere", "3", "open / fold the recent runs"),
-    ("anywhere", "4", "dibs"),
+    ("anywhere", "4", "select the next dib"),
     ("anywhere", "P", "pin / unpin the target"),
-    ("anywhere", "z", "hide / show the sidebar"),
+    ("anywhere", "z", "hide / show the running list"),
     ("anywhere", "j/k \u{2191}/\u{2193}", "move in the focused list"),
     ("anywhere", "r", "run, build or restart"),
     ("anywhere", "F", "rerun the failed tests"),
@@ -29,9 +31,12 @@ pub(super) const KEYS: [(&str, &str, &str); 58] = [
     ("anywhere", "/", "search the logs"),
     ("anywhere", "v", "metadata columns"),
     ("running", "\u{2190}/\u{2192}", "previous / next section"),
+    ("running", "n", "renew the selected dib 2h"),
+    ("running", "x", "release; stops run, deletes sim/db"),
+    ("running", "esc", "from a dib to the run on show"),
     ("logs", "j/k \u{2191}/\u{2193}", "move the cursor a record"),
     ("logs", "enter", "expand / fold the record"),
-    ("logs", "esc", "back to the sidebar"),
+    ("logs", "esc", "back to the running list"),
     ("logs, from anywhere", "m", "add a mark"),
     ("logs, from anywhere", "[ ]", "older / newer mark"),
     ("logs, from anywhere", "n N", "older / newer match"),
@@ -50,7 +55,6 @@ pub(super) const KEYS: [(&str, &str, &str); 58] = [
     ("problems", "b", "new only / all"),
     ("problems", "w", "next kind"),
     ("problems", "u", "rescan"),
-    ("dibs tab", "enter", "release (x) / renew (n)"),
     ("simulator", "d", "pick a device"),
     ("simulator", "i", "pick a runtime or device"),
     ("simulator", "h", "head on / off"),
@@ -91,8 +95,6 @@ impl App {
         if let Some(prompt) = &self.prompt {
             let picked = match (prompt, code) {
                 (Prompt::Take(_, _, only), KeyCode::Char('y')) => Some(Act::Take(only.clone())),
-                (Prompt::Lease(id), KeyCode::Char('x')) => Some(Act::Release(*id)),
-                (Prompt::Lease(id), KeyCode::Char('n')) => Some(Act::Renew(*id)),
                 (_, KeyCode::Esc | KeyCode::Char('n')) => Some(Act::Cancel),
                 _ => None,
             };
@@ -111,9 +113,12 @@ impl App {
             }
             KeyCode::Char('2' | 't') => self.act(Act::View(ContainerTab::Tests)),
             KeyCode::Char('3') => self.act(Act::Recent),
-            KeyCode::Char('4') => self.act(Act::Tab(Focus::Dibs)),
-            KeyCode::Tab if self.sidebar => self.cycle_focus(false),
-            KeyCode::BackTab if self.sidebar => self.cycle_focus(true),
+            KeyCode::Char('4') => self.next_dib(),
+            KeyCode::Tab | KeyCode::BackTab if self.sidebar => match self.focus {
+                Focus::Running => self.focus_on(Focus::Logs),
+                Focus::Logs if self.can_select() => self.focus_on(Focus::Running),
+                Focus::Logs => {}
+            },
             KeyCode::Esc
                 if self.focus == Focus::Logs
                     && self.container == ContainerTab::Tests
@@ -121,8 +126,8 @@ impl App {
             {
                 self.marks.clear();
             }
-            KeyCode::Esc if self.focus == Focus::Logs && self.sidebar => {
-                self.focus = if self.has_run_rows() { Focus::Running } else { self.tab };
+            KeyCode::Esc if self.focus == Focus::Logs && self.sidebar && self.can_select() => {
+                self.focus = Focus::Running;
             }
             KeyCode::Char('p') => match self.container {
                 ContainerTab::Problems { from_tests: true } if self.has_tests() => {
@@ -164,13 +169,22 @@ impl App {
         true
     }
 
-    /// `key` in the focused logs or the dibs tab; any other key, and every key on the problems or
-    /// the tests tab, goes on to `key_tabs`.
+    /// `key` in the focused logs or on the selected dib; any other key, and every key on the
+    /// problems or the tests tab, goes on to `key_tabs`.
     fn key_focused(&mut self, code: KeyCode) {
         if self.focus == Focus::Logs && self.container != ContainerTab::Logs {
             return self.key_tabs(code);
         }
+        let dib = match (self.focus, self.run_sel, code) {
+            (Focus::Running, RunSel::Dib(id), KeyCode::Char('n')) => Some(Act::Renew(id)),
+            (Focus::Running, RunSel::Dib(id), KeyCode::Char('x')) => Some(Act::Release(id)),
+            _ => None,
+        };
+        if let Some(act) = dib {
+            return self.act(act);
+        }
         match code {
+            KeyCode::Esc if self.focus == Focus::Running => self.run_sel = RunSel::Shown,
             KeyCode::Char('j') | KeyCode::Down if self.focus == Focus::Logs => {
                 self.step_record(true);
             }
@@ -178,11 +192,6 @@ impl App {
                 self.step_record(false);
             }
             KeyCode::Enter if self.focus == Focus::Logs => self.toggle_at_cursor(),
-            KeyCode::Enter if self.focus == Focus::Dibs => {
-                if let Some(id) = self.status.at("leases").at(self.dibs_sel).at("id").as_u64() {
-                    self.act(Act::Lease(id));
-                }
-            }
             KeyCode::Backspace
             | KeyCode::Enter
             | KeyCode::Left
@@ -655,13 +664,12 @@ impl App {
                 }
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-                if self.running_area.contains(at) || self.tabs_area.contains(at) =>
+                if self.sidebar
+                    && self.list_room >= 3
+                    && self.can_select()
+                    && self.running_area.contains(at) =>
             {
-                self.focus = if self.running_area.contains(at) {
-                    Focus::Running
-                } else {
-                    self.tab
-                };
+                self.focus = Focus::Running;
                 self.step(mouse.kind == MouseEventKind::ScrollDown);
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
@@ -695,13 +703,36 @@ impl App {
             .position(|row| row.run().is_some_and(|run| text(&run["id"]) == id))
     }
 
-    pub(super) fn has_run_rows(&self) -> bool {
-        self.running.iter().any(|row| row.run().is_some())
+    /// The selected row of the running block: `run_sel`'s dib, else the run on show, also when that
+    /// dib is gone.
+    pub(super) fn sel_row(&self) -> Option<usize> {
+        let dib = match self.run_sel {
+            RunSel::Shown => None,
+            RunSel::Dib(id) => self.running.iter().position(|row| row.dib() == Some(id)),
+        };
+        dib.or_else(|| self.run_row())
     }
 
-    /// The dibs tab's selectable rows: leases, not queue waiters.
-    pub(super) fn leases(&self) -> usize {
-        self.status.at("leases").as_array().map_or(0, Vec::len)
+    pub(super) fn can_select(&self) -> bool {
+        self.running.iter().any(|row| row.run().is_some() || row.dib().is_some())
+    }
+
+    fn next_dib(&mut self) {
+        if self.list_room < 3 {
+            self.msg = TOO_SHORT.into();
+            return;
+        }
+        let at = self.sel_row();
+        let mut dibs = self
+            .running
+            .iter()
+            .enumerate()
+            .filter_map(|(row, kind)| kind.dib().map(|id| (Some(row), id)));
+        let below = dibs.clone().find(|(row, _)| *row > at);
+        match below.or_else(|| dibs.next()) {
+            Some((_, id)) => self.act(Act::Lease(id)),
+            None => self.msg = "no dibs".into(),
+        }
     }
 
     /// Focuses a block; what shows stays.
@@ -712,34 +743,9 @@ impl App {
         }
     }
 
-    /// Tab order, as the sidebar stacks them: the open tab → running → logs, skipping an empty
-    /// list.
-    fn cycle_focus(&mut self, back: bool) {
-        let order = [self.tab, Focus::Running, Focus::Logs];
-        let at = order.iter().position(|focus| *focus == self.focus).unwrap_or(0);
-        for step in 1..order.len() {
-            let i = if back {
-                at.saturating_add(order.len()).saturating_sub(step)
-            } else {
-                at.saturating_add(step)
-            };
-            let Some(&next) = order.get(i.checked_rem(order.len()).unwrap_or_default()) else {
-                continue;
-            };
-            let empty = match next {
-                Focus::Running => !self.has_run_rows(),
-                Focus::Dibs => self.leases() == 0,
-                Focus::Logs => false,
-            };
-            if !empty {
-                return self.focus_on(next);
-            }
-        }
-    }
-
-    /// Moves one row within the focused list. In the running block, down from the last recent run
-    /// shows more of them; from a run that has no row, it moves to the last row when that run has
-    /// ended, else to the first.
+    /// Moves one row within the focused list. The running block moves over the runs only: down from
+    /// the last recent one shows more of them; from a run that has no row, it moves to the last row
+    /// when that run has ended, else to the first.
     fn step(&mut self, down: bool) {
         let to = |at: Option<usize>, len: usize| match at {
             None => 0,
@@ -748,7 +754,7 @@ impl App {
         };
         match self.focus {
             Focus::Running => {
-                let at = self.run_row();
+                let at = self.sel_row();
                 let older = |row| matches!(row, &RunRow::Unfolded { older: true });
                 if down
                     && at.is_some_and(|row| row.saturating_add(1) == self.running.len())
@@ -771,7 +777,6 @@ impl App {
                     self.act(Act::Show(id));
                 }
             }
-            Focus::Dibs => self.dibs_sel = to(Some(self.dibs_sel), self.leases()),
             Focus::Logs => match self.container {
                 ContainerTab::Problems { .. } => {
                     self.act(Act::Problem(to(Some(self.problems_sel), self.problem_rows().len())));
@@ -800,7 +805,15 @@ impl App {
             .filter_map(|row| match row {
                 RunRow::Run(section, run) => Some((*section, text(&run["id"]))),
                 RunRow::RecentRun(run, _) => Some(("recent", text(&run["id"]))),
-                RunRow::Section(_) | RunRow::Folded(..) | RunRow::Unfolded { .. } => None,
+                RunRow::Section(_)
+                | RunRow::Gap
+                | RunRow::About(_)
+                | RunRow::Slot(..)
+                | RunRow::Dib(..)
+                | RunRow::HeldAlone
+                | RunRow::Alone(_)
+                | RunRow::Folded(..)
+                | RunRow::Unfolded { .. } => None,
             })
             .unzip();
         let on_show = self.shown().map_or("", |run| text(&run["id"]));

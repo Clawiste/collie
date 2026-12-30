@@ -1,4 +1,4 @@
-use super::{Act, App, ContainerTab, Focus, RECENT_STEP, Recent};
+use super::{Act, App, ContainerTab, Focus, RECENT_STEP, Recent, RunSel};
 use crate::daemon::At as _;
 use ratatui_core::backend::TestBackend;
 use ratatui_core::terminal::Terminal;
@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use std::sync::mpsc;
 
 /// A pane size whose running block has room for eleven rows, and one where it has two.
-const ELEVEN_ROWS: (u16, u16) = (120, 34);
-const TWO_ROWS: (u16, u16) = (60, 11);
+const ELEVEN_ROWS: (u16, u16) = (120, 14);
+const TWO_ROWS: (u16, u16) = (60, 12);
 
 fn run(id: &str, target: &str, ended: Option<u64>) -> Value {
     json!({
@@ -61,7 +61,7 @@ fn goes_to(app: &mut App, code: KeyCode, id: &str, why: &str) {
     assert_eq!(app.msg, "", "{why}: the pane asked the daemon for nothing");
 }
 
-fn drawn(app: &mut App, (width, height): (u16, u16)) -> Vec<String> {
+pub(super) fn drawn(app: &mut App, (width, height): (u16, u16)) -> Vec<String> {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     _ = terminal.draw(|frame| app.draw(frame)).unwrap();
     let buffer = terminal.backend().buffer();
@@ -70,12 +70,12 @@ fn drawn(app: &mut App, (width, height): (u16, u16)) -> Vec<String> {
         .collect()
 }
 
-fn shows(rows: &[String], words: &str) -> bool {
+pub(super) fn shows(rows: &[String], words: &str) -> bool {
     rows.iter().any(|row| row.contains(words))
 }
 
 /// Clicks where `words` first show in the `drawn` rows.
-fn click(app: &mut App, rows: &[String], words: &str) {
+pub(super) fn click(app: &mut App, rows: &[String], words: &str) {
     let (row, column) = rows
         .iter()
         .enumerate()
@@ -133,6 +133,8 @@ fn folding_recent_keeps_the_run_on_show_and_moving_starts_from_the_live_runs() {
 #[test]
 fn opening_and_folding_things_keeps_the_run_on_show() {
     let mut app = pane_showing("e2");
+    *app.status.at_mut("leases") = json!([{"id": 1_i32, "resource": "port", "port": 3000_i32}]);
+    app.rebuild_running();
     for key in ['3', '3', '4', 'z', 'z', '1'] {
         _ = app.key(KeyCode::Char(key));
         assert_eq!(app.run.as_deref(), Some("e2"), "{key}");
@@ -216,10 +218,12 @@ fn choosing_a_problem_after_opening_recent_scrolls_back_to_its_run() {
         }]});
         _ = app.key(KeyCode::Char('3'));
         assert!(shows(&drawn(&mut app, size), "old1"), "{size:?}: recent is in view");
+        app.run_sel = RunSel::Dib(7);
         app.act(Act::Problem(1));
+        assert_eq!(app.run_sel, RunSel::Shown, "{size:?}: its run is selected, not a dib");
         assert_eq!(app.msg, "", "{size:?}: the pane asked the daemon for nothing");
         let rows = drawn(&mut app, size);
-        assert!(shows(&rows, "\u{203a} api") && !shows(&rows, "old1"), "{rows:#?}");
+        assert!(shows(&rows, "\u{203a}api") && !shows(&rows, "old1"), "{rows:#?}");
     }
 }
 
@@ -240,7 +244,35 @@ fn a_click_on_more_scrolls_to_the_added_runs_and_a_click_on_one_shows_it() {
         assert_eq!(app.run.as_deref(), Some("e8"), "{size:?}: the row under the mouse");
         assert_eq!(app.msg, "", "{size:?}");
         let picked = drawn(&mut app, size);
-        assert!(shows(&picked, "\u{203a} old8"), "{picked:#?}");
+        assert!(shows(&picked, "\u{203a}old8"), "{picked:#?}");
+    }
+}
+
+#[test]
+fn opening_recent_or_showing_more_of_it_drops_a_selected_dib() {
+    let mut app = crowded();
+    for act in [Act::Recent, Act::Older, Act::Recent] {
+        app.run_sel = RunSel::Dib(7);
+        app.act(act);
+        assert_eq!(app.run_sel, RunSel::Shown, "a dib out of view isn't selected");
+        assert_eq!(app.msg, "", "the pane asked the daemon for nothing");
+    }
+}
+
+#[test]
+fn the_wheel_moves_over_the_list_but_not_over_its_single_line() {
+    for (size, run) in [(TWO_ROWS, "l2"), ((60, 10), "l1")] {
+        let mut app = crowded();
+        loaded(&mut app, "l2");
+        drop(drawn(&mut app, size));
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 5,
+            row: size.1 - 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.run.as_deref(), Some(run), "{size:?}");
+        assert_eq!(app.msg, "", "{size:?}: the pane asked the daemon for nothing");
     }
 }
 

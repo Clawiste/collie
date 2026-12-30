@@ -2,11 +2,6 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌ dibs ────────────────────────────────────────────────────┐"
-"│ no dibs                                                  │"
-"│                                                          │"
-"│                                                          │"
-"└──────────────────────────────────────────────────────────┘"
 "Project.swift found, run `tuist generate` ▾                 "
 "┌ ▏ 0 of 0 ────────────────────────────────────────────────┐"
 "│ Project.swift found, run `tuist generate`                │"
@@ -34,5 +29,10 @@ expression: terminal.backend()
 "│                                                          │"
 "│                                                          │"
 "│                                                          │"
+"│                                                          │"
+"│                                                          │"
+"│                                                          │"
+"│                                                          │"
 "└──────────────────────────────────────────────────────────┘"
+" nothing running                                            "
 "type to filter  enter choose  esc close                     "
