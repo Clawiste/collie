@@ -1,6 +1,6 @@
 use super::exec::inherit_stdio_only;
 use super::history::{HISTORY, read_history, records};
-use super::{At as _, Shared, git, now_ms, repo_of, unix_ms, worktree};
+use super::{At as _, Shared, common_dir, git, now_ms, repo_of, unix_ms, worktree};
 use crate::eco::{self, Level, Source, Target};
 use crate::logs::Record;
 use serde_json::{Value, json};
@@ -502,6 +502,22 @@ fn against_base(
     })
 }
 
+/// Where the worktree of `run` is below `root` (resolved), which its problems' paths are relative
+/// to; None when `run` isn't `root`'s own. In git only a run of worktree `root` itself is, so one
+/// of a worktree inside its folder isn't; outside git, or when `run` stored no worktree, any whose
+/// dir is inside `root`.
+fn own(run: &Value, root: &Path, in_git: bool) -> Option<PathBuf> {
+    let real = |key: &str| fs::canonicalize(run[key].as_str()?).ok();
+    let dir = real("dir").filter(|dir| dir.starts_with(root))?;
+    let of_run = match (run["worktree"].is_null(), in_git) {
+        (false, _) => real("worktree")?,
+        (true, true) => root.to_path_buf(),
+        (true, false) => dir,
+    };
+    let below = of_run.strip_prefix(root).ok()?;
+    (!in_git || of_run == root).then(|| below.to_path_buf())
+}
+
 /// `problems`: the build problems of cwd's worktree's targets (`merge_problems`), its TODOs
 /// (`scan_todos`), and which of them this branch added: on lines added since its merge base with
 /// the default branch, uncommitted ones too, and a failed build's item without a file.
@@ -509,6 +525,8 @@ fn against_base(
 /// worktree), merged the same way and compared without lines, which the branch's edits shift; TODO
 /// lints, which the scan stands in for, on neither side.
 pub(super) fn problems(daemon: &Shared, cwd: &Path, rescan: bool, only_new: bool) -> Value {
+    // Not by its toplevel: a folder with a bare repo and its worktrees has none.
+    let in_git = common_dir(cwd).is_some();
     let root = worktree(cwd);
     let real_root = fs::canonicalize(&root).unwrap_or(root);
     let history = {
@@ -521,15 +539,20 @@ pub(super) fn problems(daemon: &Shared, cwd: &Path, rescan: bool, only_new: bool
         )
         .ok()
     };
-    let inside = |run: &Value| {
-        run["dir"]
-            .as_str()
-            .is_some_and(|dir| fs::canonicalize(dir).is_ok_and(|real| real.starts_with(&real_root)))
-    };
     let runs: Vec<(Value, Value)> = history
         .iter()
-        .filter(|run| run["kind"] != "exec" && inside(run))
-        .filter_map(|run| Some((run.clone(), file(&run["id"])?)))
+        .filter(|run| run["kind"] != "exec")
+        .filter_map(|run| {
+            let below = own(run, &real_root, in_git)?;
+            let mut saved = file(&run["id"])?;
+            for i in saved.at_mut("items").as_array_mut().into_iter().flatten() {
+                if i.at("resolved") == true {
+                    let path = below.join(i.at("path").as_str().unwrap_or_default());
+                    *i.at_mut("path") = path.to_string_lossy().into();
+                }
+            }
+            Some((run.clone(), saved))
+        })
         .collect();
     let mtime = |path: &Path| {
         Some(unix_ms(

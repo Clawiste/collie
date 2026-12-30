@@ -249,7 +249,7 @@ impl App {
 
     /// Whether `run` belongs to this worktree, by the worktree stored with it: one inside this
     /// one's folder is another. By its dir when none is stored, or when the pane is outside git.
-    fn own(&self, run: &Value) -> bool {
+    pub(super) fn own(&self, run: &Value) -> bool {
         match run["worktree"].as_str() {
             Some(worktree) if self.repo(&self.root).is_some() => Path::new(worktree) == self.root,
             _ => inside(&self.root, Path::new(text(&run["dir"]))),

@@ -1,6 +1,5 @@
 use super::draw::chip;
 use super::fmt::{SEP, ago, elide, text, text_form, wrap};
-use super::state::inside;
 use super::{Act, App, Focus, TreeRow};
 use crate::daemon::{At as _, now_ms};
 use crate::request_with;
@@ -12,15 +11,12 @@ use serde_json::{Value, json};
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::collections::HashSet;
-use std::path::Path;
 use std::thread;
 
 impl App {
     /// Asks for the problems again once a target of this worktree has ended a run since they came.
     pub(super) fn refresh_problems(&mut self) {
-        let here = |run: &&Value| {
-            run["kind"] != "exec" && inside(&self.root, Path::new(text(&run["dir"])))
-        };
+        let here = |run: &&Value| run["kind"] != "exec" && self.own(run);
         let newest = self
             .runs
             .iter()
@@ -434,6 +430,20 @@ mod tests {
     #[should_panic(expected = "a unit test sent `problems` to the collie daemon")]
     fn a_unit_test_that_would_fetch_problems_in_the_background_fails() {
         App::new(mpsc::channel().0, "/w".into()).fetch_problems(false);
+    }
+
+    #[test]
+    fn an_ended_run_of_a_nested_worktree_does_not_fetch_the_problems_again() {
+        let mut app = App::new(mpsc::channel().0, "/w/repo".into());
+        app.repos.borrow_mut().extend([("/w/repo".into(), Some("/w/repo/.git".into()))]);
+        let nested = "/w/repo/.claude/worktrees/x";
+        app.runs = vec![
+            json!({"id": "x1", "kind": "task", "dir": nested, "worktree": nested,
+            "ended_at": 1_i32}),
+        ];
+        app.refresh_problems();
+        assert_eq!(app.problems_after, None, "the nested worktree's run isn't this one's");
+        assert!(!app.fetching, "so nothing is fetched");
     }
 
     #[test]
