@@ -54,6 +54,7 @@ expression: "serde_json::to_string_pretty(&handover).unwrap()"
         "steps": 5,
         "branch": "main",
         "worktree": "/r",
+        "repo": "/r/.git",
         "output_at": 3,
         "problems": {
           "error": 0

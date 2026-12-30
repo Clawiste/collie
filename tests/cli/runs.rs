@@ -1,6 +1,8 @@
 use crate::harness::{Daemon, lines, work_repo};
 use serde_json::Value;
 use std::fs;
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Command;
 use std::thread;
@@ -166,6 +168,46 @@ fn a_run_warns_once_of_each_watch_entry_that_matches_nothing() {
         "a refused run prints its error alone: {nope}"
     );
     assert_eq!(prepared, "gen\n", "an entry that matches nothing doesn't make prepare due");
+}
+
+#[test]
+fn a_run_from_a_deleted_folder_starts_no_target_of_a_folder_above_it() {
+    let daemon = Daemon::new("run-gone");
+    let repo = work_repo(&daemon, "run-gone", None);
+    fs::write(repo.join("collie.toml"), "[tasks.hi]\ncmd = \"true\"\n").unwrap();
+    let (kept, gone) = (repo.join("kept"), repo.join("gone"));
+    fs::create_dir_all(&kept).unwrap();
+    let (kept_ok, from_kept) = daemon.collie_in(&kept, &["run", "hi", "--wait"]);
+    let call = |method: &str, forwarded: bool| {
+        let request = serde_json::json!({"id": 1_i32, "method": method, "params": {
+            "cwd": gone, "target": "hi", "holder": "t:p1", "forwarded": forwarded
+        }});
+        let mut socket = UnixStream::connect(daemon.0.join("collie.sock")).unwrap();
+        writeln!(socket, "{request}").unwrap();
+        let mut line = String::new();
+        _ = BufReader::new(socket).read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    let refused = ["run", "build"].map(|method| call(method, false));
+    let (_, status) = daemon.collie_in(&repo, &["status"]);
+    let offloaded = call("run", true);
+    drop(daemon);
+    assert!(kept_ok, "a folder that exists still finds the target above it: {from_kept}");
+    for reply in refused {
+        assert_eq!(reply["error"]["code"], "not_found", "{reply}");
+        assert_eq!(
+            reply["error"]["message"],
+            format!("{} no longer exists, so hi can't run there", gone.display())
+        );
+    }
+    let ids: Vec<&Value> =
+        status["processes"].as_array().unwrap().iter().map(|proc| &proc["id"]).collect();
+    assert_eq!(ids, [&from_kept["id"]], "a refused run starts nothing: {status}");
+    assert_eq!(
+        offloaded["result"]["dir"],
+        *repo.to_string_lossy(),
+        "an offloaded run's folder may be missing where it goes: {offloaded}"
+    );
 }
 
 #[test]

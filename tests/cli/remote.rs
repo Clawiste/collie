@@ -123,6 +123,8 @@ fn a_run_without_a_slot_here_runs_on_the_remote_and_reports_back() {
     assert!(out.contains(&mini.0.display().to_string()), "it ran on B: {out:?}");
     let (_, history) = run(&["history", "test-x"]);
     assert_eq!(history["runs"][0]["remote"]["id"], rid.as_str(), "{history}");
+    let common = repo.join(".git");
+    assert_eq!(history["runs"][0]["repo"], common.to_str().unwrap(), "A's repo, not B's copy");
 
     // Live: A shows B's slot taken; a stop here stops it there.
     let (live_ok, live) = run(&["exec", "--name", "test-z", "--", "sleep", "60"]);

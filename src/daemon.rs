@@ -347,6 +347,9 @@ struct Proc {
     branch: Option<String>,
     /// The worktree its dir is in (`worktree`), when it started.
     worktree: PathBuf,
+    /// The git common dir of its dir when it started, which all worktrees of a repo share; null
+    /// outside git.
+    repo: Option<String>,
     /// When a line of its output was last read or a phase started, Unix ms; for a `[remote]`
     /// mirror, when it last saw its twin's `output_at` move on (this clock, not the remote's).
     /// Null before either.
@@ -527,8 +530,12 @@ async fn detect(cwd: &Path) -> Result<Vec<Target>> {
 /// The repo a simulator choice or a pin is stored under: its git common dir, so all worktrees of a
 /// repo share it.
 fn repo_of(dir: &Path) -> String {
+    common_dir(dir).unwrap_or_else(|| dir.to_string_lossy().into())
+}
+
+/// The git dir that all worktrees of `dir`'s repo share; None outside git.
+fn common_dir(dir: &Path) -> Option<String> {
     git(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .unwrap_or_else(|| dir.to_string_lossy().into())
 }
 
 /// `git <args>`'s stdout in `dir`, trimmed; None when it fails or prints nothing.

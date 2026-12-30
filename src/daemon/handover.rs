@@ -19,7 +19,7 @@ use std::path::Path;
 use tokio::net::unix::pipe::Receiver;
 use tokio::sync::mpsc;
 
-/// Raised with any change to it: a build reads only its own.
+/// A build reads only its own; the test of the handover's shape says when to raise it.
 const FORMAT: u32 = 2;
 
 pub(super) const F_SETFD: i32 = 2;
@@ -269,10 +269,10 @@ mod tests {
     use serde_json::json;
     use std::os::unix::fs::PermissionsExt as _;
 
-    /// When this fails because the shape changed, raise `FORMAT`: a build that reads the old one
-    /// must refuse the new one.
+    /// When this fails because the shape changed, raise `FORMAT`. Only an added `Option` that both
+    /// builds can do without keeps it: then test that a handover without it still loads.
     #[test]
-    fn a_handovers_shape_changes_only_with_its_format() {
+    fn a_change_to_a_handovers_shape_is_noticed() {
         let mut st = carrying();
         let app = st.procs.first_mut().unwrap();
         app.code = Some(0_i32);
@@ -287,6 +287,7 @@ mod tests {
         app.progress = Some(json!({"done": 1_i32}));
         app.steps = Some(5);
         app.branch = Some("main".into());
+        app.repo = Some("/r/.git".into());
         app.output_at = Some(3);
         app.problems = Some(json!({"error": 0_i32}));
         app.usage = Some(Usage { cpu: 1.5, mem: 2 });
@@ -347,6 +348,17 @@ mod tests {
         let [app] = read.procs().try_into().ok().expect("one process");
         assert_eq!(json!(app), json!(st.procs[0]));
         assert_eq!(app.spec.ecosystem, "xcode");
+    }
+
+    #[test]
+    fn a_handover_from_before_runs_stored_their_repo_still_loads() {
+        let mut older = json!(Handover::of(&mut carrying(), 10));
+        let proc = older["procs"][0]["proc"].as_object_mut().unwrap();
+        assert!(proc.remove("repo").is_some(), "a run has its repo now");
+        let file = scratch().join("handover.json");
+        fs::write(&file, older.to_string()).unwrap();
+        let [app] = Handover::read(&file).unwrap().procs().try_into().ok().expect("one process");
+        assert_eq!(app.repo, None);
     }
 
     #[test]

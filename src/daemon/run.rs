@@ -12,7 +12,9 @@ use super::run_leases::{Claimed, DeviceClaim, carry, claim_device, sim_fits, sim
 use super::sim_devices::{SimSpec, new_sim};
 use super::sims::{check_slim, destination, slim_for, stored};
 use super::stop::stop_where;
-use super::{Proc, Scope, Shared, St, Stage, State, coded, detect, git, now_ms, who, worktree};
+use super::{
+    Proc, Scope, Shared, St, Stage, State, coded, common_dir, detect, git, now_ms, who, worktree,
+};
 use crate::eco::{self, Level, Platform, Resource, Sim, SimKind, Source, Target};
 use crate::logs::{LogFile, Record};
 use crate::tui::ago;
@@ -99,6 +101,12 @@ pub(super) async fn run(
             format!("{name}: a build has no destination or run phase, so no `{key}`")
         ));
     }
+    if params["forwarded"] != true && !cwd.is_dir() {
+        bail!(coded(
+            "not_found",
+            format!("{} no longer exists, so {name} can't run there", cwd.display())
+        ));
+    }
     let mut detected = detect(cwd).await?.into_iter().find(|target| target.name == name);
     // A fresh worktree of a generated project (Tuist, XcodeGen) has no schemes until its
     // `[prepare]` runs.
@@ -168,10 +176,11 @@ impl Start<'_> {
 async fn base_proc(start: &Start<'_>, since: u64, forward: Option<Value>) -> Proc {
     let target = start.spec;
     let bdir = target.dir.clone();
-    let (branch, worktree) =
-        task::spawn_blocking(move || (git(&bdir, &["branch", "--show-current"]), worktree(&bdir)))
-            .await
-            .unwrap_or_else(|_| (None, target.dir.clone()));
+    let (branch, worktree, repo) = task::spawn_blocking(move || {
+        (git(&bdir, &["branch", "--show-current"]), worktree(&bdir), common_dir(&bdir))
+    })
+    .await
+    .unwrap_or_else(|_| (None, target.dir.clone(), None));
     Proc {
         id: start.id.to_owned(),
         target: target.name.clone(),
@@ -199,6 +208,7 @@ async fn base_proc(start: &Start<'_>, since: u64, forward: Option<Value>) -> Pro
         steps: None,
         branch,
         worktree,
+        repo,
         output_at: None,
         problems: None,
         usage: None,

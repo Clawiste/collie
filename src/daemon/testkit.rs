@@ -113,6 +113,7 @@ pub(super) fn my_app(id: &str, leases: Vec<u64>, sim: &Lease, launched: bool) ->
         steps: None,
         branch: None,
         worktree: target.dir.clone(),
+        repo: None,
         output_at: None,
         problems: None,
         usage: None,

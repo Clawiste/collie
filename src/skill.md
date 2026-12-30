@@ -219,7 +219,8 @@ ms; `ended_at` is null while it runs), so a duration is `ended_at - since`, and 
 got: `unbuilt`, `built` (its run phase started; a `build` target's build succeeded) or `launched`
 (its app launched, or it runs without a simulator or device). `stage` only moves forward, whatever
 the `state`; `wait --until built` and `--until launched` go by it. `terminal` is the Herdr desktop
-terminal it was started from, or null.
+terminal it was started from, or null. `repo` is the git dir that all worktrees of its repo share,
+or null outside git.
 
 A process killed by a signal ends `crashed` with `code` null and `signal` set (e.g. 9); a timed-out
 one usually has `signal` 15 (collie's TERM; 9 if it ignored that for 3 s). A run ended by collie
