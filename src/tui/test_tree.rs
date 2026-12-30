@@ -115,9 +115,9 @@ impl App {
         if self.shown_exec() {
             return None;
         }
-        let (live, marked) = (self.live(), self.marked());
+        let (restarts, marked) = (self.r_restarts(), self.marked());
         if !marked.is_empty() {
-            let verb = if live { "restart with" } else { "run" };
+            let verb = if restarts { "restart with" } else { "run" };
             return Some((format!("{verb} {} marked", marked.len()), marked));
         }
         if self.focus == Focus::Logs
@@ -127,11 +127,14 @@ impl App {
             let rows = self.test_rows();
             let found = self.test_at(&rows).and_then(|at| rows.get(at));
             if let Some(id) = found.and_then(|(_, row)| self.row_id(row)) {
-                return Some((if live { "restart with it" } else { "rerun it" }.into(), vec![id]));
+                return Some((
+                    if restarts { "restart with it" } else { "rerun it" }.into(),
+                    vec![id],
+                ));
             }
         }
         let builds = self.current().is_some_and(|it| self.only_builds(&it));
-        let whole = match (live, builds) {
+        let whole = match (restarts, builds) {
             (true, _) => "restart",
             (false, true) => "build",
             (false, false) => "run",

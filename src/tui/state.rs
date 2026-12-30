@@ -96,19 +96,26 @@ impl App {
             .filter(|_| self.input == Some(Input::Runtime))
     }
 
+    /// What the message about a new simulator choice for `it` ends with while a run of it is live.
+    pub(super) fn applies_later(&self, it: &Item) -> &'static str {
+        let running = self
+            .proc_of(it)
+            .is_some_and(|proc| matches!(text(&proc["state"]), "running" | "building" | "queued"));
+        if self.r_restarts() {
+            " \u{2014} applies on next run (r to restart)"
+        } else if running {
+            " \u{2014} applies on next run"
+        } else {
+            ""
+        }
+    }
+
     /// Stores the choice in the daemon; it applies to the next run.
     pub(super) fn set_sim(&mut self, it: &Item, params: &Value, note: &str) {
         match Self::req("sim.set", it, params.clone()) {
             Ok(reply) => {
                 let sim = reply.at("sim").clone();
-                let running = self.proc_of(it).is_some_and(|proc| {
-                    matches!(text(&proc["state"]), "running" | "building" | "queued")
-                });
-                let later = if running {
-                    " \u{2014} applies on next run (r to restart)"
-                } else {
-                    ""
-                };
+                let later = self.applies_later(it);
                 let head = match (params["head"].as_bool(), params["slim"].as_str()) {
                     (Some(on), _) => format!("{SEP}head {}", if on { "on" } else { "off" }),
                     (_, Some(categories)) => format!("{SEP}slim {categories}"),
