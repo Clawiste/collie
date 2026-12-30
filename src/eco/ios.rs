@@ -1,7 +1,7 @@
 use super::platform::ios;
 use super::{Physical, Platform, Sim, SimKind};
 use crate::daemon::At as _;
-use crate::daemon::coded;
+use crate::daemon::{coded, inherit_stdio_only};
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::cmp::Reverse;
@@ -16,7 +16,7 @@ fn simctl(args: &[&str], developer_dir: Option<&str>) -> Result<Vec<u8>> {
     if let Some(dev) = developer_dir {
         _ = cmd.env("DEVELOPER_DIR", dev);
     }
-    let out = cmd.arg("simctl").args(args).output()?;
+    let out = inherit_stdio_only(&mut cmd).arg("simctl").args(args).output()?;
     ensure!(
         out.status.success(),
         "simctl {}: {}",
@@ -227,7 +227,7 @@ fn simslim(args: &[String], developer_dir: Option<&str>) -> Result<Vec<u8>> {
     if let Some(dev) = developer_dir {
         _ = cmd.env("DEVELOPER_DIR", dev);
     }
-    let out = match cmd.output() {
+    let out = match inherit_stdio_only(&mut cmd).output() {
         Err(err) if err.kind() == io::ErrorKind::NotFound => bail!(coded(
             "simslim_missing",
             "slimming needs simslim: brew install mobai-app/tap/simslim"

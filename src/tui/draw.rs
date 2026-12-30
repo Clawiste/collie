@@ -446,7 +446,7 @@ impl App {
         let spans: Vec<(Span<'static>, Option<Act>)> = match &self.prompt {
             Some(Prompt::Take(it, by, only)) => vec![
                 (format!("{} is held by {by}. Take it over? ", it.name).yellow(), None),
-                (key("y take over"), Some(Act::Take(only.clone()))),
+                (key("y take over"), Some(Act::Take(it.clone(), only.clone()))),
                 (" ".into(), None),
                 (key("n cancel"), Some(Act::Cancel)),
             ],

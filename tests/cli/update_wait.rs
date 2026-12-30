@@ -471,7 +471,7 @@ fn held_runs_start_once_a_run_is_queued_for_a_device() {
 fn the_client_reports_an_old_daemon_and_lost_processes() {
     let daemon = Daemon::new("update-client");
     let this = Path::new(env!("CARGO_BIN_EXE_collie"));
-    let answer = |frames: Vec<Value>| {
+    let answer = |frames: Vec<Value>, stays_open: bool| {
         let sock = daemon.0.join("collie.sock");
         drop(fs::remove_file(&sock));
         let mut listening = Some(UnixListener::bind(sock).unwrap());
@@ -485,11 +485,17 @@ fn the_client_reports_an_old_daemon_and_lost_processes() {
                 let mut line = String::new();
                 _ = BufReader::new(&stream).read_line(&mut line).unwrap();
                 writeln!(&stream, "{frame}").unwrap();
+                if stays_open {
+                    drop(thread::spawn(move || {
+                        thread::sleep(Duration::from_mins(1));
+                        drop(stream);
+                    }));
+                }
             }
         })
     };
     let error = json!({"code": "unknown_method", "message": "unknown method daemon.update"});
-    let old = answer(vec![json!({"id": 1_i32, "error": error})]);
+    let old = answer(vec![json!({"id": 1_i32, "error": error})], false);
     let (old_ok, too_old) = update(&daemon, this);
     old.join().unwrap();
     assert!(!old_ok, "{too_old}");
@@ -500,7 +506,7 @@ fn the_client_reports_an_old_daemon_and_lost_processes() {
             command starts this build"})
     );
 
-    let from = json!({"version": "0.3.0", "built": 1_i32});
+    let from = json!({"version": "0.3.0", "built": i64::MAX});
     let swapping = |kept: &Value| {
         let data = json!({"kept": kept, "from": from});
         json!({"id": 1_i32, "event": "swapping", "pid": 7_i32, "data": data})
@@ -512,20 +518,40 @@ fn the_client_reports_an_old_daemon_and_lost_processes() {
     let lost = "the new build failed while taking over, and these processes were lost: web-1, \
         api-2. See daemon.log";
     let nothing_lost = "the new build failed while taking over. See daemon.log";
+    let silent = "the daemon still runs its old build and did not say why in 10 s: check `collie \
+        status` and daemon.log";
+    let old_build = json!({"id": 1_i32, "built": from["built"], "result": {"pid": 7_i32}});
     let failures = [
-        ("nobody answers", vec![swapping(&kept)], lost),
-        ("a daemon started since answers", vec![swapping(&kept), status(8_i32)], lost),
-        ("nothing was kept", vec![swapping(&json!([]))], nothing_lost),
+        ("nobody answers", vec![swapping(&kept)], false, lost),
+        (
+            "a daemon started since answers",
+            vec![swapping(&kept), status(8_i32)],
+            false,
+            lost,
+        ),
+        ("nothing was kept", vec![swapping(&json!([]))], false, nothing_lost),
+        (
+            "nobody answers, and the connection stays open",
+            vec![swapping(&kept)],
+            true,
+            lost,
+        ),
+        (
+            "the old build goes on in silence",
+            vec![swapping(&kept), old_build],
+            true,
+            silent,
+        ),
     ];
-    for (case, frames, message) in failures {
-        let failing = answer(frames);
+    for (case, frames, stays_open, message) in failures {
+        let failing = answer(frames, stays_open);
         let (ok, failed) = update(&daemon, this);
         failing.join().unwrap();
         assert!(!ok, "{case}: {failed}");
         assert_eq!(failed["error"], json!({"code": "error", "message": message}), "{case}");
     }
 
-    let taken_over = answer(vec![swapping(&kept), status(7_i32)]);
+    let taken_over = answer(vec![swapping(&kept), status(7_i32)], false);
     let (ok, moved) = update(&daemon, this);
     taken_over.join().unwrap();
     drop(daemon);

@@ -25,6 +25,9 @@ mod events;
 mod harness;
 #[path = "cli/history.rs"]
 mod history;
+#[cfg(target_os = "macos")]
+#[path = "cli/inherited.rs"]
+mod inherited;
 #[path = "cli/logs.rs"]
 mod logs;
 #[path = "cli/pins.rs"]

@@ -1,3 +1,4 @@
+use super::exec::inherit_stdio_only;
 use super::history::{HISTORY, read_history, records};
 use super::{At as _, Shared, git, now_ms, repo_of, unix_ms, worktree};
 use crate::eco::{self, Level, Source, Target};
@@ -326,7 +327,7 @@ fn todo_item(hit: &str) -> Option<Value> {
 /// `TODO`/`FIXME`/`HACK` in worktree `root`'s tracked text files: `{"scanned_at", "items",
 /// "error"}`.
 fn scan_todos(root: &Path) -> Value {
-    let out = Command::new("git")
+    let out = inherit_stdio_only(&mut Command::new("git"))
         .arg("-C")
         .arg(root)
         .args(["grep", "-n", "-I", "-w", "-E", "TODO|FIXME|HACK", "--"])

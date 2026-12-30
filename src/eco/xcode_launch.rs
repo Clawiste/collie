@@ -1,5 +1,6 @@
 use super::xcode::on_simulator;
 use super::{Ctx, Target, Xcode};
+use crate::daemon::inherit_stdio_only;
 use anyhow::{Context as _, Result, ensure};
 use serde_json::Value;
 use std::path::Path;
@@ -26,7 +27,7 @@ const LAUNCH_DEVICE: &str = include_str!("xcode_launch_device.sh");
 impl Xcode {
     pub(super) fn launch(target: &Target, ctx: &Ctx) -> Result<Command> {
         let mut xb = Self::xcodebuild(target, ctx, Path::new("/Applications"))?;
-        let out = xb.args(["-showBuildSettings", "-json"]).output()?;
+        let out = inherit_stdio_only(&mut xb).args(["-showBuildSettings", "-json"]).output()?;
         ensure!(
             out.status.success(),
             "xcodebuild -showBuildSettings: {}",

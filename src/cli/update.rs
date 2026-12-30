@@ -106,13 +106,17 @@ pub(crate) fn cmd_update(json: bool) -> Result<Value> {
         let to = json!({"version": env!("CARGO_PKG_VERSION"), "built": built});
         return Ok(json!({"updated": true, "from": from, "to": to, "kept": kept}));
     }
-    if let Some(Err(refused)) = frames.next()
-        && refused.is::<Coded>()
-    {
-        return Err(refused);
-    }
-    if same {
-        bail!("daemon closed the connection");
+    let (ending, end) = mpsc::channel();
+    // On a thread: a process that inherited the daemon's end keeps the connection open.
+    drop(thread::spawn(move || ending.send(frames.next())));
+    match end.recv_timeout(Duration::from_secs(10)) {
+        Ok(Some(Err(refused))) if refused.is::<Coded>() => return Err(refused),
+        Err(_) if same => bail!(
+            "the daemon still runs its old build and did not say why in 10 s: check `collie \
+            status` and daemon.log"
+        ),
+        Ok(_) if same => bail!("daemon closed the connection"),
+        _ => {}
     }
     let ids: Vec<&str> = kept.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let lost = if ids.is_empty() {

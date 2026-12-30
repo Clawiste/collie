@@ -22,12 +22,12 @@ use tokio::sync::mpsc;
 /// Raised with any change to it: a build reads only its own.
 const FORMAT: u32 = 2;
 
-const F_SETFD: i32 = 2;
-const FD_CLOEXEC: i32 = 1;
+pub(super) const F_SETFD: i32 = 2;
+pub(super) const FD_CLOEXEC: i32 = 1;
 
 // From libc, which std has no stable wrapper for.
 unsafe extern "C" {
-    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    pub(super) fn fcntl(fd: i32, cmd: i32, ...) -> i32;
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]

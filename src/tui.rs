@@ -299,7 +299,8 @@ enum Act {
     Pin(Item),
     /// Run the target: only these tests (`run`'s `only`), all when empty.
     Run(Vec<String>),
-    Take(Vec<String>),
+    /// Take this target over from its holder and run it, as `Run` does.
+    Take(Item, Vec<String>),
     Stop,
     Mark,
     Open,

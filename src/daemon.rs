@@ -68,6 +68,7 @@ use leases::Leases;
 use remote_copy::LostFiles;
 use update::Swap;
 
+pub(crate) use exec::inherit_stdio_only;
 pub(crate) use feed::ascii;
 pub(crate) use handover::check_handover;
 #[cfg(test)]
@@ -532,7 +533,10 @@ fn repo_of(dir: &Path) -> String {
 
 /// `git <args>`'s stdout in `dir`, trimmed; None when it fails or prints nothing.
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
+    let mut cmd = Command::new("git");
+    // A repo with git's fsmonitor on (seen with git 2.54): some of these start its daemon, which
+    // stays.
+    let output = inherit_stdio_only(&mut cmd).arg("-C").arg(dir).args(args).output().ok()?;
     let out = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     (output.status.success() && !out.is_empty()).then_some(out)
 }

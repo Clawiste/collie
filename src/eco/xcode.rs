@@ -6,7 +6,7 @@ use super::{
     Ctx, Ecosystem, Ios, Level, Platform, Progress, Resource, Source, Target, Task, only_refused,
 };
 use crate::daemon::At as _;
-use crate::daemon::coded;
+use crate::daemon::{coded, inherit_stdio_only};
 use crate::logs::Record;
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
@@ -508,7 +508,7 @@ impl Ecosystem for Xcode {
         if let Ok(Some(dev)) = developer_dir(&target.dir, Path::new("/Applications")) {
             _ = cmd.env("DEVELOPER_DIR", dev);
         }
-        let out = cmd.output();
+        let out = inherit_stdio_only(&mut cmd).output();
         drop(fs::remove_dir_all(&bundle));
         let ran = out.ok().filter(|output| output.status.success())?;
         let tests = xcresult_tests(&serde_json::from_slice(&ran.stdout).ok()?, recs);

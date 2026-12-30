@@ -67,11 +67,12 @@ impl App {
             (problems_act @ (Act::Problem(_) | Act::ProblemsNew(_) | Act::ProblemsKind(_)), _) => {
                 self.act_problems(&problems_act);
             }
-            (Act::Run(_) | Act::Take(_), Some(it)) if self.shown_exec() => {
+            (Act::Run(_), Some(it)) if self.shown_exec() => {
                 self.msg =
                     format!("{} is a `collie exec` command: rerun it with collie exec", it.name);
             }
-            (run_act @ (Act::Run(_) | Act::Take(_)), Some(it)) => self.run_target(run_act, it),
+            (Act::Run(only), Some(it)) => self.run_target(it, only, false),
+            (Act::Take(it, only), _) => self.run_target(it, only, true),
             (Act::Stop, Some(it)) => self.stop_target(&it),
             (Act::Open, Some(it)) => self.open_target(&it),
             (Act::Mark, _) => self.view.push(None),
@@ -107,7 +108,7 @@ impl App {
                 self.cursor = n;
                 self.park_cursor();
             }
-            (Act::Run(_) | Act::Take(_) | Act::Stop | Act::Open, None) => {}
+            (Act::Run(_) | Act::Stop | Act::Open, None) => {}
         }
     }
 
@@ -187,7 +188,7 @@ impl App {
             Act::Targets
             | Act::Pin(_)
             | Act::Run(_)
-            | Act::Take(_)
+            | Act::Take(..)
             | Act::Stop
             | Act::Mark
             | Act::Open
@@ -252,7 +253,7 @@ impl App {
             Act::Targets
             | Act::Pin(_)
             | Act::Run(_)
-            | Act::Take(_)
+            | Act::Take(..)
             | Act::Stop
             | Act::Mark
             | Act::Open
@@ -281,15 +282,11 @@ impl App {
         }
     }
 
-    /// `act` (a `Run` or `Take`) of `it`: sent at once, so that quitting right after can't lose it,
+    /// `act`'s `Run` or `Take` of `it`: sent at once, so that quitting right after can't lose it,
     /// and answered in the background, since an update may hold it for long.
-    fn run_target(&mut self, act: Act, it: Item) {
+    fn run_target(&mut self, it: Item, only: Vec<String>, take: bool) {
         self.prompt = None;
         let env: HashMap<_, _> = env::vars().collect();
-        let take = matches!(act, Act::Take(_));
-        let (Act::Run(only) | Act::Take(only)) = act else {
-            return;
-        };
         if self.starting.iter().any(|(other, _)| *other == it) {
             return;
         }
@@ -361,10 +358,11 @@ impl App {
         } else {
             format!(" ({} of its tests)", only.len())
         };
-        let marked = self.marked();
-        if !marked.is_empty()
-            && marked.len() == only.len()
-            && marked.iter().all(|mark| only.contains(mark))
+        if self.marks.len() == only.len()
+            && self
+                .marks
+                .iter()
+                .all(|mark| only.iter().any(|id| *mark == format!("{name}\t{id}")))
         {
             self.marks.clear();
         }
@@ -455,7 +453,7 @@ impl App {
             Act::Targets
             | Act::Pin(_)
             | Act::Run(_)
-            | Act::Take(_)
+            | Act::Take(..)
             | Act::Stop
             | Act::Mark
             | Act::Open
@@ -563,7 +561,7 @@ impl App {
                 }
             }
             Act::Run(_)
-            | Act::Take(_)
+            | Act::Take(..)
             | Act::Stop
             | Act::Mark
             | Act::Open
@@ -689,6 +687,28 @@ mod tests {
             app.msg
         );
         assert!(app.starting.is_empty(), "it can be started again");
+    }
+
+    #[test]
+    fn a_started_run_clears_its_own_marks_whatever_is_selected() {
+        let item = |name: &str| Item {
+            name: name.into(),
+            dir: "/w".into(),
+            local: true,
+        };
+        let mut app = App::new(mpsc::channel().0, "/w".into());
+        app.sel = Some(item("web-tests"));
+        for (marked, sent, left) in [
+            (&["api-tests\tone"][..], &["one"][..], 0),
+            (&["web-tests\tone"], &["one"], 1),
+            (&["api-tests\tone", "api-tests\ttwo"], &["one", "one"], 2),
+        ] {
+            app.marks = marked.iter().map(|&mark| mark.to_owned()).collect();
+            app.starting
+                .push((item("api-tests"), sent.iter().map(|&id| id.to_owned()).collect()));
+            app.on_ran(&json!({"event": "ran", "name": "api-tests", "dir": "/w"}));
+            assert_eq!(app.marks.len(), left, "{marked:?}: api-tests was started with {sent:?}");
+        }
     }
 
     #[test]

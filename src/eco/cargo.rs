@@ -4,7 +4,7 @@ use super::{
     port_need,
 };
 use crate::daemon::At as _;
-use crate::daemon::coded;
+use crate::daemon::{coded, inherit_stdio_only};
 use crate::logs::Record;
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
@@ -72,7 +72,7 @@ impl Ecosystem for Cargo {
         if !dir.ancestors().any(|ancestor| ancestor.join("Cargo.toml").is_file()) {
             return Ok(vec![]);
         }
-        let out = Command::new("cargo")
+        let out = inherit_stdio_only(&mut Command::new("cargo"))
             .args(["metadata", "--format-version", "1", "--no-deps"])
             .current_dir(dir)
             .output()?;

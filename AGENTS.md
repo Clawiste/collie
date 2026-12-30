@@ -104,6 +104,10 @@ or `ADMIN` for them. When it says anything else, or you can't tell, follow
   joins `can_be_held`; one called from a run the update waits for isn't held (`awaits_run`). `serve`
   resumes from the handover, also when the exec failed. `daemon/handover.rs` is what one build gives
   the next: its shape, its format number, and the descriptors in it.
+- A process the daemon starts that may run long, or leave one behind that does, is started through
+  `inherit_stdio_only` (`daemon/exec.rs`). Why: macOS can't open a socket or pipe and keep it from
+  children in one call, so a child started in between kept a client's connection or another run's
+  output open until it ended.
 - Daemon-side logging is `elog!`, which stamps the line into `daemon.log`. Not inside the panic
   hook: see the comment in `daemon/serve.rs`.
 - The daemon answers JSON; the CLI formats it.
