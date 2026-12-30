@@ -17,7 +17,10 @@ use super::{
 };
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
-use std::os::fd::AsFd as _;
+use std::io;
+use std::io::Write as _;
+use std::os::fd::{AsFd as _, AsRawFd as _};
+use std::os::unix::net::UnixStream as StdStream;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::Arc;
@@ -29,25 +32,61 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::task;
 use tokio::time;
 
+// From libc, which std has no stable wrapper for.
+unsafe extern "C" {
+    fn setsockopt(fd: i32, level: i32, name: i32, value: *const i32, len: u32) -> i32;
+}
+
 pub(super) async fn send(w: &mut OwnedWriteHalf, msg: &Value) -> Result<()> {
     Ok(w.write_all(format!("{msg}\n").as_bytes()).await?)
+}
+
+/// `send` to a client that may not be reading. Once an update closes the daemon, the socket takes
+/// what doesn't fit, and the client still finds it there when the daemon is gone.
+pub(super) async fn tell(daemon: &Shared, w: &mut OwnedWriteHalf, msg: &Value) -> Result<()> {
+    const SOL_SOCKET: i32 = if cfg!(target_os = "macos") { 0xffff } else { 1 };
+    const SO_SNDBUF: i32 = if cfg!(target_os = "macos") { 0x1001 } else { 7 };
+    let line = format!("{msg}\n");
+    let mut rest = line.as_bytes();
+    tokio::select! {
+        biased;
+        sent = w.write_all_buf(&mut rest) => return Ok(sent?),
+        () = closed(daemon) => {}
+    }
+    // ponytail: Linux gives about 416 KB of it by default, so a longer rest still gets cut there;
+    // hand it over to the new build if lines grow that long.
+    let room: i32 = 4 * 1024 * 1024;
+    let mut stream = StdStream::from(w.as_ref().as_fd().try_clone_to_owned()?);
+    // SAFETY: `stream` is an open socket for the call, which only reads `room`'s 4 bytes.
+    unsafe {
+        _ = setsockopt(stream.as_raw_fd(), SOL_SOCKET, SO_SNDBUF, &raw const room, 4);
+    }
+    // Not through `w`: macOS (27.0) doesn't report the new room to tokio, which would wait for the
+    // client to read.
+    match stream.write(rest) {
+        Ok(sent) => rest = rest.get(sent..).unwrap_or_default(),
+        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+        Err(err) => return Err(err.into()),
+    }
+    Ok(w.write_all_buf(&mut rest).await?)
 }
 
 pub(super) async fn subscribe(daemon: &Shared, w: &mut OwnedWriteHalf) -> Result<Value> {
     let mut rx = daemon.tx.subscribe();
     let mut cut = pin!(closed(daemon));
-    send(w, &json!({"event": "status", "data": daemon.snapshot()})).await?;
+    tell(daemon, w, &json!({"event": "status", "data": daemon.snapshot()})).await?;
     loop {
         let next = tokio::select! {
-            next = rx.recv() => next,
+            biased;
             () = &mut cut => Err(broadcast::error::RecvError::Closed),
+            next = rx.recv() => next,
         };
         match next {
-            Ok(ev) => send(w, &ev).await?,
+            Ok(ev) => tell(daemon, w, &ev).await?,
             // `lagged`: the skipped events may include log lines, so clients reload what they show.
             Err(broadcast::error::RecvError::Lagged(_)) => {
-                send(w, &json!({"event": "status", "data": daemon.snapshot(), "lagged": true}))
-                    .await?;
+                let status = json!({"event": "status", "data": daemon.snapshot(), "lagged": true});
+                tell(daemon, w, &status).await?;
             }
             Err(broadcast::error::RecvError::Closed) => bail!("daemon shutting down"),
         }
@@ -237,7 +276,7 @@ pub(super) async fn conn(daemon: Shared, stream: UnixStream, end: mpsc::Sender<O
                 working(&daemon, method, params, left(&mut lines), work).await
             }
         };
-        if send(&mut w, &answer(&daemon, id, res)).await.is_err() {
+        if tell(&daemon, &mut w, &answer(&daemon, id, res)).await.is_err() {
             return;
         }
         if method == "daemon.stop" {

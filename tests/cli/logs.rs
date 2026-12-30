@@ -214,6 +214,36 @@ fn a_python_child_output_arrives_before_it_ends() {
 }
 
 #[test]
+fn follow_since_a_position_past_the_end_waits_for_the_log_to_reach_it() {
+    let daemon = Daemon::new("follow-past-end");
+    let count = "i=0; while :; do i=$((i+1)); echo $i; sleep 0.02; done";
+    let (ok, started) =
+        daemon.collie("t:p1", &["exec", "--name", "count", "--", "sh", "-c", count]);
+    assert!(ok, "{started}");
+    until("it counts", || lines(&daemon, "count").len() > 5);
+    let (marked, mark) = daemon.collie("t:p1", &["logs", "--mark", "count"]);
+    assert!(marked, "{mark}");
+    let (id, end) = mark["cursor"].as_str().unwrap().split_once('@').unwrap();
+    let past = format!("{id}@{}", end.parse::<u64>().unwrap() + 10_000);
+    let mut follow = daemon
+        .cmd("t:p1", &["logs", "--follow", "--since", &past])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = mpsc::channel();
+    let out = follow.stdout.take().unwrap();
+    drop(thread::spawn(move || tx.send(BufReader::new(out).lines().next())));
+    let shown = rx.recv_timeout(Duration::from_secs(20));
+    drop(follow.kill());
+    drop(follow.wait());
+    drop(daemon);
+    let first = shown.expect("the log reaches the position").unwrap().unwrap();
+    let record: Value = serde_json::from_str(&first).unwrap();
+    let number: u32 = record["line"].as_str().unwrap().parse().unwrap();
+    assert!(number > 20, "the log isn't replayed from its start: {first}");
+}
+
+#[test]
 fn follow_moves_on_to_the_restarted_process() {
     let daemon = Daemon::new("follow");
     let (ok, first) = daemon.collie("t:p1", &["run", "dev"]);
