@@ -1,7 +1,9 @@
 use super::fmt::text;
+use super::sidebar::{about, remote_slots};
 use super::state::inside;
-use super::{App, Focus, Item, Recent, RunRow, SECTIONS};
+use super::{Act, App, Focus, Item, Recent, RunRow, SECTIONS};
 use crate::daemon::At as _;
+use ratatui_core::text::Span;
 use serde_json::Value;
 use std::cmp::Reverse;
 use std::collections::HashSet;
@@ -29,7 +31,8 @@ fn section(root: &Path, it: &Item, current: Option<&Value>) -> &'static str {
 impl App {
     /// Every live process (`ended_at` null: an ended `collie exec` command stays in `status`),
     /// commands included, from anywhere, grouped by `SECTIONS`, under headers unless all are
-    /// yours; then "recent": the ended `runs` of this repository, from any of its worktrees.
+    /// yours, each with what it holds; then what no run holds; then "recent": the ended `runs` of
+    /// this repository, from any of its worktrees.
     pub(super) fn rebuild_running(&mut self) {
         let live = self
             .status
@@ -54,10 +57,21 @@ impl App {
         let mut last = "";
         for (section, proc) in running {
             if headed && section != last {
+                if !rows.is_empty() {
+                    rows.push(RunRow::Gap);
+                }
                 rows.push(RunRow::Section(section));
             }
             last = section;
-            rows.push(RunRow::Run(section, proc));
+            rows.extend(self.run_rows(section, proc));
+        }
+        let held = self.held_rows();
+        if !held.is_empty() {
+            if !rows.is_empty() {
+                rows.push(RunRow::Gap);
+            }
+            rows.push(RunRow::HeldAlone);
+            rows.extend(held);
         }
         let recent: Vec<&Value> = self
             .runs
@@ -86,6 +100,9 @@ impl App {
             Recent::Folded => Recent::Folded,
             Recent::Open(count) => Recent::Open(count.max(kept)),
         };
+        if !rows.is_empty() && !recent.is_empty() {
+            rows.push(RunRow::Gap);
+        }
         match (state, recent.first()) {
             (_, None) => {}
             (Recent::Folded, Some(newest)) => {
@@ -103,11 +120,111 @@ impl App {
         }
         (self.recent, self.running) = (state, rows);
         if self.focus == Focus::Running
-            && !self.has_run_rows()
+            && !self.can_select()
             && self.status.at("processes").is_array()
         {
             self.focus_on(Focus::Logs);
         }
+    }
+
+    /// A live run's row, and under it what the run is about and what it holds: a build slot, then
+    /// its dibs, by the run's own list of lease ids.
+    fn run_rows(&self, section: &'static str, proc: Value) -> Vec<RunRow> {
+        let id = text(proc.at("id")).to_owned();
+        let about = about(section, &proc, true);
+        let builds = self.status.at("builds");
+        let slot = builds
+            .at("running")
+            .as_array()
+            .and_then(|running| running.iter().position(|held| held.as_str() == Some(&id)))
+            .map(|at| format!("build slot {} of {}", at.saturating_add(1), builds.at("cap")));
+        let dibs: Vec<RunRow> = proc
+            .at("leases")
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|held| self.lease(held.as_u64()?))
+            .map(|lease| RunRow::Dib(Some(id.clone()), lease.clone()))
+            .collect();
+        let mut rows = vec![RunRow::Run(section, proc)];
+        if !about.is_empty() {
+            rows.push(RunRow::About(about));
+        }
+        rows.extend(slot.map(|label| RunRow::Slot(id, label)));
+        rows.extend(dibs);
+        rows
+    }
+
+    /// What belongs to no live run: leases, waiters, and the remote Mac's slots.
+    fn held_rows(&self) -> Vec<RunRow> {
+        let held: HashSet<u64> = self
+            .status
+            .at("processes")
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|proc| proc["ended_at"].is_null())
+            .filter_map(|proc| proc["leases"].as_array())
+            .flatten()
+            .filter_map(Value::as_u64)
+            .collect();
+        let leases = self.status.at("leases").as_array().into_iter().flatten();
+        let queue = self.status.at("queue").as_array().into_iter().flatten();
+        leases
+            .filter(|lease| lease["id"].as_u64().is_some_and(|id| !held.contains(&id)))
+            .map(|lease| RunRow::Dib(None, lease.clone()))
+            .chain(queue.filter(|waiter| waiter["process"].is_null()).map(|waiter| {
+                let whose = waiter["agent"].as_str().unwrap_or_else(|| text(&waiter["holder"]));
+                let want =
+                    match (waiter["device"].at("name").as_str(), waiter["preferred"].as_u64()) {
+                        _ if waiter["resource"] == "build" => {
+                            let of = waiter["name"].as_str().map(|name| format!(" ({name})"));
+                            format!("a build slot{}", of.unwrap_or_default())
+                        }
+                        (Some(name), _) => name.to_owned(),
+                        (None, Some(port)) => format!("port {port}"),
+                        (None, None) => "any port".into(),
+                    };
+                RunRow::Alone(format!("\u{2026} {whose} waits for {want}"))
+            }))
+            .chain(
+                remote_slots(self.status.at("builds").at("remote"))
+                    .map(|slots| RunRow::Alone(format!("\u{21c4} {slots}"))),
+            )
+            .collect()
+    }
+
+    pub(super) fn lease(&self, id: u64) -> Option<&Value> {
+        self.status
+            .at("leases")
+            .as_array()?
+            .iter()
+            .find(|lease| lease["id"].as_u64() == Some(id))
+    }
+
+    pub(super) fn dib_keys(&self, id: u64, lease: &Value) -> [(Span<'static>, Act); 2] {
+        let release = format!("x release{}", self.release_also(lease, "stops", "deletes"));
+        [
+            (release.into(), Act::Release(id)),
+            ("n renew 2h".into(), Act::Renew(id)),
+        ]
+    }
+
+    pub(super) fn release_also(&self, lease: &Value, stops: &str, deletes: &str) -> String {
+        let holds = |proc: &&Value| {
+            proc["ended_at"].is_null()
+                && proc["leases"].as_array().is_some_and(|held| held.contains(&lease["id"]))
+        };
+        let run = self.status.at("processes").as_array().into_iter().flatten().find(holds);
+        let stopped = run.map(|proc| format!(", {stops} {}", text(&proc["target"])));
+        let gone = if lease["service"].is_object() {
+            format!(", {deletes} the database")
+        } else if lease["simulator"].is_object() {
+            format!(", {deletes} the simulator")
+        } else {
+            String::new()
+        };
+        format!("{}{gone}", stopped.unwrap_or_default())
     }
 
     /// Every ended run, this session's (still in `status`) or recorded (`history`), from anywhere;
@@ -291,7 +408,13 @@ mod tests {
                 .iter()
                 .map(|row| match row {
                     RunRow::Section(name) => format!("# {name}"),
+                    RunRow::Gap => String::new(),
                     RunRow::Run(section, run) => format!("{section} {}", text(&run["id"])),
+                    RunRow::About(about) => format!("  {about}"),
+                    RunRow::Slot(run, slot) => format!("  {run} holds {slot}"),
+                    RunRow::Dib(run, lease) => format!("  {run:?} holds dib {}", lease["id"]),
+                    RunRow::HeldAlone => "# held without a run".into(),
+                    RunRow::Alone(line) => format!("  {line}"),
                     RunRow::Folded(run, label) => format!("folded {} {label}", text(&run["id"])),
                     RunRow::Unfolded { older } => format!("unfolded, older: {older}"),
                     RunRow::RecentRun(run, label) => format!("{} {label}", text(&run["id"])),
@@ -301,11 +424,18 @@ mod tests {
         let live = [
             "# yours",
             "yours 1",
+            "  w1:p1",
             "yours 4",
+            "  w1:p1",
+            "",
             "# agents",
             "agents 3",
+            "  claude:s1",
+            "",
             "# other projects",
             "other projects 2",
+            "  other \u{b7} w1:p1",
+            "",
         ];
         let open = ["unfolded, older: true", "0 api", "8 web fix", "6 check"];
         assert_eq!(rows(&app), [&live[..], &open].concat(), "each id once, the last to end first");
@@ -330,5 +460,57 @@ mod tests {
         drop(app.history.pop());
         app.rebuild_items();
         assert_eq!(app.run, None);
+    }
+
+    #[test]
+    fn a_run_holds_the_leases_it_lists_and_its_slot_and_the_rest_is_held_without_a_run() {
+        let mut app = App::new(mpsc::channel().0, "/w/repo".into());
+        let port = |id: u64| json!({"id": id, "resource": "port", "port": 3000_i32, "holder": "a"});
+        let proc = |id: &str, ended: Option<u64>, leases: &[u64]| {
+            json!({"id": id, "dir": "/w/repo", "holder": crate::holder(), "ended_at": ended,
+                "leases": leases})
+        };
+        app.status = json!({
+            "processes": [proc("p1", None, &[2, 3, 99]), proc("p2", Some(5), &[4])],
+            "leases": [port(1), port(2), port(3), port(4)],
+            "queue": [
+                {"holder": "b", "resource": "build", "process": "p9"},
+                {"holder": "b", "resource": "build", "name": "ci"},
+                {"holder": "b", "agent": "claude", "resource": "port", "preferred": 3000_i32}
+            ],
+            "builds": {"cap": 2_i32, "running": ["dibs:1", "p1"]}
+        });
+        app.rebuild_running();
+        let held: Vec<String> = app
+            .running
+            .iter()
+            .filter_map(|row| match row {
+                RunRow::Slot(run, slot) => Some(format!("{run}: {slot}")),
+                RunRow::Dib(run, lease) => {
+                    Some(format!("{}: {}", run.as_deref().unwrap_or("nobody"), lease["id"]))
+                }
+                RunRow::Alone(line) => Some(line.clone()),
+                RunRow::Section(_)
+                | RunRow::Gap
+                | RunRow::Run(..)
+                | RunRow::About(_)
+                | RunRow::HeldAlone
+                | RunRow::Folded(..)
+                | RunRow::Unfolded { .. }
+                | RunRow::RecentRun(..) => None,
+            })
+            .collect();
+        assert_eq!(
+            held,
+            [
+                "p1: build slot 2 of 2",
+                "p1: 2",
+                "p1: 3",
+                "nobody: 1",
+                "nobody: 4",
+                "\u{2026} b waits for a build slot (ci)",
+                "\u{2026} claude waits for port 3000",
+            ]
+        );
     }
 }

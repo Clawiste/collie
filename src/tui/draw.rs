@@ -1,6 +1,8 @@
 use super::fmt::{SEP, ago, level_style, text};
 use super::sidebar::{badge, queue_note, quiet_text};
-use super::{Act, App, ContainerTab, Focus, Input, Item, MSG_FOR, NARROW, Prompt, TestRow, WIDE};
+use super::{
+    Act, App, ContainerTab, Focus, Input, Item, MSG_FOR, NARROW, Prompt, RunSel, TestRow, WIDE,
+};
 use crate::daemon::{At as _, now_ms, who};
 use crate::eco::{Level, Source};
 use ratatui_core::layout::{Constraint, Layout, Rect};
@@ -10,6 +12,10 @@ use ratatui_core::text::Span;
 use serde_json::Value;
 use std::sync::PoisonError;
 use std::time::Instant;
+
+/// The container's rows that the running list below it leaves: its border, two rows of chips and a
+/// log line.
+const CONTENT_ROWS: u16 = 5;
 
 impl App {
     /// Lays `spans` out left to right in `area`; spans with an action become click targets.
@@ -45,54 +51,38 @@ impl App {
         let narrow = area.width < NARROW;
         let [main, bottom] =
             Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
-        let running_rows = match self.running.len() {
-            0 => 0,
-            rows => u16::try_from(rows.saturating_add(2)).unwrap_or(u16::MAX),
-        };
-        let (running_area, tabs_area, right) = if !self.sidebar {
-            (Rect::default(), Rect::default(), main)
-        } else if area.width >= WIDE {
-            let [left, right] =
-                Layout::horizontal([Constraint::Length(36), Constraint::Min(1)]).areas(main);
-            let [tabs, running] = Layout::vertical([
-                Constraint::Min(1),
-                Constraint::Length(running_rows.min(left.height.saturating_mul(2).div_euclid(5))),
-            ])
-            .areas(left);
-            (running, tabs, right)
+        let header_rows: u16 = if self.sim_choice().is_some() { 3 } else { 2 };
+        let spare = main.height.saturating_sub(header_rows.saturating_add(CONTENT_ROWS));
+        self.list_room = if area.width >= WIDE {
+            main.height
         } else {
-            let tab_rows = u16::try_from(match self.tab {
-                Focus::Dibs => self
-                    .leases()
-                    .saturating_add(self.status.at("queue").as_array().map_or(0, Vec::len)),
-                Focus::Running | Focus::Logs => 1,
-            })
-            .unwrap_or(u16::MAX);
-            let band = running_rows
-                .max(tab_rows.saturating_add(2))
-                .max(5)
-                .min(main.height.saturating_mul(2).div_euclid(5));
-            let [top, right] =
-                Layout::vertical([Constraint::Length(band), Constraint::Min(1)]).areas(main);
-            let [tabs, running] = match running_rows {
-                0 => [top, Rect::default()],
-                _ => Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)])
-                    .areas(top),
-            };
-            (running, tabs, right)
+            spare.min(main.height.div_euclid(2))
         };
-        let header_rows = if self.sim_choice().is_some() { 3 } else { 2 };
+        if self.list_room < 3 {
+            self.run_sel = RunSel::Shown;
+        }
+        let [running_area, right] = if area.width >= WIDE {
+            let left = if self.sidebar { 36 } else { 0 };
+            Layout::horizontal([Constraint::Length(left), Constraint::Min(1)]).areas(main)
+        } else {
+            let rows = if self.sidebar && !self.running.is_empty() {
+                let rows = self.visible(false).len().saturating_add(2);
+                u16::try_from(rows).unwrap_or(u16::MAX).min(self.list_room)
+            } else {
+                1
+            };
+            let list = if rows < 3 { spare.min(1) } else { rows };
+            let [right, below] =
+                Layout::vertical([Constraint::Min(1), Constraint::Length(list)]).areas(main);
+            [below, right]
+        };
         let [header, logs_area] =
             Layout::vertical([Constraint::Length(header_rows), Constraint::Min(1)]).areas(right);
         self.logs_area = logs_area;
 
         self.running_area = running_area;
-        self.tabs_area = tabs_area;
         if !running_area.is_empty() {
             self.draw_running(frame, running_area);
-        }
-        if !tabs_area.is_empty() {
-            self.draw_tabs(frame, tabs_area);
         }
         self.draw_header(frame, header, narrow);
         self.draw_container(frame, logs_area, narrow);
@@ -104,20 +94,6 @@ impl App {
 
     fn draw_header(&mut self, frame: &mut Frame<'_>, area: Rect, narrow: bool) {
         let mut first: Vec<(Span<'static>, Option<Act>)> = vec![];
-        if !self.sidebar {
-            first.push((" \u{2630} ".reversed(), Some(Act::Sidebar)));
-            first.push((" ".into(), None));
-            let n = self.live_runs();
-            first.push((
-                if n > 0 {
-                    format!(" \u{27f3} {n} running ").reversed()
-                } else {
-                    "nothing running".dim()
-                },
-                Some(Act::Sidebar),
-            ));
-            first.push(("  ".into(), None));
-        }
         let Some(it) = self.current() else {
             first.push((self.no_targets.clone().dim(), Some(Act::Targets)));
             first.push((" \u{25be}".blue(), Some(Act::Targets)));
@@ -139,9 +115,12 @@ impl App {
                 if let Some(quiet) = quiet_text(proc, now_ms()) {
                     info.push(format!(" {quiet}").yellow());
                 }
-                info.push(
-                    format!("  {}", who(text(proc.at("holder")), proc.at("agent").as_str())).into(),
-                );
+                let holder = text(proc.at("holder"));
+                info.push(if holder == crate::holder() {
+                    "  you".into()
+                } else {
+                    format!("  {}", who(holder, proc.at("agent").as_str())).into()
+                });
                 let since = proc.at("since").as_u64().unwrap_or_default();
                 info.push(proc.at("ended_at").as_u64().map_or_else(
                     || format!("  up {}", ago(now_ms().saturating_sub(since))).dim(),
@@ -471,14 +450,6 @@ impl App {
                 (" ".into(), None),
                 (key("n cancel"), Some(Act::Cancel)),
             ],
-            Some(Prompt::Lease(id)) => vec![
-                (format!("dibs {id}: ").into(), None),
-                (key("x release"), Some(Act::Release(*id))),
-                (" ".into(), None),
-                (key("n renew 2h"), Some(Act::Renew(*id))),
-                (" ".into(), None),
-                (key("esc cancel"), Some(Act::Cancel)),
-            ],
             None => {
                 let msg = (!self.msg.is_empty())
                     .then(|| (format!("{}  \u{2502}  ", self.msg).into(), None));
@@ -493,10 +464,29 @@ impl App {
                     self.held_runs().map(|runs| (format!("{runs}  \u{2502}  ").yellow(), None));
                 let notes: Vec<(Span<'static>, Option<Act>)> =
                     gone.into_iter().chain(stale).chain(held).chain(msg).collect();
-                let taken: usize = notes.iter().map(|(note, _)| note.width()).sum();
-                let used = taken.saturating_add(keys.width());
-                let hint = self.hint(usize::from(area.width).saturating_sub(used));
-                notes.into_iter().chain([(hint.dim(), None)]).collect()
+                let dib = match (self.focus, self.run_sel) {
+                    (Focus::Running, RunSel::Dib(id)) if self.input.is_none() => {
+                        self.lease(id).map(|lease| self.dib_keys(id, lease))
+                    }
+                    _ => None,
+                };
+                if let Some([(release, x_act), (renew, n_act)]) = dib {
+                    let gap = if notes.is_empty() { "  " } else { "  \u{2502}  " };
+                    let first = [(release.dim(), Some(x_act)), (gap.into(), None)];
+                    let next = if self.running.iter().any(|row| row.run().is_some()) {
+                        "  4 next dib  \u{2191}/\u{2193} select"
+                    } else {
+                        "  4 next dib"
+                    };
+                    let rest = [(renew.dim(), Some(n_act)), (next.dim(), None)];
+                    first.into_iter().chain(notes).chain(rest).collect()
+                } else {
+                    let taken: usize = notes.iter().map(|(note, _)| note.width()).sum();
+                    let used = taken.saturating_add(keys.width());
+                    let room = usize::from(area.width).saturating_sub(used);
+                    let hint = (self.hint(room).dim(), None);
+                    notes.into_iter().chain([hint]).collect()
+                }
             }
         };
         let mut line = area;
@@ -574,25 +564,28 @@ impl App {
                 }
             }
             _ if self.focus == Focus::Logs => {
-                let back = if self.sidebar { "esc back" } else { "z sidebar" };
-                let stop = if ended { "" } else { "s stop  " };
-                format!("\u{2191}/\u{2193} line  enter expand  {run}{stop}{back}")
-            }
-            _ if self.focus == Focus::Dibs => {
-                "\u{2191}/\u{2193} select  enter release/renew  tab next".into()
-            }
-            _ if ended => {
-                format!("\u{2191}/\u{2193} run  \u{2190}/\u{2192} section  {run}tab next")
+                let back = match (self.sidebar, self.can_select()) {
+                    (false, _) => "  z running",
+                    (true, true) => "  esc back",
+                    (true, false) => "",
+                };
+                let stop = if ended { "" } else { "s stop" };
+                let keys = format!("\u{2191}/\u{2193} line  enter expand  {run}{stop}");
+                format!("{}{back}", keys.trim_end())
             }
             _ => {
-                let sim = match self.sim_choice() {
-                    Some((_, choice)) if choice.at("physical").is_object() => {
-                        "i destination  tab next"
-                    }
-                    Some(_) => "d device  i runtime",
-                    None => "1 target  tab next",
+                let change = match self.sim_choice() {
+                    _ if ended => "",
+                    Some((_, choice)) if choice.at("physical").is_object() => "i device  ",
+                    Some(_) => "d device  ",
+                    None => "1 target  ",
                 };
-                format!("\u{2191}/\u{2193} select  {run}s stop  {sim}")
+                let moves = if self.running.iter().any(|row| row.run().is_some()) {
+                    "\u{2191}/\u{2193} run  \u{2190}/\u{2192} section  "
+                } else {
+                    ""
+                };
+                format!("{moves}{run}{change}tab next")
             }
         }
     }
@@ -646,6 +639,7 @@ pub(crate) fn progress_text(pr: &Value, narrow: bool) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::Recent;
     use ratatui_core::backend::TestBackend;
     use ratatui_core::terminal::Terminal;
     use std::mem;
@@ -716,9 +710,26 @@ mod tests {
             _ = term.draw(|frame| pane.draw_header(frame, frame.area(), false)).unwrap();
             (0..100).map(|x| term.backend().buffer()[(x, 0)].symbol()).collect::<String>()
         };
-        assert!(header(&mut app).contains("Project.swift found"), "with the sidebar");
-        app.sidebar = false;
-        assert!(header(&mut app).contains("Project.swift found"), "the sidebar is hidden");
+        assert!(header(&mut app).contains("Project.swift found"));
+    }
+
+    #[test]
+    fn the_header_says_you_for_a_run_of_this_pane() {
+        let mut app = App::new(mpsc::channel().0, "/w".into());
+        app.run = Some("1".into());
+        let mut term = Terminal::new(TestBackend::new(100, 2)).unwrap();
+        for (holder, shows) in [
+            (crate::holder(), "  you  up "),
+            ("probe".into(), "  probe  up "),
+        ] {
+            app.status = serde_json::json!({"processes": [{
+                "id": "1", "target": "app", "dir": "/w", "state": "running", "holder": holder,
+                "since": now_ms()
+            }]});
+            _ = term.draw(|frame| app.draw_header(frame, frame.area(), false)).unwrap();
+            let line: String = (0..100).map(|x| term.backend().buffer()[(x, 0)].symbol()).collect();
+            assert!(line.contains(shows), "{line}");
+        }
     }
 
     #[test]
@@ -740,13 +751,14 @@ mod tests {
     #[test]
     fn the_hint_line_shows_at_most_five_keys() {
         let mut app = App::new(mpsc::channel().0, "/w".into());
-        for focus in [Focus::Running, Focus::Dibs, Focus::Logs] {
+        for focus in [Focus::Running, Focus::Logs] {
             app.focus = focus;
             let hint = app.hint(112);
             assert!(hint.split("  ").count() <= 5, "{hint}");
         }
         let run = serde_json::json!({"id": "e1", "target": "api", "dir": "/w", "ended_at": 1_i32});
-        app.runs = vec![run];
+        (app.history, app.recent) = (vec![run], Recent::Open(1));
+        app.rebuild_items();
         (app.run, app.focus) = (Some("e1".into()), Focus::Running);
         let ended = app.hint(112);
         assert!(ended.split("  ").count() <= 5 && ended.contains("  \u{2190}/\u{2192} section  "));

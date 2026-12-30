@@ -1,6 +1,9 @@
+use super::recent_tests::{click, drawn, shows};
 use super::screens::{HEIGHT, check, empty, run, shop, shop_with, status, with, with_logs};
-use super::{Focus, Prompt, Recent};
-use serde_json::json;
+use super::{Act, App, Focus, RECENT_STEP, Recent, RunSel};
+use crate::daemon::At as _;
+use ratatui_crossterm::crossterm::event::KeyCode;
+use serde_json::{Value, json};
 
 #[test]
 fn a_hidden_sidebar() {
@@ -49,13 +52,217 @@ fn the_recent_runs() {
 }
 
 #[test]
-fn the_dibs_tab() {
+fn a_selected_dib() {
     let mut app = shop("api1");
-    (app.tab, app.focus, app.dibs_sel) = (Focus::Dibs, Focus::Dibs, 1);
-    check("dibs", &mut app, HEIGHT);
-    app.prompt = Some(Prompt::Lease(8));
-    check("dibs_prompt", &mut app, HEIGHT);
-    let mut idle = empty();
-    (idle.tab, idle.focus) = (Focus::Dibs, Focus::Dibs);
-    check("dibs_none", &mut idle, HEIGHT);
+    app.focus = Focus::Running;
+    for (name, id) in [("own", 7), ("other_run", 8), ("alone", 9)] {
+        app.run_sel = RunSel::Dib(id);
+        check(&format!("dib_{name}"), &mut app, HEIGHT);
+    }
+}
+
+#[test]
+fn nothing_running_held_or_ended() {
+    let mut app = empty();
+    app.fetching = true;
+    app.on_event(&json!({"event": "status", "data": {"processes": [], "leases": [], "queue": []}}));
+    check("running_none", &mut app, HEIGHT);
+}
+
+/// Without the lease `id`, as a `status` event says it.
+fn without_dib(app: &mut App, id: u64) {
+    let mut status = app.status.clone();
+    let leases = status.at_mut("leases").as_array_mut().unwrap();
+    leases.retain(|lease| lease["id"] != id);
+    app.fetching = true;
+    app.on_event(&json!({"event": "status", "data": status}));
+}
+
+#[test]
+fn four_goes_through_every_dib_and_keeps_what_s_stops() {
+    let mut app = shop("api1");
+    app.sidebar = false;
+    let on_show = |pane: &App| (pane.run.clone(), pane.proc_id.clone(), pane.current());
+    let before = on_show(&app);
+    for id in [11, 7, 8, 12, 9, 10, 11] {
+        _ = app.key(KeyCode::Char('4'));
+        assert_eq!(app.run_sel, RunSel::Dib(id), "the next dib, from the top after the last");
+        assert!(app.sidebar && app.focus == Focus::Running, "the list shows and has the keys");
+        assert!(on_show(&app) == before, "dib {id} keeps the run on show");
+        assert_eq!(app.msg, "", "the pane asked the daemon for nothing");
+    }
+
+    let mut ended = shop("web0");
+    _ = ended.key(KeyCode::Char('4'));
+    _ = ended.key(KeyCode::Char('s'));
+    assert_eq!(ended.msg, "this run of web has ended", "s is about the header's run");
+}
+
+#[test]
+fn a_dib_that_vanished_is_neither_released_nor_renewed_and_no_other_is_selected() {
+    for key in ['x', 'n'] {
+        let mut app = shop("api1");
+        app.act(Act::Lease(8));
+        without_dib(&mut app, 8);
+        assert_eq!(app.run_sel, RunSel::Dib(8), "the selection doesn't slide to another dib");
+        _ = app.key(KeyCode::Char(key));
+        assert_eq!(app.msg, "that dib is already gone", "{key}");
+        assert_eq!(app.run_sel, RunSel::Shown, "{key}: the selection is dropped");
+        app.msg.clear();
+        _ = app.key(KeyCode::Char('x'));
+        assert_eq!(app.msg, "", "x without a selected dib does nothing");
+    }
+}
+
+#[test]
+fn a_selected_dib_stays_selected_when_the_rows_above_it_go() {
+    let mut app = shop("api1");
+    app.act(Act::Lease(9));
+    without_dib(&mut app, 11);
+    without_dib(&mut app, 8);
+    let selected = app.sel_row().and_then(|row| app.running[row].dib());
+    assert_eq!(selected, Some(9), "the row follows the dib");
+}
+
+#[test]
+fn the_bottom_line_says_what_x_stops_and_deletes_before_it_is_pressed() {
+    for (id, keys) in [
+        (7, "x release, stops api, deletes the database"),
+        (8, "x release, stops ShopApp, deletes the simulator"),
+        (9, "x release  n renew 2h"),
+        (10, "x release  n renew 2h"),
+        (12, "x release, stops web  n renew 2h"),
+    ] {
+        for size in [(120, HEIGHT), (60, HEIGHT)] {
+            let mut app = shop("api1");
+            app.act(Act::Lease(id));
+            let rows = drawn(&mut app, size);
+            assert!(rows.last().unwrap().contains(keys), "{size:?}, dib {id}: {rows:#?}");
+        }
+    }
+}
+
+#[test]
+fn what_a_release_did_names_a_live_run_only() {
+    let mut app = shop("api1");
+    let said = |pane: &App| pane.release_also(pane.lease(8).unwrap(), "stopped", "deleted");
+    assert_eq!(said(&app), ", stopped ShopApp, deleted the simulator");
+    for proc in app.status.at_mut("processes").as_array_mut().unwrap() {
+        *proc.at_mut("ended_at") = json!(1_i32);
+    }
+    assert_eq!(said(&app), ", deleted the simulator", "an ended run isn't stopped again");
+}
+
+#[test]
+fn a_click_on_the_keys_of_a_selected_dib_presses_them() {
+    for keys in ["x release", "n renew"] {
+        for size in [(120, HEIGHT), (60, HEIGHT)] {
+            let mut app = shop("api1");
+            app.act(Act::Lease(12));
+            let rows = drawn(&mut app, size);
+            assert!(rows.last().unwrap().contains(keys), "the bottom line has it: {rows:#?}");
+            app.status = Value::Null;
+            for (at, line) in rows.iter().enumerate().filter(|(_, line)| line.contains(keys)) {
+                let mut only = vec![String::new(); at];
+                only.push(line.clone());
+                app.msg.clear();
+                click(&mut app, &only, keys);
+                assert_eq!(app.msg, "nothing done: the daemon is gone", "{size:?}: {line}");
+            }
+        }
+    }
+}
+
+#[test]
+fn what_x_stops_and_deletes_stands_before_a_notice() {
+    let mut app = shop("api1");
+    app.act(Act::Lease(8));
+    app.msg = "renewed iPhone 17 \u{b7} 26.1 for 2h".into();
+    let narrow = drawn(&mut app, (60, HEIGHT));
+    let release = "x release, stops ShopApp, deletes the simulator";
+    assert!(narrow.last().unwrap().starts_with(release), "{narrow:#?}");
+    let wide = drawn(&mut app, (120, HEIGHT));
+    let all = format!("{release}  \u{2502}  {}  \u{2502}  n renew 2h", app.msg);
+    assert!(wide.last().unwrap().starts_with(&all), "{wide:#?}");
+}
+
+#[test]
+fn the_bottom_line_offers_no_moves_when_no_run_is_listed() {
+    let mut app = shop_with("core1", &with(status(), &json!({"processes": []})));
+    app.act(Act::Lease(9));
+    let selected = drawn(&mut app, (120, HEIGHT));
+    assert!(selected.last().unwrap().contains("4 next dib"), "{selected:#?}");
+    _ = app.key(KeyCode::Esc);
+    let dropped = drawn(&mut app, (120, HEIGHT));
+    assert!(dropped.last().unwrap().contains("tab next"), "{dropped:#?}");
+    for rows in [selected, dropped] {
+        let line = rows.last().unwrap();
+        assert!(!line.contains('\u{2191}') && !line.contains('\u{2190}'), "{line}");
+    }
+}
+
+#[test]
+fn a_dib_is_not_kept_selected_or_called_gone_when_the_daemon_goes() {
+    for key in ['x', 'n'] {
+        let mut app = shop("api1");
+        app.act(Act::Lease(8));
+        app.on_event(&json!({"event": "gone"}));
+        assert_eq!(app.run_sel, RunSel::Shown, "the selection is dropped");
+        _ = app.key(KeyCode::Char('4'));
+        _ = app.key(KeyCode::Char(key));
+        assert_eq!(app.msg, "nothing done: the daemon is gone", "{key}");
+    }
+}
+
+#[test]
+fn a_pane_with_one_line_of_the_list_selects_no_dib_and_keeps_the_setting() {
+    let mut app = shop("web0");
+    app.act(Act::Lease(8));
+    let rows = drawn(&mut app, (60, 10));
+    assert!(shows(&rows, "\u{25b8} running"), "one line of the list: {rows:#?}");
+    assert_eq!(app.run_sel, RunSel::Shown, "a dib out of sight isn't selected");
+    for key in ['4', 'z'] {
+        app.msg.clear();
+        _ = app.key(KeyCode::Char(key));
+        assert_eq!(app.msg, "the pane is too short for the running list", "{key}");
+        assert_eq!(app.run_sel, RunSel::Shown, "{key} selects nothing");
+        assert!(app.sidebar, "{key} keeps the setting");
+    }
+    _ = app.key(KeyCode::Char('s'));
+    assert_eq!(app.msg, "this run of web has ended", "s is about the header's run");
+}
+
+#[test]
+fn a_pane_with_one_line_of_the_list_leaves_recent_as_it_is() {
+    for kept in [Recent::Folded, Recent::Open(RECENT_STEP)] {
+        let mut app = shop("web0");
+        app.recent = kept;
+        app.focus = Focus::Logs;
+        drop(drawn(&mut app, (60, 10)));
+        _ = app.key(KeyCode::Char('3'));
+        assert_eq!(app.msg, "the pane is too short for the running list");
+        assert!(app.recent == kept, "what tui.json remembers stays");
+        assert!(app.focus == Focus::Logs, "the focus stays");
+    }
+}
+
+#[test]
+fn a_very_short_pane_leaves_the_list_out() {
+    let mut app = shop("api1");
+    let rows = drawn(&mut app, (60, 8));
+    assert!(!shows(&rows, "\u{25b8} running"), "the rows are the content's: {rows:#?}");
+}
+
+#[test]
+fn moving_and_esc_leave_the_dibs_out() {
+    let mut app = shop("api1");
+    app.act(Act::Lease(8));
+    _ = app.key(KeyCode::Esc);
+    assert_eq!(app.run_sel, RunSel::Shown, "esc goes back to the run on show");
+    app.act(Act::Lease(8));
+    app.report_data = Some(("web1".into(), json!({}).into()));
+    app.proc_id = Some("web1".into());
+    _ = app.key(KeyCode::Down);
+    assert_eq!(app.run.as_deref(), Some("web1"), "down from a dib: the next run");
+    assert_eq!(app.run_sel, RunSel::Shown, "which is selected instead of the dib");
 }

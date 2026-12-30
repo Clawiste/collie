@@ -1,6 +1,6 @@
 use super::fmt::{SEP, text};
 use super::sidebar::no_targets;
-use super::{App, ContainerTab, Focus, Input, Item, RunRow, VIEW_CAP};
+use super::{App, ContainerTab, Focus, Input, Item, RunRow, RunSel, VIEW_CAP};
 use crate::daemon::At as _;
 use crate::daemon::Coded;
 use crate::daemon::pick;
@@ -246,7 +246,7 @@ impl App {
     /// Picks process `id` and, given a `cursor`, loads its log from there, that record on top: the
     /// view holds only the last records. Err when the log is gone (pruned).
     pub(super) fn show_record(&mut self, id: String, cursor: Option<&str>) -> Result<()> {
-        self.recent_from = None;
+        (self.recent_from, self.run_sel) = (None, RunSel::Shown);
         if self.proc_id.as_ref() != Some(&id) {
             self.run = Some(id);
             self.sync();
@@ -452,7 +452,7 @@ impl App {
                 }
                 self.sync();
             }
-            Some("gone") => self.status = Value::Null,
+            Some("gone") => (self.status, self.run_sel) = (Value::Null, RunSel::Shown),
             Some("ran") => self.on_ran(frame),
             Some("problems") => {
                 self.fetching = false;

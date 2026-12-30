@@ -122,7 +122,8 @@ or `ADMIN` for them. When it says anything else, or you can't tell, follow
 - `key` in `tui/input.rs` routes a key to an open overlay first (list, metadata, help, text input,
   prompt), then to the global keys, then down the focused block's chain from `key_focused`. A new
   block or tab joins that routing: reachable by `tab`/`shift-tab`, and by number or letter like its
-  siblings (`3` for the recent runs, `4` for the dibs, `2`, `t` and `p` for the container's tabs).
+  siblings (`3` for the recent runs, `4` for the next dib, `2`, `t` and `p` for the container's
+  tabs).
 
 ### Ecosystems and devices
 

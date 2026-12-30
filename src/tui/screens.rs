@@ -67,16 +67,18 @@ pub(super) fn run(id: &str, name: &str, minutes: u64, took: u64, extra: &Value) 
 pub(super) fn status() -> Value {
     json!({
         "processes": [
-            proc("api1", "api", 12, &json!({"port": 3001_i32})),
+            proc("api1", "api", 12, &json!({"port": 3001_i32, "leases": [11_i32, 7_i32]})),
             proc("ios1", "ShopApp", 2, &json!({
                 "kind": "app", "holder": "t1:p2", "agent": "claude", "state": "building",
+                "leases": [8_i32],
                 "progress": {"done": 42_i32, "total": 130_i32, "unit": "files",
                     "targets": {"started": 3_i32, "total": 7_i32}},
                 "simulator": {"name": "collie-1", "device": "iPhone 17", "runtime": "iOS 26.1"}
             })),
             proc("lint1", "lint", 14, &json!({"kind": "exec", "output_at": ago(7)})),
             proc("web1", "web", 95, &json!({
-                "dir": "/w/shop-fix", "holder": "t2:p1", "agent": "codex", "port": 5173_i32
+                "dir": "/w/shop-fix", "holder": "t2:p1", "agent": "codex", "port": 5173_i32,
+                "leases": [12_i32]
             })),
             proc("site1", "site-tests", 1, &json!({
                 "dir": "/w/blog", "kind": "test", "holder": "claude:s1", "state": "queued",
@@ -91,14 +93,19 @@ pub(super) fn status() -> Value {
                 "simulator": {"name": "collie-1", "device": "iPhone 17", "runtime": "iOS 26.1"}},
             {"id": 9_i32, "resource": "port", "port": 3002_i32, "holder": "t2:p1",
                 "agent": "codex", "acquired_at": ago(61)},
-            {"id": 10_i32, "resource": "build", "name": "ShopApp", "holder": "t1:p2",
+            {"id": 10_i32, "resource": "build", "name": "release", "holder": "t1:p2",
                 "agent": "claude", "acquired_at": ago(2)},
+            {"id": 11_i32, "resource": "port", "port": 3001_i32, "holder": "t1:p1",
+                "agent": null, "acquired_at": ago(12)},
+            {"id": 12_i32, "resource": "port", "port": 5173_i32, "holder": "t2:p1",
+                "agent": "codex", "acquired_at": ago(95)},
         ],
         "queue": [
-            {"holder": "claude:s1", "agent": null, "resource": "build", "name": "site-tests"},
+            {"holder": "claude:s1", "agent": null, "resource": "build", "name": "site-tests",
+                "process": "site1"},
             {"holder": "t2:p1", "agent": "codex", "resource": "port", "preferred": 3001_i32},
         ],
-        "builds": {"cap": 2_i32, "running": ["ShopApp", "lint"], "short_of": "memory",
+        "builds": {"cap": 3_i32, "running": ["ios1", "lint1", "dibs:10"], "short_of": "memory",
             "remote": {"host": "macmini", "cap": 2_i32, "running": 1_i32, "queued": 0_i32}},
     })
 }

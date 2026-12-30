@@ -1,7 +1,8 @@
 use super::fmt::text;
+use super::sidebar::dib_label;
 use super::{
     Act, App, Col, ContainerTab, Expanded, Focus, Input, Item, OnFailure, Prompt, RECENT_STEP,
-    Recent, RunRow,
+    Recent, RunRow, RunSel, TOO_SHORT,
 };
 use crate::daemon::{At as _, Coded, who};
 use crate::eco::Level;
@@ -21,6 +22,7 @@ impl App {
                 (self.focus, self.run) = (Focus::Running, Some(id));
                 self.sync_picked();
             }
+            (Act::Recent | Act::Sidebar, _) if self.list_room < 3 => self.msg = TOO_SHORT.into(),
             (Act::Recent, _) => {
                 let listed = |row| matches!(row, &RunRow::Folded(..) | &RunRow::Unfolded { .. });
                 if !self.running.iter().any(listed) {
@@ -32,7 +34,7 @@ impl App {
                     Recent::Open(count) => Recent::Open(count),
                     Recent::Folded => Recent::Open(RECENT_STEP),
                 };
-                self.recent_from = None;
+                (self.recent_from, self.run_sel) = (None, RunSel::Shown);
                 if self.recent != Recent::Folded {
                     (self.sidebar, self.focus) = (true, Focus::Running);
                     self.recent_from = Some(0);
@@ -47,13 +49,8 @@ impl App {
                     self.recent_from = Some(count.saturating_add(1));
                     *count = count.saturating_add(RECENT_STEP);
                 }
+                self.run_sel = RunSel::Shown;
                 self.rebuild_running();
-            }
-            (Act::Tab(tab), _) => {
-                if !self.sidebar {
-                    self.act(Act::Sidebar);
-                }
-                (self.focus, self.tab) = (tab, tab);
             }
             (Act::Sidebar, _) => {
                 self.sidebar = !self.sidebar;
@@ -61,7 +58,7 @@ impl App {
                     self.focus_on(Focus::Logs);
                 }
                 if let Err(err) = self.save_ui() {
-                    self.msg = format!("couldn't save the sidebar choice: {err}");
+                    self.msg = format!("couldn't save whether the running list shows: {err}");
                 }
             }
             (tree_act @ (Act::Test(_) | Act::Check(_) | Act::View(_) | Act::Failure(..)), _) => {
@@ -118,7 +115,7 @@ impl App {
     /// one's tests start with nothing selected, and one that `opens_tests` opens them, or its logs
     /// when the person chose those.
     fn sync_picked(&mut self) {
-        self.recent_from = None;
+        (self.recent_from, self.run_sel) = (None, RunSel::Shown);
         let before = self.proc_id.clone();
         self.sync();
         if self.proc_id != before {
@@ -211,7 +208,6 @@ impl App {
             | Act::Show(_)
             | Act::Recent
             | Act::Older
-            | Act::Tab(_)
             | Act::Sidebar
             | Act::Problem(_)
             | Act::ProblemsNew(_)
@@ -277,7 +273,6 @@ impl App {
             | Act::Show(_)
             | Act::Recent
             | Act::Older
-            | Act::Tab(_)
             | Act::Sidebar
             | Act::Test(_)
             | Act::Check(_)
@@ -422,33 +417,38 @@ impl App {
         }
     }
 
-    /// `act` for a lease in the dibs tab: its prompt, and releasing or renewing it.
+    /// `act` for a lease in the running block: selecting, releasing or renewing it. One that is
+    /// gone is neither released nor renewed, but no longer selected.
     fn act_dibs(&mut self, act: &Act) {
         match *act {
             Act::Lease(id) => {
-                if let Some(i) = self
-                    .status
-                    .at("leases")
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .position(|lease| lease["id"] == id)
-                {
-                    (self.dibs_sel, self.focus) = (i, Focus::Dibs);
+                if !self.sidebar {
+                    self.act(Act::Sidebar);
                 }
-                self.prompt = Some(Prompt::Lease(id));
+                (self.run_sel, self.focus) = (RunSel::Dib(id), Focus::Running);
+                self.recent_from = None;
             }
-            Act::Release(id) => {
-                self.prompt = None;
-                self.msg = match request("lease.release", json!({"id": id})) {
-                    Ok(_) => format!("released dibs {id}"),
-                    Err(err) => format!("{err:#}"),
-                }
-            }
-            Act::Renew(id) => {
-                self.prompt = None;
-                self.msg = match request("lease.renew", json!({"id": id})) {
-                    Ok(_) => format!("renewed dibs {id} for 2h"),
+            Act::Release(id) | Act::Renew(id) => {
+                let known = self.lease(id).map(|lease| {
+                    (dib_label(lease), self.release_also(lease, "stopped", "deleted"))
+                });
+                let Some((label, also)) = known else {
+                    self.run_sel = RunSel::Shown;
+                    self.msg = if self.status.is_null() {
+                        "nothing done: the daemon is gone".into()
+                    } else {
+                        "that dib is already gone".into()
+                    };
+                    return;
+                };
+                let release = matches!(act, Act::Release(_));
+                let method = if release { "lease.release" } else { "lease.renew" };
+                self.msg = match request(method, json!({"id": id})) {
+                    Ok(_) if release => {
+                        self.run_sel = RunSel::Shown;
+                        format!("released {label}{also}")
+                    }
+                    Ok(_) => format!("renewed {label} for 2h"),
                     Err(err) => format!("{err:#}"),
                 }
             }
@@ -473,7 +473,6 @@ impl App {
             | Act::Show(_)
             | Act::Recent
             | Act::Older
-            | Act::Tab(_)
             | Act::Sidebar
             | Act::Test(_)
             | Act::Check(_)
@@ -579,7 +578,6 @@ impl App {
             | Act::Show(_)
             | Act::Recent
             | Act::Older
-            | Act::Tab(_)
             | Act::Sidebar
             | Act::Test(_)
             | Act::Check(_)
@@ -706,7 +704,8 @@ mod tests {
             pane.on_ran(&json!({"event": "ran", "name": "dev", "dir": "/w", "code": "held"}));
             pane.settle_msg(String::new());
         };
-        let take = |pane: &App| matches!(pane.prompt, Some(Prompt::Take(..)));
+        let take =
+            |pane: &App| matches!(&pane.prompt, Some(Prompt::Take(it, ..)) if it.name == "dev");
         app.act(Act::Edit(Input::Search));
         held(&mut app);
         assert!(app.prompt.is_none() && app.input == Some(Input::Search), "still typing");
@@ -717,9 +716,14 @@ mod tests {
         app.settle_msg(String::new());
         assert!(app.prompt.is_none(), "asked once");
 
-        app.prompt = Some(Prompt::Lease(7));
+        let api = Item {
+            name: "api".into(),
+            dir: "/w".into(),
+            local: true,
+        };
+        app.prompt = Some(Prompt::Take(api, String::new(), vec![]));
         held(&mut app);
-        assert!(matches!(app.prompt, Some(Prompt::Lease(7))), "the other question stays");
+        assert!(app.prompt.is_some() && !take(&app), "the other question stays");
         _ = app.key(KeyCode::Esc);
         app.settle_msg(String::new());
         assert!(take(&app), "asked after the other question");

@@ -1,7 +1,7 @@
-use super::draw::{chip, fit_tabs, progress_text};
+use super::draw::progress_text;
 use super::fmt::{SEP, ago, elide, text};
-use super::{Act, App, Focus, RunRow, TABS};
-use crate::daemon::{At as _, now_ms, quiet, who};
+use super::{Act, App, Focus, RunRow, WIDE};
+use crate::daemon::{At as _, now_ms, quiet};
 use ratatui_core::layout::Rect;
 use ratatui_core::style::{Style, Stylize as _};
 use ratatui_core::terminal::Frame;
@@ -15,58 +15,114 @@ use std::path::Path;
 /// From this many columns the running block has room for more words in a row.
 const ROOMY: usize = 40;
 
-/// A lease's index among the selectable ones, and its id.
-type LeaseAt = (usize, u64);
-
 impl App {
-    /// `running`'s rows; the window follows the picked one, with the line of "recent" when that
-    /// comes next, or shows `recent_from`; the title counts the live runs and what is out of view.
+    /// `running`'s rows (those `visible` here); the window follows the selected one, with what
+    /// belongs to it and the line of "recent" when that comes next, or shows `recent_from`; the
+    /// title counts the live runs and what is out of view. Folded, or without the room for a row
+    /// in a border, one line that counts them.
     pub(super) fn draw_running(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        let height = usize::from(area.height.saturating_sub(2));
-        let sel = self.run_row();
-        let at = sel.map_or(0, |row| {
-            let next = row.saturating_add(1);
-            let recent = |kind| matches!(kind, &RunRow::Folded(..) | &RunRow::Unfolded { .. });
-            if height > 1 && self.running.get(next).is_some_and(recent) {
-                next
-            } else {
-                row
-            }
-        });
-        let headers: Vec<bool> = self
+        let wide = frame.area().width >= WIDE;
+        let waiting = self
             .running
             .iter()
-            .map(|row| matches!(row, RunRow::Section(_) | RunRow::Unfolded { .. }))
+            .filter(|row| matches!(row, RunRow::Run(_, proc) if proc["state"] == "queued"))
+            .count();
+        let mut title = vec![Span::raw(format!("running {}", self.live_runs()))];
+        if waiting > 0 && !wide {
+            title.extend([SEP.into(), format!("{waiting} waiting").yellow()]);
+        }
+        let nothing = Line::from(" nothing running").dim();
+        if area.height < 3 {
+            if self.running.is_empty() {
+                frame.render_widget(nothing, area);
+            } else {
+                title.insert(0, "\u{25b8} ".into());
+                frame.render_widget(Line::from(title), area);
+                self.hits.push((area, Act::Sidebar));
+            }
+            return;
+        }
+        let height = usize::from(area.height.saturating_sub(2));
+        let shown = self.visible(wide);
+        let kind_at = |index: &usize| self.running.get(*index);
+        let sel = self.sel_row();
+        let at = shown.iter().position(|index| Some(*index) == sel).map_or(0, |row| {
+            let belongs = |index: &&usize| {
+                matches!(
+                    kind_at(index),
+                    Some(
+                        RunRow::About(_)
+                            | RunRow::Slot(..)
+                            | RunRow::Dib(Some(_), _)
+                            | RunRow::Gap
+                            | RunRow::Folded(..)
+                            | RunRow::Unfolded { .. }
+                    )
+                )
+            };
+            let held = shown.iter().skip(row.saturating_add(1)).take_while(belongs).count();
+            row.saturating_add(held.min(height.saturating_sub(1)))
+        });
+        let headers: Vec<bool> = shown
+            .iter()
+            .map(|index| {
+                matches!(
+                    kind_at(index),
+                    Some(RunRow::Section(_) | RunRow::HeldAlone | RunRow::Unfolded { .. })
+                )
+            })
             .collect();
-        let opened = self.running.iter().position(|row| matches!(row, RunRow::Unfolded { .. }));
+        let opened = shown
+            .iter()
+            .position(|index| matches!(kind_at(index), Some(RunRow::Unfolded { .. })));
         let first = match (self.recent_from, opened) {
             (Some(from), Some(line)) => {
-                line.saturating_add(from).min(self.running.len().saturating_sub(height))
+                line.saturating_add(from).min(shown.len().saturating_sub(height))
             }
             (None, _) | (_, None) => window(&headers, at, height),
         };
-        let below = self.running.len().saturating_sub(first.saturating_add(height));
-        let mut title = format!("running {}", self.live_runs());
-        if first > 0 {
-            title = format!("{title} \u{2191}{first}");
-        }
-        if below > 0 {
-            title = format!("{title} \u{2193}{below}");
-        }
-        let block = Block::bordered().title(title).border_style(if self.focus == Focus::Running {
-            Style::new().cyan()
-        } else {
-            Style::new()
-        });
+        let out_of_view = match (first, shown.len().saturating_sub(first.saturating_add(height))) {
+            (0, 0) => String::new(),
+            (above, 0) => format!("\u{2191} {above} more"),
+            (0, below) => format!("\u{2193} {below} more"),
+            (above, below) => format!("\u{2191} {above}  \u{2193} {below} more"),
+        };
+        let block = Block::bordered()
+            .title(Line::from(title))
+            .title_top(Line::from(out_of_view).right_aligned())
+            .border_style(if self.focus == Focus::Running {
+                Style::new().cyan()
+            } else {
+                Style::new()
+            });
         let inner = block.inner(area);
         frame.render_widget(block, area);
-        let (now, width) = (now_ms(), usize::from(inner.width));
-        let in_view = || self.running.iter().enumerate().skip(first).take(height);
+        if self.running.is_empty() {
+            frame.render_widget(nothing, Rect { height: 1, ..inner });
+        }
+        self.draw_rows(frame, inner, shown.get(first..).unwrap_or_default());
+    }
+
+    /// The rows of `running` with these indexes, as many as fit `inner`.
+    fn draw_rows(&mut self, frame: &mut Frame<'_>, inner: Rect, shown: &[usize]) {
+        let (now, width, sel) = (now_ms(), usize::from(inner.width), self.sel_row());
+        let wide = frame.area().width >= WIDE;
+        let height = usize::from(inner.height);
+        let in_view = || {
+            let row = |index: &usize| Some((*index, self.running.get(*index)?));
+            shown.iter().take(height).filter_map(row)
+        };
         let columns = in_view()
             .filter_map(|(_, row)| match row {
                 RunRow::RecentRun(run, _) => Some((result(run).width(), ended_ago(run, now).len())),
                 RunRow::Section(_)
+                | RunRow::Gap
                 | RunRow::Run(..)
+                | RunRow::About(_)
+                | RunRow::Slot(..)
+                | RunRow::Dib(..)
+                | RunRow::HeldAlone
+                | RunRow::Alone(_)
                 | RunRow::Folded(..)
                 | RunRow::Unfolded { .. } => None,
             })
@@ -76,23 +132,61 @@ impl App {
             let row = Rect::new(inner.x, row_y, inner.width, 1);
             let line = match kind {
                 RunRow::Section(section) => Line::from(*section).dim().italic(),
-                RunRow::Run(section, proc) => live_line(section, proc, width < ROOMY, now),
+                RunRow::Gap => Line::default(),
+                RunRow::Run(section, proc) => live_line(section, proc, wide, width, now),
+                RunRow::About(about) => {
+                    let over = about.chars().count().saturating_sub(width.saturating_sub(3));
+                    let end: String = about.chars().skip(over.saturating_add(1)).collect();
+                    let fits = if over == 0 {
+                        about.clone()
+                    } else {
+                        format!("\u{2026}{end}")
+                    };
+                    Line::from(format!("   {fits}")).dim()
+                }
+                RunRow::Slot(_, slot) => Line::from(vec!["   holds ".dim(), slot.as_str().into()]),
+                RunRow::Dib(run, lease) => dib_line(run.is_some(), lease, now),
+                RunRow::HeldAlone => Line::from("held without a run").dim().italic(),
+                RunRow::Alone(waiter) => Line::from(format!(" {waiter}")).dim(),
                 RunRow::Folded(run, label) => folded_line(run, label, width, now),
                 RunRow::Unfolded { older } => {
                     let more = if *older { "\u{2193} more" } else { "" };
-                    let room = width.saturating_sub(9);
-                    Line::from(format!(" \u{25be} recent{more:>room$}")).dim()
+                    let room = width.saturating_sub(8);
+                    Line::from(format!("\u{25be} recent{more:>room$}")).dim()
                 }
                 RunRow::RecentRun(run, label) => recent_line(run, label, columns, width, now),
             };
+            let taken = line.width();
             frame.render_widget(line, row);
+            if sel == Some(index) {
+                frame.render_widget("\u{203a}", row);
+                frame.buffer_mut().set_style(row, Style::new().reversed());
+            }
             match kind {
                 RunRow::Run(_, run) | RunRow::RecentRun(run, _) => {
-                    if sel == Some(index) {
-                        frame.render_widget("\u{203a}", row);
-                        frame.buffer_mut().set_style(row, Style::new().reversed());
-                    }
                     self.hits.push((row, Act::Show(text(&run["id"]).to_owned())));
+                }
+                RunRow::Dib(_, lease) => {
+                    let Some(id) = lease["id"].as_u64() else {
+                        continue;
+                    };
+                    self.hits.push((row, Act::Lease(id)));
+                    let keys = self.dib_keys(id, lease);
+                    let labels = keys.iter().map(|(label, _)| label.width());
+                    if sel == Some(index) && labels.chain([taken, 3]).sum::<usize>() <= width {
+                        let mut right = row.right();
+                        for (label, act) in keys {
+                            let len = u16::try_from(label.width()).unwrap_or(u16::MAX);
+                            let button = Rect {
+                                x: right.saturating_sub(len),
+                                width: len,
+                                ..row
+                            };
+                            frame.render_widget(label.blue(), button);
+                            self.hits.push((button, act));
+                            right = button.x.saturating_sub(2);
+                        }
+                    }
                 }
                 RunRow::Folded(..) => self.hits.push((row, Act::Recent)),
                 RunRow::Unfolded { older } => {
@@ -103,7 +197,12 @@ impl App {
                         self.hits.push((Rect { x, width: more, ..row }, Act::Older));
                     }
                 }
-                RunRow::Section(_) => {}
+                RunRow::Section(_)
+                | RunRow::Gap
+                | RunRow::About(_)
+                | RunRow::Slot(..)
+                | RunRow::HeldAlone
+                | RunRow::Alone(_) => {}
             }
         }
     }
@@ -112,133 +211,63 @@ impl App {
         self.running.iter().filter(|row| matches!(row, RunRow::Run(..))).count()
     }
 
-    /// The tab strip over the block's top border, then the open tab inside it.
-    pub(super) fn draw_tabs(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        let focused = self.focus == self.tab;
-        let block = Block::bordered().border_style(if focused {
-            Style::new().cyan()
+    /// The indexes of the rows of `running` that show: all when `wide`, else no headers, and what
+    /// a run holds only under the selected dib's run, else the run on show.
+    pub(super) fn visible(&self, wide: bool) -> Vec<usize> {
+        let selected = self.sel_row().and_then(|row| self.running.get(row));
+        let open = if let Some(RunRow::Dib(Some(run), _)) = selected {
+            Some(run.as_str())
         } else {
-            Style::new()
-        });
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        let line = Rect {
-            x: area.x.saturating_add(1),
-            height: 1,
-            width: area.width.saturating_sub(2),
-            ..area
+            self.shown().and_then(|run| run["id"].as_str())
         };
-        let chips_for = |counts: bool, short: bool| -> Vec<(Span<'static>, Option<Act>)> {
-            let n = |tab| match tab {
-                Focus::Dibs if self.leases() > 0 => format!(" {}", self.leases()),
-                Focus::Dibs | Focus::Running | Focus::Logs => String::new(),
-            };
-            TABS.iter()
-                .map(|&(tab, label, short_label)| {
-                    let count = n(tab);
-                    chip(
-                        &format!(
-                            "{}{}",
-                            if short { short_label } else { label },
-                            if counts { count.as_str() } else { "" }
-                        ),
-                        tab == self.tab,
-                        Act::Tab(tab),
-                    )
-                })
-                .collect()
+        let shows = |row: &RunRow| match row {
+            RunRow::Section(_) | RunRow::Gap | RunRow::About(_) => wide,
+            RunRow::Slot(run, _) | RunRow::Dib(Some(run), _) => wide || Some(run.as_str()) == open,
+            RunRow::Run(..)
+            | RunRow::Dib(None, _)
+            | RunRow::HeldAlone
+            | RunRow::Alone(_)
+            | RunRow::Folded(..)
+            | RunRow::Unfolded { .. }
+            | RunRow::RecentRun(..) => true,
         };
-        let chips = fit_tabs(line.width, chips_for);
-        self.strip(frame, line, chips);
-        match self.tab {
-            Focus::Dibs => self.draw_leases(frame, inner),
-            Focus::Running | Focus::Logs => {}
-        }
-    }
-
-    /// Leases, each selectable (one or two rows), then the dim queue; the window follows the
-    /// selection.
-    fn draw_leases(&mut self, frame: &mut Frame<'_>, inner: Rect) {
-        let now = now_ms();
-        let holder = |lease: &Value| who(text(&lease["holder"]), lease["agent"].as_str());
-        let mut rows: Vec<(Line<'_>, Option<LeaseAt>)> = vec![];
-        for (i, lease) in self.status.at("leases").as_array().into_iter().flatten().enumerate() {
-            let age = ago(now.saturating_sub(lease["acquired_at"].as_u64().unwrap_or(now)));
-            let sim = if lease["device"].is_object() {
-                &lease["device"]
-            } else {
-                &lease["simulator"]
-            };
-            let what = match (sim["name"].as_str(), lease["service"].is_object()) {
-                _ if lease["resource"] == "build" => {
-                    format!("{} ", lease["name"].as_str().unwrap_or("build slot"))
-                }
-                (Some(name), _) => format!("{name} "),
-                (None, true) => format!("{} :{} ", text(&lease["resource"]), lease["port"]),
-                (None, false) => format!(":{} ", lease["port"]),
-            };
-            let line = Line::from(vec![
-                what.bold(),
-                Span::raw(holder(lease)),
-                format!(" {age}").dim(),
-            ]);
-            let id = lease["id"].as_u64().map(|id| (i, id));
-            rows.push((line, id));
-            if sim.is_object() {
-                let kind = format!("  {}{SEP}{}", text(&sim["device"]), text(&sim["runtime"]));
-                rows.push((Line::from(kind).dim(), id));
-            }
-        }
-        for w in self.status.at("queue").as_array().into_iter().flatten() {
-            let want = match (w.at("device").at("name").as_str(), w.at("preferred").as_u64()) {
-                _ if w.at("resource") == "build" => format!(
-                    "a build slot{}",
-                    w.at("name").as_str().map_or(String::new(), |n| format!(" ({n})"))
-                ),
-                (Some(name), _) => name.to_owned(),
-                (None, Some(port)) => format!(":{port}"),
-                (None, None) => "any port".into(),
-            };
-            let process = w.at("process").as_str().map_or(String::new(), |id| format!(" ({id})"));
-            rows.push((
-                Line::from(format!("\u{2026} {}{process} waits for {want}", holder(w))).dim(),
-                None,
-            ));
-        }
-        if let Some(there) = remote_slots(self.status.at("builds").at("remote")) {
-            rows.push((Line::from(format!("\u{21c4} {there}")).dim(), None));
-        }
-        if rows.is_empty() {
-            frame.render_widget(
-                Line::from(" no dibs").dim(),
-                Rect { height: 1.min(inner.height), ..inner },
-            );
-            return;
-        }
-        self.dibs_sel = self.dibs_sel.min(self.leases().saturating_sub(1));
-        let height = usize::from(inner.height);
-        let at = rows
+        self.running
             .iter()
-            .rposition(|(_, lease)| lease.is_some_and(|(i, _)| i == self.dibs_sel))
-            .unwrap_or(0);
-        let first = at.saturating_add(1).saturating_sub(height);
-        let focused = self.focus == Focus::Dibs;
-        for (index, (line, lease)) in rows.into_iter().enumerate().skip(first).take(height) {
-            let row = Rect::new(
-                inner.x,
-                inner
-                    .y
-                    .saturating_add(u16::try_from(index.saturating_sub(first)).unwrap_or(u16::MAX)),
-                inner.width,
-                1,
-            );
-            let on = focused && lease.is_some_and(|(i, _)| i == self.dibs_sel);
-            frame.render_widget(if on { line.reversed() } else { line }, row);
-            if let Some((_, id)) = lease {
-                self.hits.push((row, Act::Lease(id)));
-            }
-        }
+            .enumerate()
+            .filter(|(_, row)| shows(row))
+            .map(|(index, _)| index)
+            .collect()
     }
+}
+
+/// What a lease holds: `port 8080`, `postgres :54320`, `iPhone 17 Pro · 26.5`, `build slot api`.
+pub(super) fn dib_label(lease: &Value) -> String {
+    let (sim, port) = (&lease["simulator"], &lease["port"]);
+    if lease["resource"] == "build" {
+        let name = lease["name"].as_str().map_or(String::new(), |name| format!(" {name}"));
+        format!("build slot{name}")
+    } else if let Some(name) = lease["device"].at("name").as_str() {
+        name.to_owned()
+    } else if sim.is_object() {
+        let runtime = text(&sim["runtime"]);
+        let version = runtime.strip_prefix("iOS ").unwrap_or(runtime);
+        format!("{}{SEP}{version}", text(&sim["device"]))
+    } else if lease["service"].is_object() {
+        format!("{} :{port}", text(&lease["resource"]))
+    } else {
+        format!("port {port}")
+    }
+}
+
+/// A lease under the run that holds it (`of_run`), else with its holder and age.
+fn dib_line(of_run: bool, lease: &Value, now: u64) -> Line<'static> {
+    let label = dib_label(lease);
+    if of_run {
+        return Line::from(vec!["   holds ".dim(), label.into()]);
+    }
+    let whose = lease["agent"].as_str().unwrap_or_else(|| text(&lease["holder"]));
+    let age = ago(now.saturating_sub(lease["acquired_at"].as_u64().unwrap_or(now)));
+    Line::from(vec![format!(" {label}").into(), format!(" {whose} {age}").dim()])
 }
 
 /// The first of `height` rows to show so row `at` is in view, scrolling no further than it needs;
@@ -256,13 +285,30 @@ fn window(header: &[bool], at: usize, height: usize) -> usize {
     }
 }
 
-fn live_line(section: &str, proc: &Value, narrow: bool, now: u64) -> Line<'static> {
+/// A live run's row. When `wide`, `about` has a row of its own, and the progress stands instead of
+/// the age.
+fn live_line(section: &str, proc: &Value, wide: bool, width: usize, now: u64) -> Line<'static> {
+    let state = text(&proc["state"]);
+    let port = proc["port"].as_u64().map_or(String::new(), |port| format!(" :{port}"));
+    let waits = state == "queued";
+    let badge = format!("[{}{port}]", if waits { "waiting" } else { state });
     let mut spans = vec![
-        Span::raw(format!("  {} ", text(&proc["target"]))),
-        badge(proc),
+        Span::raw(format!(" {} ", text(&proc["target"]))),
+        if state == "running" {
+            badge.green()
+        } else {
+            badge.yellow()
+        },
     ];
-    if let Some(progress) = progress_text(&proc["progress"], narrow) {
-        spans.push(format!(" {progress}").dim());
+    let progress = progress_text(&proc["progress"], true);
+    if let Some(done) = &progress {
+        let (count, unit) = done.split_once(' ').unwrap_or((done, ""));
+        let short = if count.contains('/') || unit.is_empty() {
+            count
+        } else {
+            done
+        };
+        spans.push(format!(" {short}").dim());
     }
     if proc["kind"] == "exec" {
         spans.push(" (exec)".dim());
@@ -270,19 +316,61 @@ fn live_line(section: &str, proc: &Value, narrow: bool, now: u64) -> Line<'stati
     if proc["scope"] == "build-only" {
         spans.push(" (build only)".dim());
     }
-    if let Some(quiet) = quiet_text(proc, now) {
-        spans.push(format!(" {quiet}").yellow());
+    let tail = match (quiet_text(proc, now), wide && progress.is_some()) {
+        (Some(quiet), _) => Some(format!(" {quiet}").yellow()),
+        (None, true) => None,
+        (None, false) => Some(
+            format!(" {}", ago(now.saturating_sub(proc["since"].as_u64().unwrap_or(now)))).dim(),
+        ),
+    };
+    let more = if wide {
+        String::new()
+    } else {
+        about(section, proc, false)
+    };
+    if !more.is_empty() {
+        let taken: usize = spans.iter().chain(&tail).map(Span::width).sum();
+        let room = width.saturating_sub(taken.saturating_add(1));
+        let mut fits: String = more.chars().take(room).collect();
+        if fits.len() < more.len() && fits.pop().is_some() {
+            fits.push('\u{2026}');
+        }
+        spans.push(format!(" {fits}").dim());
     }
-    if text(&proc["holder"]) != crate::holder() {
-        spans.push(format!(" {}", who(text(&proc["holder"]), proc["agent"].as_str())).dim());
-    }
-    if section.starts_with("other") {
-        let dir = Path::new(text(&proc["dir"])).file_name().unwrap_or_default();
-        spans.push(format!("{SEP}{}", dir.to_string_lossy()).dim());
-    }
-    spans
-        .push(format!(" {}", ago(now.saturating_sub(proc["since"].as_u64().unwrap_or(now)))).dim());
-    Line::from(spans)
+    spans.extend(tail);
+    let line = Line::from(spans);
+    if waits { line.yellow() } else { line }
+}
+
+/// What a live run's row says besides its state: its dir when that is outside this worktree, the
+/// Mac it runs on, whose it is, and what it waits for, which comes first when not `wide`.
+pub(super) fn about(section: &str, proc: &Value, wide: bool) -> String {
+    let dir = section.starts_with("other").then(|| {
+        let name = Path::new(text(&proc["dir"])).file_name().unwrap_or_default();
+        name.to_string_lossy().into_owned()
+    });
+    let remote = &proc["remote"];
+    let host = remote["name"]
+        .as_str()
+        .map(|host| format!("{} {host}", if remote["id"].is_null() { "moving to" } else { "on" }));
+    let holder = text(&proc["holder"]);
+    let whose =
+        (holder != crate::holder()).then(|| proc["agent"].as_str().unwrap_or(holder).to_owned());
+    let waits = if proc["awaits_slot"] == true {
+        Some("waits for a build slot".to_owned())
+    } else if proc["blocked"] == true {
+        Some("waits for a lock".to_owned())
+    } else if proc["state"] == "queued" {
+        proc["device"].at("name").as_str().map(|name| format!("waits for {name}"))
+    } else {
+        None
+    };
+    let parts = if wide {
+        [dir, host, whose, waits]
+    } else {
+        [waits, dir, host, whose]
+    };
+    parts.into_iter().flatten().collect::<Vec<_>>().join(SEP)
 }
 
 /// "recent" folded: `▸ recent  last: core ✗ 2 failed · 4m`, without `last:` and the dot below
@@ -290,7 +378,7 @@ fn live_line(section: &str, proc: &Value, narrow: bool, now: u64) -> Line<'stati
 fn folded_line(run: &Value, label: &str, width: usize, now: u64) -> Line<'static> {
     let (last, dot) = if width < ROOMY { ("", " ") } else { ("last: ", SEP) };
     let (how, age) = (result(run), ended_ago(run, now));
-    let lead = format!(" \u{25b8} recent  {last}");
+    let lead = format!("\u{25b8} recent  {last}");
     let taken = [
         lead.chars().count(),
         1,
@@ -319,7 +407,7 @@ fn recent_line(
 ) -> Line<'static> {
     let gap = if width < ROOMY { 1 } else { 2 };
     let (how, age) = (result(run), ended_ago(run, now));
-    let taken = [2, gap, columns.0, gap, columns.1];
+    let taken = [1, gap, columns.0, gap, columns.1];
     let room = width.saturating_sub(taken.iter().sum());
     let name = cut(label, room);
     let left = room.saturating_sub(name.chars().count());
@@ -331,7 +419,7 @@ fn recent_line(
         .saturating_add(gap)
         .saturating_add(columns.1);
     Line::from(vec![
-        format!("  {name}").into(),
+        format!(" {name}").into(),
         partial.dim(),
         " ".repeat(blank).into(),
         how,
@@ -404,7 +492,7 @@ pub(super) fn last_run(last: &Value, builds: bool, now: u64) -> Span<'static> {
 
 /// The `[remote]`'s slots from `builds.remote`, e.g. `macmini: 1 of 2 slots free`, or why it takes
 /// no work; None without a `[remote]`.
-fn remote_slots(remote: &Value) -> Option<String> {
+pub(super) fn remote_slots(remote: &Value) -> Option<String> {
     let host = remote["host"].as_str()?;
     if let Some(err) = remote["error"].as_str() {
         return Some(format!("{host}: {err}"));
@@ -555,7 +643,8 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(60, 3)).unwrap();
         _ = term.draw(|frame| app.draw_running(frame, frame.area())).unwrap();
         let row: String = (0..60).map(|x| term.backend().buffer()[(x, 1)].symbol()).collect();
-        assert!(row.contains("app [building] (build only) quiet 12m 13m"), "{row}");
+        assert!(row.contains("app [building] (build only) quiet 12m "), "{row}");
+        assert!(!row.contains("13m"), "the quiet time stands instead of the age: {row}");
     }
 
     #[test]
@@ -644,13 +733,13 @@ mod tests {
     #[test]
     fn a_partial_test_run_says_only_where_the_row_has_room_for_it() {
         let run = json!({"state": "exited", "scope": "some-tests", "ended_at": 0_i32});
-        for (width, fits) in [(18, false), (19, true), (60, true)] {
+        for (width, fits) in [(17, false), (18, true), (60, true)] {
             let row = recent_line(&run, "tests", (1, 2), width, 180_000).to_string();
             assert!(row.contains(" \u{2713} ") && row.ends_with(" 3m"), "{width}: {row}");
             assert_eq!(row.contains("tests (only) "), fits, "{width}: {row}");
             assert_eq!(row.chars().count(), width, "{row}");
         }
-        for (width, fits) in [(27, false), (28, true), (60, true)] {
+        for (width, fits) in [(26, false), (27, true), (60, true)] {
             let line = folded_line(&run, "tests", width, 180_000).to_string();
             assert_eq!(line.contains("tests (only) \u{2713}"), fits, "{width}: {line}");
             assert!(line.contains("tests") && line.ends_with("3m"), "{width}: {line}");

@@ -2,7 +2,7 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-" ☰  nothing running  no targets found in /w/shop ▾         " Hidden by multi-width symbols: [(2, " ")]
+"no targets found in /w/shop ▾                               "
 "                                                            "
 "┌ logs  problems ──────────────────────────────────── logs ┐"
 "│filter   search                                           │"
@@ -33,6 +33,6 @@ expression: terminal.backend()
 "│                                                          │"
 "│                                                          │"
 "│                                                          │"
-"│                                                          │"
 "└──────────────────────────────────────────────────────────┘"
-"↑/↓ select  r run  s stop  1 target  tab next         ? keys"
+" nothing running                                            "
+"r run  1 target  tab next                             ? keys"
