@@ -59,6 +59,9 @@ together: move the daemon to the new build after an upgrade, with `collie daemon
   folder above it. It is now refused, and the message names the folder.
 - `run`, `exec`, `history` and `status --json` show the git dir that all worktrees of a process's repo
   share, as `repo`.
+- `collie problems` no longer lists the problems of another worktree, a submodule or a separate clone
+  inside the repo's folder, such as `.claude/worktrees/x`, as the repo's own. They are in the list of
+  that folder. Outside git, a problem from a subfolder's run was missing or had the wrong path.
 - `watch` in `[prepare]` takes `*` for any run of characters within one path segment
   (`Projects/*/Project.swift`) and `**` for any number of directories
   (`Projects/**/Project.swift`), and adding or removing a match runs the prepare step again. `**`

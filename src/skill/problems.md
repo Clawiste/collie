@@ -14,6 +14,8 @@ collie problems --rescan
 collie problems --json
 ```
 
+- Another worktree, a submodule or a separate clone inside this folder has a list of its own: run
+  `collie problems` in it. Outside git, the list has the runs of every folder below.
 - A file's warnings stay until it's rebuilt: an incremental Xcode build doesn't repeat the warnings
   of files it didn't compile, so a no-op build doesn't clear them. A warning that went away because
   another file changed stays until its own file changes.
