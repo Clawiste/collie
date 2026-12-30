@@ -146,9 +146,7 @@ impl App {
             .map(|lease| RunRow::Dib(Some(id.clone()), lease.clone()))
             .collect();
         let mut rows = vec![RunRow::Run(section, proc)];
-        if !about.is_empty() {
-            rows.push(RunRow::About(about));
-        }
+        rows.extend(about.into_iter().map(RunRow::About));
         rows.extend(slot.map(|label| RunRow::Slot(id, label)));
         rows.extend(dibs);
         rows

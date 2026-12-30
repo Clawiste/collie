@@ -2,7 +2,7 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌running 5─────────────────────────┐☆ api ▾ [running :3001]  t1:p1  up 12m                                              "
+"┌running 5─────────────────↓ 1 more┐☆ api ▾ [running :3001]  t1:p1  up 12m                                              "
 "│yours                             │ ⟳ restart (r)   ■ stop (s)   ↗ open (o)   ⚑ mark (m)                               "
 "│›api [running :3001] 12m          │┌ logs  problems ✗1 ⚠2 (+2) ──────────────────────────────────────── this worktree ┐"
 "│   t1:p1                          ││ all  new +2 │ ✗1  ⚠2  lint 1  todo 1                                             │"
@@ -25,6 +25,7 @@ expression: terminal.backend()
 "│                                  ││                                                                                  │"
 "│other projects                    ││                                                                                  │"
 "│ site-tests [waiting] 1m          ││                                                                                  │"
+"│   blog                           ││                                                                                  │"
 "│   …de:s1 · waits for a build slot││                                                                                  │"
 "│                                  ││                                                                                  │"
 "│held without a run                ││                                                                                  │"
@@ -33,6 +34,5 @@ expression: terminal.backend()
 "│ … codex waits for port 3001      ││                                                                                  │"
 "│ ⇄ macmini: 1 of 2 slots free     ││                                                                                  │"
 "│                                  ││                                                                                  │"
-"│▸ recent  fmt ✓ 9m                ││                                                                                  │"
 "└──────────────────────────────────┘└──────────────────────────────────────────────────────────────────────────────────┘"
 "↑/↓ move  enter edit  b all/new  u rescan  p back                                                                 ? keys"

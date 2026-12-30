@@ -2,7 +2,7 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌running 5─────────────────────────┐☆ shop-tests ▾ [failed(101)]  t1:p1  took 2m                                        "
+"┌running 5─────────────────↓ 1 more┐☆ shop-tests ▾ [failed(101)]  t1:p1  took 2m                                        "
 "│yours                             │ ▶ rerun it (r)   ↻ failed (F)   ⚑ mark (m)                                         "
 "│ api [running :3001] 12m          │┌ logs  problems ✗1 ⚠2 (+2)  tests ✗2 ───────────────────────────────── shop-tests ┐"
 "│   t1:p1                          ││✗ 2 failed  ✓ 3  ⊘ 1  1.8s                                                        │"
@@ -25,6 +25,7 @@ expression: terminal.backend()
 "│                                  ││                                                                                  │"
 "│other projects                    ││                                                                                  │"
 "│ site-tests [waiting] 1m          ││                                                                                  │"
+"│   blog                           ││                                                                                  │"
 "│   …de:s1 · waits for a build slot││                                                                                  │"
 "│                                  ││                                                                                  │"
 "│held without a run                ││                                                                                  │"
@@ -33,6 +34,5 @@ expression: terminal.backend()
 "│ … codex waits for port 3001      ││                                                                                  │"
 "│ ⇄ macmini: 1 of 2 slots free     ││                                                                                  │"
 "│                                  ││                                                                                  │"
-"│▸ recent  fmt ✓ 9m                ││                                                                                  │"
 "└──────────────────────────────────┘└──────────────────────────────────────────────────────────────────────────────────┘"
 "↑/↓ test  enter open in logs  space mark  r rerun it  t logs                                                      ? keys"

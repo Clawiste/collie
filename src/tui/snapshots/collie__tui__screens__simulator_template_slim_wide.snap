@@ -2,7 +2,7 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌running 5─────────────────────────┐☆ ShopApp ▾ [building collie-1] target 3/7 · 42/130 files  t1:p2 (claude)  up 2m    "
+"┌running 5─────────────────↓ 1 more┐☆ ShopApp ▾ [building collie-1] target 3/7 · 42/130 files  t1:p2 (claude)  up 2m    "
 "│yours                             │ ⟳ restart (r)   ■ stop (s)   ↗ open (o)   ⚑ mark (m)                               "
 "│ api [running :3001] 12m          │sim  iOS 26.1 ▾  iPhone 17 ▾ · template · running slim  head off  on   slim off  on "
 "│   t1:p1                          │┌ logs  problems ✗1 ⚠2 (+2) ────────────────────────────────────────────── ShopApp ┐"
@@ -25,6 +25,7 @@ expression: terminal.backend()
 "│                                  ││                                                                                  │"
 "│other projects                    ││                                                                                  │"
 "│ site-tests [waiting] 1m          ││                                                                                  │"
+"│   blog                           ││                                                                                  │"
 "│   …de:s1 · waits for a build slot││                                                                                  │"
 "│                                  ││                                                                                  │"
 "│held without a run                ││                                                                                  │"
@@ -33,6 +34,5 @@ expression: terminal.backend()
 "│ … codex waits for port 3001      ││                                                                                  │"
 "│ ⇄ macmini: 1 of 2 slots free     ││                                                                                  │"
 "│                                  ││                                                                                  │"
-"│▸ recent  fmt ✓ 9m                ││                                                                                  │"
 "└──────────────────────────────────┘└──────────────────────────────────────────────────────────────────────────────────┘"
 "↑/↓ run  ←/→ section  r restart  d device  tab next                                                               ? keys"
