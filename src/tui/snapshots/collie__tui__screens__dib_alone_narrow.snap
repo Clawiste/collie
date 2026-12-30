@@ -27,7 +27,7 @@ expression: terminal.backend()
 "│ lint [running] (exec) t1:p1 quiet 7m                     │"
 "│ ShopApp [building] 42/130 claude 2m                      │"
 "│ web [running :5173] shop-fix · codex 1h35m               │"
-"│ site-tests [waiting] waits for a build slot · blog · … 1m│"
+"│ site-tests [waiting] blog · waits for a build slot · … 1m│"
 "│held without a run                                        │"
 "│›port 3002 codex 1h1m                n renew 2h  x release│"
 "│ build slot release claude 2m                             │"

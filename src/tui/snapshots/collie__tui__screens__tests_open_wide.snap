@@ -2,7 +2,7 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌running 5─────────────────────────┐☆ shop-tests ▾ [failed(101)]  t1:p1  took 2m                                        "
+"┌running 5─────────────────↓ 1 more┐☆ shop-tests ▾ [failed(101)]  t1:p1  took 2m                                        "
 "│yours                             │ ▶ rerun it (r)   ↻ failed (F)   ⚑ mark (m)                                         "
 "│ api [running :3001] 12m          │┌ logs  problems ✗1 ⚠2 (+2)  tests ✗2 ───────────────────────────────── shop-tests ┐"
 "│   t1:p1                          ││✗ 2 failed  ✓ 3  ⊘ 1  1.8s                                                        │"
@@ -25,14 +25,14 @@ expression: terminal.backend()
 "│                                  ││                                                                                  │"
 "│other projects                    ││slowest                                                                           │"
 "│ site-tests [waiting] 1m          ││  1.5s  login::rejects_an_expired_token                                           │"
-"│   …de:s1 · waits for a build slot││ 320ms  cart::totals::adds_tax                                                    │"
-"│                                  ││  12ms  cart::totals::rounds_half_up                                              │"
-"│held without a run                ││   4ms  cart::empties                                                             │"
+"│   blog                           ││ 320ms  cart::totals::adds_tax                                                    │"
+"│   …de:s1 · waits for a build slot││  12ms  cart::totals::rounds_half_up                                              │"
+"│                                  ││   4ms  cart::empties                                                             │"
+"│held without a run                ││                                                                                  │"
 "│ port 3002 codex 1h1m             ││                                                                                  │"
 "│ build slot release claude 2m     ││                                                                                  │"
 "│ … codex waits for port 3001      ││                                                                                  │"
 "│ ⇄ macmini: 1 of 2 slots free     ││                                                                                  │"
 "│                                  ││                                                                                  │"
-"│▸ recent  fmt ✓ 9m                ││                                                                                  │"
 "└──────────────────────────────────┘└──────────────────────────────────────────────────────────────────────────────────┘"
 "↑/↓ test  enter fold  space mark  r rerun it  t logs                                                              ? keys"

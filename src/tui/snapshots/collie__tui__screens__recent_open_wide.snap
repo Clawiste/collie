@@ -22,6 +22,7 @@ expression: terminal.backend()
 "│                                  ││                                                                                  │"
 "│other projects                    ││                                                                                  │"
 "│ site-tests [waiting] 1m          ││                                                                                  │"
+"│   blog                           ││                                                                                  │"
 "│   …de:s1 · waits for a build slot││                                                                                  │"
 "│                                  ││                                                                                  │"
 "│held without a run                ││                                                                                  │"

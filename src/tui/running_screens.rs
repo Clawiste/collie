@@ -44,10 +44,63 @@ fn the_recent_runs() {
         ]);
         app.focus = Focus::Running;
         app.rebuild_items();
-        check(&format!("{name}_folded"), &mut app, HEIGHT);
+        check(&format!("{name}_folded"), &mut app, HEIGHT + 1);
         app.recent = Recent::Open(6);
         app.rebuild_items();
-        check(&format!("{name}_open"), &mut app, HEIGHT);
+        check(&format!("{name}_open"), &mut app, HEIGHT + 1);
+    }
+}
+
+#[test]
+fn a_waiting_run_of_another_worktree_says_its_folder_and_what_it_waits_for() {
+    let long = "shop.fix-the-export-of-orders";
+    let holder = "claude:0b9d6f0e-6c1c-4c53-9a53-3f1f7f0f2d11";
+    let waits = "waits for a build slot";
+    for (target, folder, start) in [
+        ("api", "fix", "fix"),
+        ("api", long, "shop.fix-the"),
+        ("shop-integration-tests", long, "shop.fix-the"),
+    ] {
+        let waiting = |id: &str, worktree: &str, repo: &str| {
+            let extra = json!({"dir": worktree, "worktree": worktree, "repo": repo,
+                "holder": holder, "ended_at": null, "state": "queued", "awaits_slot": true});
+            run(id, target, 1, 0, &extra)
+        };
+        let nested = format!("/w/shop/.claude/worktrees/{folder}");
+        let three = json!({"processes": [
+            waiting("own1", "/w/shop", "/w/shop/.git"),
+            waiting("nested1", &nested, "/w/shop/.git"),
+            waiting("other1", &format!("/w/{folder}"), "/w/other/.git"),
+        ]});
+        for width in [100, 120] {
+            let mut app = shop_with("core1", &with(status(), &three));
+            let rows = drawn(&mut app, (width, HEIGHT));
+            let name = format!(" {target} [waiting]");
+            let at: Vec<usize> = (0..rows.len()).filter(|row| rows[*row].contains(&name)).collect();
+            assert_eq!(at.len(), 3, "{width}: {rows:#?}");
+            assert!(rows[at[0] + 1].contains(waits), "{width}, own: {rows:#?}");
+            for run in &at[1..] {
+                assert!(rows[run + 1].contains(folder), "{width}, its folder: {rows:#?}");
+                assert!(rows[run + 2].contains(waits), "{width}, what it waits for: {rows:#?}");
+            }
+            let mut last = vec![String::new(); at[2]];
+            last.push(rows[at[2]].clone());
+            app.report_data = Some(("other1".into(), json!({}).into()));
+            app.proc_id = Some("other1".into());
+            click(&mut app, &last, &name);
+            assert_eq!(
+                app.run.as_deref(),
+                Some("other1"),
+                "{width}: a click hits the run it shows"
+            );
+        }
+        for width in [60, 99] {
+            let mut app = shop_with("core1", &with(status(), &three));
+            let rows = drawn(&mut app, (width, HEIGHT));
+            let shown = format!(" {target} [waiting] {start}");
+            let found = rows.iter().filter(|row| row.contains(&shown)).count();
+            assert_eq!(found, 2, "{width}, their folder: {rows:#?}");
+        }
     }
 }
 

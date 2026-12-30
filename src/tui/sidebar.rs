@@ -326,7 +326,7 @@ fn live_line(section: &str, proc: &Value, wide: bool, width: usize, now: u64) ->
     let more = if wide {
         String::new()
     } else {
-        about(section, proc, false)
+        about(section, proc, false).concat()
     };
     if !more.is_empty() {
         let taken: usize = spans.iter().chain(&tail).map(Span::width).sum();
@@ -349,8 +349,9 @@ pub(super) fn worktree_folder(run: &Value) -> String {
 }
 
 /// What a live run's row says besides its state: its worktree's folder when that is another, the
-/// Mac it runs on, whose it is, and what it waits for, which comes first when not `wide`.
-pub(super) fn about(section: &str, proc: &Value, wide: bool) -> String {
+/// Mac it runs on, whose it is, and what it waits for, which comes before the Mac when not `wide`.
+/// One line, but when `wide` the folder of a run that waits has a line of its own.
+pub(super) fn about(section: &str, proc: &Value, wide: bool) -> Vec<String> {
     let dir = section.starts_with("other").then(|| worktree_folder(proc));
     let remote = &proc["remote"];
     let host = remote["name"]
@@ -368,12 +369,18 @@ pub(super) fn about(section: &str, proc: &Value, wide: bool) -> String {
     } else {
         None
     };
-    let parts = if wide {
-        [dir, host, whose, waits]
+    let lines = if !wide {
+        vec![vec![dir, waits, host, whose]]
+    } else if waits.is_some() {
+        vec![vec![dir], vec![host, whose, waits]]
     } else {
-        [waits, dir, host, whose]
+        vec![vec![dir, host, whose]]
     };
-    parts.into_iter().flatten().collect::<Vec<_>>().join(SEP)
+    lines
+        .into_iter()
+        .map(|parts| parts.into_iter().flatten().collect::<Vec<_>>().join(SEP))
+        .filter(|line| !line.is_empty())
+        .collect()
 }
 
 /// "recent" folded: `▸ recent  last: core ✗ 2 failed · 4m`, without `last:` and the dot below
