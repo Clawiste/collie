@@ -315,6 +315,32 @@ fn a_run_outside_a_git_checkout_never_goes_to_the_remote() {
 }
 
 #[test]
+fn a_daemon_started_from_a_git_hook_still_reads_each_runs_own_repo() {
+    let (laptop, mini) = pair("git-hook");
+    let hooked = work_repo(&laptop, "hooked", None);
+    let repo = work_repo(&laptop, "proj", None);
+    fs::create_dir_all(repo.join(".git/info")).unwrap();
+    fs::write(repo.join(".git/info/exclude"), "secret\n").unwrap();
+    fs::write(repo.join("secret"), "").unwrap();
+    fs::write(repo.join("plain"), "").unwrap();
+    let (stopped, reply) = laptop.collie("t:p0", &["daemon", "stop"]);
+    assert!(stopped, "{reply}");
+    // What git sets for a hook of `hooked`, here for the command that starts the daemon.
+    let started = laptop
+        .cmd("t:p0", &["status"])
+        .env("GIT_DIR", hooked.join(".git"))
+        .env("GIT_INDEX_FILE", hooked.join(".git/index"))
+        .output();
+    assert!(started.unwrap().status.success(), "A starts");
+    let (ok, run) = laptop.collie_in(&repo, &["exec", "--remote", "--wait", "--", "true"]);
+    assert!(ok, "{run}");
+    let copy = mini.0.join("mirror/proj");
+    let copied = (copy.join("plain").exists(), copy.join("secret").exists());
+    drop((laptop, mini));
+    assert_eq!(copied, (true, false), "an ignored file never leaves this machine");
+}
+
+#[test]
 fn files_a_run_changed_on_the_remote_are_named_in_its_log_and_verdict() {
     let (laptop, mini) = pair("lost-files");
     let repo = work_repo(&laptop, "proj", None);
