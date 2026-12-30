@@ -168,7 +168,7 @@ fn counted(daemon: &Daemon, repo: &Path) -> usize {
     lines.len()
 }
 
-fn alive(pid: &str) -> bool {
+pub(crate) fn alive(pid: &str) -> bool {
     let probe = Command::new("kill").args(["-0", pid]).stderr(Stdio::null()).status();
     probe.unwrap().success()
 }
@@ -342,7 +342,7 @@ fn a_build_that_cannot_take_over_changes_nothing() {
     fs::write(&corrupt, [0xfe_u8, 0xed, 0xfa, 0xcf, 0, 1, 2, 3]).unwrap();
     fs::set_permissions(&corrupt, fs::Permissions::from_mode(0o755)).unwrap();
     let raised = "case \"$*\" in *--check*) for file; do :; done
-        sed 's/\"format\":1/\"format\":2/' \"$file\" > raised
+        sed 's/\"format\":2/\"format\":3/' \"$file\" > raised
         set -- --json daemon --foreground --check raised
     esac
     exec \"$REAL\" \"$@\"";
@@ -365,7 +365,7 @@ fn a_build_that_cannot_take_over_changes_nothing() {
         ),
         (
             fake(&daemon, "formats", raised),
-            "it reads handover format 1, the daemon writes 2",
+            "it reads handover format 2, the daemon writes 3",
         ),
         (corrupt, "can't run"),
         (daemon.0.join("gone"), "gone: No such file or directory"),

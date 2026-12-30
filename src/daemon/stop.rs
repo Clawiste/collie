@@ -1,10 +1,12 @@
 use super::history::record;
 use super::remote::remote_stop;
+use super::remote_copy::STOPPING;
+use super::update::{Doing, Working};
 use super::{Proc, Shared, St, now_ms};
 use crate::builds;
 use std::mem;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 use tokio::process::Command as AsyncCommand;
 use tokio::time::sleep;
@@ -68,6 +70,7 @@ pub(super) fn survivors(
 /// Removes matching processes, records the live ones in the history, releases their leases and
 /// kills their process groups; those on the `[remote]`, ended ones too, are stopped there.
 pub(super) async fn stop_where(daemon: &Shared, pred: impl Fn(&Proc) -> bool) -> Vec<String> {
+    let remote_now = builds::remote(&builds::config_path());
     let gone: Vec<Proc> = {
         let mut st = daemon.lock();
         let (gone, keep): (Vec<_>, _) =
@@ -82,6 +85,15 @@ pub(super) async fn stop_where(daemon: &Shared, pred: impl Fn(&Proc) -> bool) ->
                 (St::Stopped, None, Some(15_i32), None, Some(now_ms()), false);
             record(&daemon.dir, &copy);
         }
+        let there = gone.iter().filter(|proc| {
+            remote_now.is_some()
+                && !proc.ended()
+                && proc.remote.as_ref().is_some_and(|run| run["id"].is_string())
+        });
+        STOPPING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(there.map(|proc| proc.id.clone()));
         let ids: Vec<u64> = gone.iter().flat_map(|proc| proc.leases.clone()).collect();
         let of_gone =
             |owner: &Option<String>| gone.iter().any(|proc| owner.as_ref() == Some(&proc.id));
@@ -108,20 +120,26 @@ pub(super) async fn stop_where(daemon: &Shared, pred: impl Fn(&Proc) -> bool) ->
         .filter_map(|proc| Some((proc, proc.remote.as_ref()?["id"].as_str()?.to_owned())))
         .collect();
     if !there.is_empty()
-        && let Some(configured) = builds::remote(&builds::config_path())
+        && let Some(configured) = remote_now
     {
         let stops: Vec<_> = there
             .into_iter()
             .map(|(proc, rid)| {
-                let (owned, remote, target, holder) = (
+                let (owned, remote, target, holder, id) = (
                     Arc::clone(daemon),
                     configured.clone(),
                     proc.spec.clone(),
                     proc.holder.clone(),
+                    proc.id.clone(),
                 );
-                tokio::spawn(
-                    async move { remote_stop(&owned, &remote, &target, &holder, &rid).await },
-                )
+                let working = Working::begin(daemon, "remote stop", Some(&holder), Doing::Works);
+                tokio::spawn(async move {
+                    if remote_stop(&owned, &remote, &target, &holder, &rid).await {
+                        let mut stopping = STOPPING.lock().unwrap_or_else(PoisonError::into_inner);
+                        _ = stopping.remove(&id);
+                    }
+                    drop(working);
+                })
             })
             .collect();
         if daemon.lock().stopping {

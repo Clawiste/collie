@@ -21,8 +21,8 @@ pub(super) fn scratch() -> PathBuf {
     drop(fs::remove_dir_all(&dir));
     fs::create_dir_all(&dir).unwrap();
     // Above the scratch dir rather than in it, which some tests list: what runs under it never sees
-    // the repo's tasks.
-    fs::write(tmp.join("collie.toml"), "").unwrap();
+    // the repo's tasks, nor its `offload = false`.
+    fs::write(tmp.join("collie.toml"), "offload = true\n").unwrap();
     dir
 }
 
@@ -118,6 +118,7 @@ pub(super) fn my_app(id: &str, leases: Vec<u64>, sim: &Lease, launched: bool) ->
         usage: None,
         awaits_slot: false,
         remote: None,
+        not_copied_back: None,
         ending: None,
         forward: None,
         spec: target,

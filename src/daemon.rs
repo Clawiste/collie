@@ -65,12 +65,14 @@ mod wait;
 
 use feed::Feed;
 use leases::Leases;
+use remote_copy::LostFiles;
 use update::Swap;
 
 pub(crate) use feed::ascii;
 pub(crate) use handover::check_handover;
 #[cfg(test)]
 pub(crate) use output::group;
+pub(crate) use remote_copy::lost_files;
 pub(crate) use serve::{resume, start, wait_gone};
 pub(crate) use update::can_be_held;
 
@@ -359,6 +361,9 @@ struct Proc {
     /// Runs on the `[remote]` as `{"name": <its host>, "id": <its process there>}`, this one
     /// mirroring it; `id` is null while a queued process is moving there. Null when it runs here.
     remote: Option<Value>,
+    /// The project files that changed in its copy on the `[remote]` while it ran there, `{"count",
+    /// "files": [<the first 5>], "with": [<targets that ran there too>]}`; null when none did.
+    not_copied_back: Option<LostFiles>,
     /// The state `finish` gives it, only ever `TimedOut` or `Stopped`: its run phase outlived its
     /// kill limit and is being killed, or its twin on the `[remote]` ended `stopped`. Not the state
     /// itself before then, which would count as ended while the process still lives.
