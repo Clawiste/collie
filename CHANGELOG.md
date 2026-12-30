@@ -52,6 +52,9 @@ together: move the daemon to the new build after an upgrade, with `collie daemon
 - In `collie tui`, a run under "recent" from a worktree inside the repo's folder, such as
   `.claude/worktrees/x`, now says its branch like one from a worktree beside the repo, so it no
   longer looks like the repo's own.
+- In `collie tui`, a live run from a worktree inside the repo's folder is now under "other worktrees"
+  with that worktree's folder, not under "yours" or "agents" like the repo's own. Live runs of other
+  worktrees and projects name the worktree's folder, also when the target is in a subfolder of it.
 - In `collie tui`, `r` on a run of a deleted folder could start a target of the same name from a
   folder above it. It is now refused, and the message names the folder.
 - `run`, `exec`, `history` and `status --json` show the git dir that all worktrees of a process's repo

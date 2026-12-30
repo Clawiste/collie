@@ -1,5 +1,5 @@
 use super::fmt::text;
-use super::sidebar::{about, remote_slots};
+use super::sidebar::{about, remote_slots, worktree_folder};
 use super::state::inside;
 use super::{Act, App, Focus, Item, Recent, RunRow, SECTIONS};
 use crate::daemon::At as _;
@@ -10,16 +10,16 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// `it`'s section given its latest process `current`: outside the worktree `root` (resolved) it is
-/// `elsewhere`; in it, an agent's (herdr names its agent, or a Claude Code session holds it) is
+/// `it`'s section given its latest process `current`: unless it is this worktree's `own`, it is
+/// `elsewhere`; else an agent's (herdr names its agent, or a Claude Code session holds it) is
 /// `agents`, except that a local target returns to `yours` once the agent's run ends.
-fn section(root: &Path, it: &Item, current: Option<&Value>) -> &'static str {
+fn section(own: bool, it: &Item, current: Option<&Value>) -> &'static str {
     let agent = current.is_some_and(|proc| {
         proc["agent"].is_string() || text(&proc["holder"]).starts_with("claude:")
     });
     let live = current
         .is_some_and(|proc| matches!(text(&proc["state"]), "running" | "building" | "queued"));
-    if !it.local && !inside(root, &it.dir) {
+    if !it.local && !own {
         "elsewhere"
     } else if agent && (live || !it.local) {
         "agents"
@@ -48,7 +48,7 @@ impl App {
                     dir: text(&proc["dir"]).into(),
                     local: false,
                 };
-                (self.place(proc, section(&self.root, &it, Some(proc))), proc.clone())
+                (self.place(proc, section(self.own(proc), &it, Some(proc))), proc.clone())
             })
             .collect();
         running.sort_by_key(|(section, _)| SECTIONS.iter().position(|x| x == section));
@@ -82,19 +82,12 @@ impl App {
             })
             .collect();
         let label = |run: &Value| {
-            let dir = Path::new(text(&run["dir"]));
             let name = text(&run["target"]);
-            let worktree = run["worktree"].as_str().map(Path::new);
-            let in_git = self.repo(&self.root).is_some();
-            let own = match worktree {
-                Some(of_run) if in_git => of_run == self.root,
-                _ => inside(&self.root, dir),
-            };
-            if own {
+            if self.own(run) {
                 return name.to_owned();
             }
-            let of_dir = worktree.unwrap_or(dir).file_name().unwrap_or_default().to_string_lossy();
-            format!("{name} {}", run["branch"].as_str().unwrap_or(&of_dir))
+            let folder = worktree_folder(run);
+            format!("{name} {}", run["branch"].as_str().unwrap_or(&folder))
         };
         // Runs that ended since don't push the picked one out of the group.
         let kept = self
@@ -254,6 +247,15 @@ impl App {
         self.runs = runs;
     }
 
+    /// Whether `run` belongs to this worktree, by the worktree stored with it: one inside this
+    /// one's folder is another. By its dir when none is stored, or when the pane is outside git.
+    fn own(&self, run: &Value) -> bool {
+        match run["worktree"].as_str() {
+            Some(worktree) if self.repo(&self.root).is_some() => Path::new(worktree) == self.root,
+            _ => inside(&self.root, Path::new(text(&run["dir"]))),
+        }
+    }
+
     /// `section` as `section()` gives it, with `elsewhere` split into the repo's other worktrees
     /// and other projects. `run`'s repo is the one stored when it started, else its dir's.
     fn place(&self, run: &Value, section: &'static str) -> &'static str {
@@ -306,7 +308,8 @@ mod tests {
                 "holder": holder, "agent": agent, "state": state
             })
         };
-        let section_of = |item: &Item, run: Option<Value>| section(root, item, run.as_ref());
+        let section_of =
+            |item: &Item, run: Option<Value>| section(inside(root, &item.dir), item, run.as_ref());
         // A target: idle or the human's run is yours, an agent's live run is the agents', and it
         // returns once ended.
         assert_eq!(section_of(&it("/w/repo", true), None), "yours");
@@ -359,14 +362,12 @@ mod tests {
         drop(fs::remove_dir_all(&tmp));
         fs::create_dir_all(tmp.join("repo/sub")).unwrap();
         symlink(tmp.join("repo"), tmp.join("link")).unwrap();
-        let via = |dir: &Path| Item { dir: dir.into(), ..it("", false) };
-        let mine = Some(make_proc("w1:p1", None, "running"));
-        assert_eq!(section(&tmp.join("repo"), &via(&tmp.join("link/sub")), mine.as_ref()), "yours");
+        assert!(inside(&tmp.join("repo"), &tmp.join("link/sub")));
         // `App` resolves its root once; a root reached through the link resolves to the repo.
         let link_root = fs::canonicalize(tmp.join("link")).unwrap();
-        assert_eq!(section(&link_root, &via(&tmp.join("repo/sub")), mine.as_ref()), "yours");
-        assert_eq!(section(&link_root, &via(&tmp.join("link/sub")), mine.as_ref()), "yours");
-        assert_eq!(section(&link_root, &via(&tmp), mine.as_ref()), "elsewhere");
+        assert!(inside(&link_root, &tmp.join("repo/sub")));
+        assert!(inside(&link_root, &tmp.join("link/sub")));
+        assert!(!inside(&link_root, &tmp));
     }
 
     #[test]
@@ -541,6 +542,75 @@ mod tests {
                 ("other worktrees", "live-ours"),
                 ("other projects", "live-theirs")
             ]
+        );
+    }
+
+    #[test]
+    fn a_live_run_is_grouped_by_its_worktree_and_named_by_that_worktrees_folder() {
+        let groups = |root: &str, repo: Option<&str>, runs: &[(&str, Option<&str>, &str)]| {
+            let mut app = App::new(mpsc::channel().0, root.into());
+            app.repos.borrow_mut().extend([(root.into(), repo.map(PathBuf::from))]);
+            let procs: Vec<Value> = runs
+                .iter()
+                .map(|(dir, worktree, holder)| {
+                    let stored = if *dir == "/w/other/app" {
+                        Some("/w/other/.git")
+                    } else {
+                        repo
+                    };
+                    json!({"id": dir, "target": "hi", "dir": dir, "worktree": worktree,
+                        "repo": stored, "holder": holder, "state": "running", "ended_at": null})
+                })
+                .collect();
+            app.status = json!({"processes": procs});
+            app.rebuild_items();
+            let mut found: Vec<(&str, String, String)> = vec![];
+            for row in &app.running {
+                if let RunRow::Run(section, proc) = row {
+                    found.push((section, text(&proc["id"]).to_owned(), String::new()));
+                } else if let (RunRow::About(about), Some(last)) = (row, found.last_mut()) {
+                    last.2.clone_from(about);
+                }
+            }
+            found
+        };
+        let row = |section: &'static str, dir: &str, about: &str| {
+            (section, dir.to_owned(), about.to_owned())
+        };
+        let (person, agent) = ("w1:p1", "claude:s1");
+        let (nested, by_agent) = ("/w/repo/.claude/worktrees/x", "/w/repo/.claude/worktrees/y");
+        let older = "/w/repo/.claude/worktrees/z";
+        let in_nested = format!("{nested}/app");
+        let runs = [
+            (nested, Some(nested), person),
+            (&*in_nested, Some(nested), person),
+            (by_agent, Some(by_agent), agent),
+            ("/w/fix/app", Some("/w/fix"), person),
+            ("/w/other/app", Some("/w/other"), person),
+            ("/w/repo", Some("/w/repo"), person),
+            ("/w/repo/crates/a", Some("/w/repo"), person),
+            ("/w/repo/crates/b", Some("/w/repo"), agent),
+            (older, None, person),
+        ];
+        assert_eq!(
+            groups("/w/repo", Some("/w/repo/.git"), &runs),
+            [
+                row("yours", "/w/repo", person),
+                row("yours", "/w/repo/crates/a", person),
+                row("yours", older, person),
+                row("agents", "/w/repo/crates/b", agent),
+                row("other worktrees", nested, "x \u{b7} w1:p1"),
+                row("other worktrees", &in_nested, "x \u{b7} w1:p1"),
+                row("other worktrees", by_agent, "y \u{b7} claude:s1"),
+                row("other worktrees", "/w/fix/app", "fix \u{b7} w1:p1"),
+                row("other projects", "/w/other/app", "other \u{b7} w1:p1"),
+            ],
+            "a run without a stored worktree goes by its dir"
+        );
+        assert_eq!(
+            groups("/w/plain", None, &[("/w/plain/sub", Some("/w/plain/sub"), person)]),
+            [row("yours", "/w/plain/sub", person)],
+            "a subfolder of a pane outside git"
         );
     }
 
