@@ -130,7 +130,7 @@ enum Recent {
 }
 
 /// A row of the running block: see `rebuild_running`. A finished run comes with its label: its
-/// name, then its branch (else its dir) when it ran in another worktree.
+/// name, then its branch (else its worktree's folder) when it ran in another worktree.
 enum RunRow {
     Section(&'static str),
     Gap,
