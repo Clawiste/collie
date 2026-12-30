@@ -101,7 +101,8 @@ or `ADMIN` for them. When it says anything else, or you can't tell, follow
   nothing is in the way (`blocks`) and holds new runs meanwhile (`holds_runs`);
   `daemon/update_swap.rs` tries the new build out, writes the handover and execs.
   Work that a new build can't pick up joins `blocks`; a new method that starts a process
-  joins `can_be_held`; one called from a run the update waits for isn't held (`awaits_run`). `serve`
+  joins `can_be_held`; one called from a run the update waits for isn't held (`awaits_run`). New work
+  that waits says how it resumes: the params to change go into `moving`. `serve`
   resumes from the handover, also when the exec failed. `daemon/handover.rs` is what one build gives
   the next: its shape, its format number, and the descriptors in it.
 - A process the daemon starts that may run long, or leave one behind that does, is started through
@@ -322,6 +323,10 @@ the same change.
   streams `{"event": …}` lines, and `daemon.update` a `waiting` one each time what it waits for
   changes, then `swapping`. A held run whose client closes its writing side, as `--wait` does at its
   deadline, is answered with `timeout` and never starts.
+- A request refused because the daemon moves to another build gets `resend` beside its `error`: the
+  params to change before sending it again, `{}` for none. A `timeout_ms` in it is what is left of
+  a waiting limit, less the time until it is sent again. Only `resend` permits sending a request
+  again; after a connection that just ended, the request may have run. `subscribe` gets none.
 - `events` (`daemon/feed.rs`) answers what changed since a cursor. `daemon/desktop.rs` sends the same
   messages, and takes the same requests except `daemon.stop`, `daemon.update` and the streaming
   ones, over a TCP port on 127.0.0.1, off by default. The messages are described in

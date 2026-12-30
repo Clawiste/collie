@@ -493,7 +493,7 @@ struct App {
 /// polls for, or a reconnect) picks a fixed file up.
 /// `start` as in `request_with`.
 fn targets_event(start: bool) -> Value {
-    match request_with("targets", json!({}), start) {
+    match request_with("targets", json!({}), start, true) {
         Ok(reply) => json!({"event": "targets", "data": reply.at("targets"), "msg": ""}),
         Err(err) => {
             let fix = if err.downcast_ref::<Coded>().is_some_and(|coded| coded.0 == "bad_config") {
@@ -562,7 +562,7 @@ pub(crate) fn run() -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let app_tx = tx.clone();
     let poll_tx = tx.clone();
-    let events = send_with("subscribe", json!({}), true, None)?;
+    let events = send_with("subscribe", json!({}), true, true, None)?;
     // Targets come and go without the daemon hearing of it: an Xcode project has none until its
     // workspace exists (a new worktree, before `tuist generate`), a scheme is added, collie.toml is
     // fixed or broken.
@@ -583,7 +583,7 @@ pub(crate) fn run() -> Result<()> {
             // replace the stale state.
             while pending.is_none() {
                 thread::sleep(Duration::from_secs(1));
-                pending = send_with("subscribe", json!({}), false, None).ok();
+                pending = send_with("subscribe", json!({}), false, true, None).ok();
             }
             if tx.send(targets_event(false)).is_err() {
                 return;
@@ -670,7 +670,7 @@ fn poll_targets(tx: &mpsc::Sender<Value>) {
     loop {
         thread::sleep(Duration::from_secs(2));
         // Without `sims`, which would rerun simctl on every ask.
-        let now = match request_with("targets", json!({"sims": false}), false) {
+        let now = match request_with("targets", json!({"sims": false}), false, true) {
             Ok(reply) => Some(reply.at("targets").clone()),
             Err(err) if err.downcast_ref::<Coded>().is_some() => Some(format!("{err:#}").into()),
             Err(_) => None,

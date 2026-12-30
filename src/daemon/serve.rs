@@ -341,8 +341,8 @@ async fn serve(
     let (knobs, config_error) = builds::knobs(&builds::config_path(), cores);
     let mut new_slots = Slots::new(knobs, cores, ram);
     new_slots.config_error = config_error;
-    // Waiters for a slot don't survive: their connection died with the old daemon, and a hook
-    // carries on without one.
+    // Waiters for a slot don't survive: their connection died with the old daemon. After an update
+    // their client asks again; after a restart a hook carries on without one.
     let (leases, slots) = task::spawn_blocking(move || {
         seat_build_dibs(&mut loaded_leases, &mut new_slots, started);
         (loaded_leases, new_slots)

@@ -50,7 +50,7 @@ pub(crate) fn build(daemon: &Daemon, name: &str, later: u64) -> PathBuf {
     fs::canonicalize(copy).unwrap()
 }
 
-fn fake(daemon: &Daemon, name: &str, script: &str) -> PathBuf {
+pub(crate) fn fake(daemon: &Daemon, name: &str, script: &str) -> PathBuf {
     let real = build(daemon, &format!("{name}-real"), 60);
     let path = daemon.0.join(name);
     let head = format!("#!/bin/sh\nREAL='{}'\ncd '{}'\n", real.display(), daemon.0.display());
@@ -78,7 +78,7 @@ fn collie_of(binary: &Path, daemon: &Daemon, args: &[&str]) -> (bool, Value) {
     (out.status.success(), serde_json::from_slice(&text).unwrap_or(Value::Null))
 }
 
-fn ask(daemon: &Daemon, binary: &Path) -> Vec<Value> {
+pub(crate) fn ask(daemon: &Daemon, binary: &Path) -> Vec<Value> {
     let mut stream = UnixStream::connect(daemon.0.join("collie.sock")).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(40))).unwrap();
     let params = json!({"binary": binary, "holder": "t:p1", "cwd": "/"});
@@ -531,6 +531,7 @@ fn a_daemon_told_to_stop_while_it_closes_down_answers_and_stops_its_servers() {
     fs::write(repo.join("leave.py"), LEAVE).unwrap();
     drop(start(&daemon, &repo, &["run", "quiet"]));
     let pid = pid_of(&daemon, "quiet");
+    let id = row(&daemon, "quiet")["id"].take();
     let own_pid = daemon_pid(&daemon);
     let script = "if [ -e checked ]; then
         while [ ! -e signalled ]; do sleep 0.05; done
@@ -546,9 +547,17 @@ fn a_daemon_told_to_stop_while_it_closes_down_answers_and_stops_its_servers() {
     until("it left a process", || repo.join("left").exists());
     let frames = thread::scope(|scope| {
         let asking = scope.spawn(|| ask(&daemon, &binary));
-        let mut refused = String::new();
-        _ = BufReader::new(&waiting).read_line(&mut refused).unwrap();
-        assert!(refused.contains("moving to another build"), "{refused}");
+        let mut frames = BufReader::new(&waiting)
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap());
+        let moving = json!({"code": "unavailable",
+            "message": "the daemon is moving to another build; run it again"});
+        let refused = frames.next().unwrap();
+        assert_eq!((&refused["error"], &refused["resend"]), (&moving, &json!({"target": id})));
+        let status = json!({"id": 2_i32, "method": "status", "params": {}});
+        writeln!(&waiting, "{status}").unwrap();
+        let late = frames.next().unwrap();
+        assert_eq!((&late["error"], &late["resend"]), (&moving, &json!({})), "a late request");
         kill("-TERM", &own_pid);
         fs::write(daemon.0.join("signalled"), "").unwrap();
         asking.join().unwrap()

@@ -18,41 +18,64 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 fn waiting_clients_are_told_to_run_it_again() {
     let daemon = Daemon::new("update-clients");
     let repo = app(&daemon, &[("count", COUNT)]);
-    drop(start(&daemon, &repo, &["run", "count"]));
+    let id = start(&daemon, &repo, &["run", "count"])["id"].take();
     let (held, dib) = daemon.collie("t:p2", &["dibs", "acquire", "port"]);
     assert!(held, "{dib}");
+    let port = json!({"resource": "port", "preferred": dib["port"], "wait": true});
+    let mut limited_port = port.clone();
+    limited_port["timeout_ms"] = 60_000_i32.into();
     let waiting = [
         ("wait", json!({"target": "count", "until": "exited"})),
+        ("wait", json!({"target": "count", "until": "exited", "timeout_ms": 60_000_i32})),
         ("logs", json!({"target": "count", "follow": true})),
         ("subscribe", json!({})),
-        (
-            "lease.acquire",
-            json!({"resource": "port", "preferred": dib["port"], "wait": true}),
-        ),
+        ("lease.acquire", port),
+        ("lease.acquire", limited_port),
     ];
     // Sent before the update connects, so the daemon takes them up before it.
-    let clients = waiting.map(|(method, mut params)| {
+    let mut clients = waiting.map(|(method, mut params)| {
         params["holder"] = "t:p1".into();
         params["cwd"] = repo.to_str().into();
         let mut stream = UnixStream::connect(daemon.0.join("collie.sock")).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
         writeln!(stream, "{}", json!({"id": 1_i32, "method": method, "params": params})).unwrap();
-        (method, stream)
+        (method, BufReader::new(stream))
     });
+    let first = next_answer(&mut clients[2].1);
+    assert_eq!(first["event"], "log", "the follow shows a line: {first}");
     let (ok, moved) = update(&daemon, &build(&daemon, "second", 60));
     assert!(ok, "{moved}");
+    let mut resends = vec![];
     for (method, stream) in clients {
-        let mut frames = BufReader::new(stream).lines().map(|line| {
-            let frame: Value = serde_json::from_str(&line.unwrap()).unwrap();
-            frame["error"].clone()
-        });
+        let mut frames = stream
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap());
+        let refused = frames.find(|frame| !frame["error"].is_null()).unwrap();
         assert_eq!(
-            frames.find(|error| !error.is_null()),
-            Some(json!({"code": "unavailable",
-                "message": "the daemon is moving to another build; run it again"})),
+            refused["error"],
+            json!({"code": "unavailable",
+                "message": "the daemon is moving to another build; run it again"}),
             "{method}"
         );
+        resends.push(refused["resend"].clone());
     }
+    for limited in [1, 5] {
+        let left = resends[limited]["timeout_ms"].take().as_u64().unwrap();
+        assert!((1..60_000).contains(&left), "{left} ms are left");
+    }
+    let cursor = resends[2]["resume"].take();
+    let (run, offset) = cursor.as_str().unwrap().split_once('@').unwrap();
+    assert_eq!(run, id.as_str().unwrap());
+    assert!(offset.parse::<u64>().unwrap() > 0, "where the follow was: {cursor}");
+    let expected = [
+        json!({"target": id}),
+        json!({"target": id, "timeout_ms": null}),
+        json!({"resume": null}),
+        Value::Null,
+        json!({}),
+        json!({"timeout_ms": null}),
+    ];
+    assert_eq!(resends, expected);
     let dibs = frame_of(&daemon, "status")["result"]["leases"].take();
     assert_eq!(dibs.as_array().unwrap().len(), 1, "the refused waiter holds nothing: {dibs}");
     assert_eq!(dibs[0]["holder"], "t:p2");
@@ -224,12 +247,14 @@ fn a_waiting_update_goes_on_once_nothing_is_in_the_way() {
     let said = fs::read_to_string(daemon.0.join("said")).unwrap();
     assert_eq!(said, "", "nothing about the wait with --json");
     for (params, mut answers) in waiting {
+        let refused = next_answer(&mut answers);
         assert_eq!(
-            next_answer(&mut answers)["error"],
+            refused["error"],
             json!({"code": "unavailable", "message": "the daemon is moving to another build and \
                 started nothing; run it again"}),
             "{params}"
         );
+        assert_eq!(refused["resend"], json!({}), "{params}");
     }
     assert_eq!(row(&daemon, "quiet"), before);
     assert!(!targets(&daemon).contains(&"late".into()), "it started nothing");

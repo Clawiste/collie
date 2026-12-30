@@ -28,14 +28,18 @@ impl Daemon {
         let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
         let dir = tmp.join(name);
         // A daemon an earlier, crashed run left here would outlive its deleted dir.
-        drop(
+        let stop = || {
             Command::new(env!("CARGO_BIN_EXE_collie"))
                 .args(["daemon", "stop"])
                 .env("COLLIE_STATE_DIR", &dir)
                 .env("HERDR_SOCKET_PATH", dir.join("no-herdr.sock"))
                 .env_remove("HERDR_PANE_ID")
-                .output(),
-        );
+                .output()
+        };
+        drop(stop());
+        if fs::rename(dir.join("behind.sock"), dir.join("collie.sock")).is_ok() {
+            drop(stop());
+        }
         drop(fs::remove_dir_all(&dir));
         fs::create_dir_all(&dir).unwrap();
         // Above every test's dir, which some tests list: their work repos never see the repo's own

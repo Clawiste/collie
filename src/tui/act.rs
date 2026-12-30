@@ -6,7 +6,7 @@ use super::{
 };
 use crate::daemon::{At as _, Coded, who};
 use crate::eco::Level;
-use crate::{holder, request, send};
+use crate::{holder, request_with, send};
 use anyhow::Context as _;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -470,7 +470,7 @@ impl App {
                 };
                 let release = matches!(act, Act::Release(_));
                 let method = if release { "lease.release" } else { "lease.renew" };
-                self.msg = match request(method, json!({"id": id})) {
+                self.msg = match request_with(method, json!({"id": id}), true, false) {
                     Ok(_) if release => {
                         self.run_sel = RunSel::Shown;
                         format!("released {label}{also}")

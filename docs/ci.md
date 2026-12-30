@@ -27,8 +27,8 @@ ACTIONS_RUNNER_HOOK_JOB_COMPLETED=/abs/path/job-completed.sh
   slot is freed within about 5 s of it exiting (a cancelled job included), even if the completed
   hook never runs.
 - `|| …`: a failing hook can fail the job, and collie being down must never break CI; the job then
-  runs without a slot. A job waiting for a slot when the daemon restarts or is updated carries on
-  without one too.
+  runs without a slot. A job waiting for a slot when the daemon restarts carries on without one too;
+  after an update it queues again, perhaps at another place.
 - Absolute paths: the runner's `PATH` may lack `~/.local/bin`.
 - The runner must run as your own macOS user, with the same `HOME` (and `COLLIE_STATE_DIR`, if set):
   the socket is per user and state dir, and another account would get a daemon and a queue of its

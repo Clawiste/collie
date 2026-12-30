@@ -2,7 +2,7 @@ use super::methods::send;
 use super::remote_copy::{safe_dir, sync_for};
 use super::remote_watch::refusal;
 use super::sims::on_stored_physical;
-use super::update::{Doing, Working};
+use super::update::{Doing, Working, can_be_held};
 use super::{At as _, Coded, Proc, Shared, VERSION, coded, home, now_ms, toplevel};
 use crate::builds;
 use crate::eco::{self, Target};
@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -192,7 +193,8 @@ pub(super) fn remote_sock(daemon: &Shared, remote: &builds::Remote) -> PathBuf {
 /// code, or an error when nothing answers. Coded errors only when the request surely didn't run
 /// there: its daemon refused it, or nothing took the connection (`unreachable`). Otherwise (no
 /// answer in time, EOF: the ssh forward accepts connections whether or not a daemon listens behind
-/// it) it may have.
+/// it) it may have. While that daemon moves to another build it asks again, but for what an update
+/// holds, which goes back to the queue here.
 pub(super) async fn remote_call(
     sock: &Path,
     method: &str,
@@ -200,24 +202,46 @@ pub(super) async fn remote_call(
     limit: Duration,
 ) -> Result<Value> {
     let call = async {
-        let stream = UnixStream::connect(sock).await.map_err(|err| {
-            coded("unreachable", format!("connecting to {}: {err}", sock.display()))
-        })?;
-        let (reader, mut w) = stream.into_split();
-        send(&mut w, &json!({"id": 1_i32, "method": method, "params": params})).await?;
-        let line = BufReader::new(reader)
-            .lines()
-            .next_line()
-            .await?
-            .context("its daemon doesn't answer")?;
-        let value: Value = serde_json::from_str(&line)?;
-        if let Some(error) = value.get("error") {
-            return Err(coded(
-                error["code"].as_str().unwrap_or("error"),
-                error["message"].as_str().unwrap_or_default(),
-            ));
+        let mut asked = params.clone();
+        let mut again = false;
+        loop {
+            let stream = match UnixStream::connect(sock).await {
+                Ok(stream) => stream,
+                Err(err) if again && err.kind() == ErrorKind::ConnectionRefused => {
+                    time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+                Err(err) => {
+                    let why = format!("connecting to {}: {err}", sock.display());
+                    return Err(coded("unreachable", why));
+                }
+            };
+            let (reader, mut w) = stream.into_split();
+            send(&mut w, &json!({"id": 1_i32, "method": method, "params": asked})).await?;
+            let line = BufReader::new(reader)
+                .lines()
+                .next_line()
+                .await?
+                .context("its daemon doesn't answer")?;
+            let value: Value = serde_json::from_str(&line)?;
+            if let Some(resend) = value.at("resend").as_object()
+                && !can_be_held(method, params)
+            {
+                for (key, changed) in resend {
+                    *asked.at_mut(key) = changed.clone();
+                }
+                again = true;
+                time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+            if let Some(error) = value.get("error") {
+                return Err(coded(
+                    error["code"].as_str().unwrap_or("error"),
+                    error["message"].as_str().unwrap_or_default(),
+                ));
+            }
+            return Ok(value);
         }
-        Ok(value)
     };
     time::timeout(limit, call)
         .await
@@ -504,6 +528,8 @@ mod tests {
     use crate::daemon::slots::Slot;
     use crate::daemon::testkit::*;
     use std::sync::{Arc, Mutex};
+    use std::{env, fs, process};
+    use tokio::net::UnixListener;
     use tokio::sync::Notify;
     use tokio::sync::broadcast;
 
@@ -794,6 +820,41 @@ mod tests {
             "/w/apps is in no git checkout, and only those are copied to mini: run it from inside \
             one"
         );
+    }
+
+    #[tokio::test]
+    async fn a_remote_that_updates_is_asked_again_but_not_to_run() {
+        let sock = env::temp_dir().join(format!("collie-resend-{}.sock", process::id()));
+        let refusal = json!({"id": 1_i32, "error": {"code": "unavailable", "message": "moving"},
+            "resend": {"target": "a-1"}});
+        let params = json!({"target": "a", "all": true});
+        for method in ["tests", "run"] {
+            let listener = UnixListener::bind(&sock).unwrap();
+            let frames = [refusal.clone(), json!({"id": 1_i32, "result": "done"})];
+            let serving = tokio::spawn(async move {
+                let mut requests = vec![];
+                for frame in frames {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let (reader, mut writer) = stream.into_split();
+                    let line = BufReader::new(reader).lines().next_line().await.unwrap().unwrap();
+                    requests.push(serde_json::from_str::<Value>(&line).unwrap()["params"].take());
+                    send(&mut writer, &frame).await.unwrap();
+                }
+                requests
+            });
+            let answer = remote_call(&sock, method, &params, Duration::from_secs(20)).await;
+            drop(fs::remove_file(&sock));
+            if method == "tests" {
+                assert_eq!(answer.unwrap()["result"], "done");
+                let requests = serving.await.unwrap();
+                assert_eq!(requests[1], json!({"target": "a-1", "all": true}), "{requests:?}");
+            } else {
+                serving.abort();
+                let err = answer.unwrap_err();
+                let refused = err.downcast_ref::<Coded>().unwrap();
+                assert_eq!(refused.0, "unavailable", "it goes back to the queue here");
+            }
+        }
     }
 
     #[tokio::test]

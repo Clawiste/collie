@@ -13,7 +13,7 @@ use super::update::{closed, ready, working};
 use super::update_swap::Update;
 use super::wait::wait;
 use super::{
-    At as _, Coded, Daemon, Shared, VERSION, coded, home, newest, now_ms, select, toplevel,
+    At as _, Coded, Daemon, Moving, Shared, VERSION, coded, home, newest, now_ms, select, toplevel,
 };
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
@@ -161,13 +161,19 @@ pub(super) fn answer(daemon: &Daemon, id: &Value, res: Result<Value>) -> Value {
             json!({"id": id, "result": result, "built": daemon.built, "version": VERSION})
         }
         Err(err) => {
-            let code = err.downcast_ref::<Coded>().map_or("error", |coded| &coded.0);
-            json!({
+            let moving = err.downcast_ref::<Moving>();
+            let other = if moving.is_some() { "unavailable" } else { "error" };
+            let code = err.downcast_ref::<Coded>().map_or(other, |coded| &coded.0);
+            let mut frame = json!({
                 "id": id,
                 "error": {"code": code, "message": format!("{err:#}")},
                 "built": daemon.built,
                 "version": VERSION
-            })
+            });
+            if let Some(Moving(_, resend)) = moving {
+                *frame.at_mut("resend") = resend.clone();
+            }
+            frame
         }
     }
 }
