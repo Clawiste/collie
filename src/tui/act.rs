@@ -286,12 +286,26 @@ impl App {
     /// and answered in the background, since an update may hold it for long.
     fn run_target(&mut self, it: Item, only: Vec<String>, take: bool) {
         self.prompt = None;
+        // `run` goes by name, so it would restart the target's live run. `Take` is the answer to a
+        // question about that very run.
+        let ended = self.shown().is_some_and(|proc| !proc["ended_at"].is_null());
+        let live = |proc: &Value| {
+            matches!(text(&proc["state"]), "running" | "building" | "queued")
+                && proc["scope"] != "build-only"
+                && of(proc, &it)
+        };
+        let mut procs = self.status.at("processes").as_array().into_iter().flatten();
+        if !take && ended && procs.any(live) {
+            self.msg = format!("this run of {} has ended: a newer one is live", it.name);
+            return;
+        }
         let env: HashMap<_, _> = env::vars().collect();
         if self.starting.iter().any(|(other, _)| *other == it) {
             return;
         }
         let params = json!({"env": env, "take": take, "only": only, "target": it.name,
             "cwd": it.dir.to_string_lossy()});
+        let from = self.picked_of(&it);
         let sent = send("run", params);
         self.starting.push((it.clone(), only));
         let tx = self.tx.clone();
@@ -307,9 +321,16 @@ impl App {
             };
             let dir = it.dir.to_string_lossy();
             tx.send(json!({"event": "ran", "name": it.name, "dir": dir, "code": code,
-                "error": error}))
+                "error": error, "from": from}))
         };
         drop(thread::spawn(run));
+    }
+
+    /// The id of the picked run when it is one of `it`: what a start of `it` was made from.
+    pub(super) fn picked_of(&self, it: &Item) -> Option<String> {
+        self.picked()
+            .filter(|proc| of(proc, it))
+            .map(|proc| text(&proc["id"]).to_owned())
     }
 
     /// The runs an update holds, as the bottom line says it; None: it holds none.
@@ -367,6 +388,14 @@ impl App {
             self.marks.clear();
         }
         self.msg = format!("started {name}{what}");
+        // Unpicked rather than picking the new id: `status` may not have it yet, and
+        // `rebuild_items` drops a picked run it can't find.
+        if let Some(from) = frame.at("from").as_str()
+            && self.run.as_deref() == Some(from)
+        {
+            (self.sel, self.run) = (Some(it), None);
+            self.sync();
+        }
     }
 
     /// `act`'s `Stop` of `it`, unless the run on show is one that ended.
@@ -651,6 +680,11 @@ impl App {
             _ => self.input = None,
         }
     }
+}
+
+/// Whether `proc` is a run of `it`.
+fn of(proc: &Value, it: &Item) -> bool {
+    text(&proc["target"]) == it.name && text(&proc["dir"]) == it.dir.to_string_lossy()
 }
 
 /// Whether picking `picked`, while `before` was the loaded process, opens the tests tab: only for
