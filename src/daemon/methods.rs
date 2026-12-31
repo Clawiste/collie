@@ -276,11 +276,12 @@ pub(super) async fn conn(daemon: Shared, stream: UnixStream, end: mpsc::Sender<O
                 working(&daemon, method, params, left(&mut lines), work).await
             }
         };
-        if tell(&daemon, &mut w, &answer(&daemon, id, res)).await.is_err() {
-            return;
-        }
+        let sent = tell(&daemon, &mut w, &answer(&daemon, id, res)).await;
         if method == "daemon.stop" {
             drop(end.send(None).await);
+            return;
+        }
+        if sent.is_err() {
             return;
         }
     }

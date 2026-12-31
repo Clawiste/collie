@@ -1,14 +1,17 @@
 use crate::harness::{Daemon, until, work_repo};
+use crate::hung::Frozen;
 use crate::update::{ask, build, fake, kill, update};
 use crate::update_wait::waiting_update;
 use pty_process::Size;
 use pty_process::blocking::{Command, Pty, open};
 use serde_json::{Value, json};
-use std::fs;
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::fs::{self, File};
+use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
+use std::net::Shutdown;
 use std::num::NonZero;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::Child;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -50,13 +53,17 @@ impl Pane {
     }
 
     fn shows(&self, text: &str) {
+        self.shows_within(text, Duration::from_secs(20));
+    }
+
+    fn shows_within(&self, text: &str, limit: Duration) {
         let t0 = Instant::now();
         loop {
             let shown = self.terminal.lock().unwrap().screen().contents();
             if shown.contains(text) {
                 return;
             }
-            assert!(t0.elapsed() < Duration::from_secs(20), "no {text:?} in the pane:\n{shown}");
+            assert!(t0.elapsed() < limit, "no {text:?} in the pane:\n{shown}");
             thread::sleep(Duration::from_millis(50));
         }
     }
@@ -247,6 +254,226 @@ fn a_daemon_stopped_while_the_pane_is_open_stays_stopped() {
     });
     pane.press("2");
     pane.shows("all tests");
+    drop(daemon);
+}
+
+#[test]
+fn keys_work_while_the_daemon_hangs_and_the_pane_recovers_after() {
+    let daemon = Daemon::new("pane-hung");
+    let pane = Pane::open(&daemon);
+    pane.shows("\u{25be} not running");
+    pane.press("1lint\r");
+    pane.shows("\u{2606} lint \u{25be} not running");
+    pane.press("r");
+    pane.shows("\u{25b8} recent  lint \u{2713} ");
+    pane.press("1dev\r");
+    pane.shows("\u{2606} dev \u{25be} not running");
+    pane.press("r");
+    pane.shows("listening on ");
+    let frozen = Frozen::new(&daemon);
+    pane.press("P?");
+    pane.shows("? or esc closes");
+    pane.press("?");
+    pane.shows_within("daemon gone", Duration::from_secs(60));
+    drop(frozen);
+    until("the pane reconnects", || {
+        !pane.terminal.lock().unwrap().screen().contents().contains("daemon gone")
+    });
+    pane.shows("\u{25b8} recent  lint \u{2713} ");
+    pane.press("1lint\r");
+    pane.shows("\u{2606} lint \u{25be}");
+    pane.press("1dev\r");
+    pane.shows("listening on ");
+    drop(pane);
+    drop(daemon);
+}
+
+#[test]
+fn one_event_waits_once_and_what_it_skipped_is_asked_again() {
+    let daemon = Daemon::new("pane-history");
+    let pane = Pane::open(&daemon);
+    pane.shows("\u{25be} not running");
+    pane.press("1lint\r");
+    pane.shows("\u{2606} lint \u{25be} not running");
+    pane.press("r");
+    pane.shows("\u{25b8} recent  lint \u{2713} ");
+    pane.press("1dev\r");
+    pane.shows("\u{2606} dev \u{25be} not running");
+    pane.press("r");
+    pane.shows("listening on ");
+    pane.press("3");
+    pane.shows("\u{25be} recent");
+    pane.press("j");
+    pane.shows("\u{2606} lint \u{25be}");
+    let (sock, behind) = (daemon.0.join("collie.sock"), daemon.0.join("behind.sock"));
+    fs::rename(&sock, &behind).unwrap();
+    let listener = UnixListener::bind(&sock).unwrap();
+    let asked = Arc::new(Mutex::new(vec![]));
+    let (seen, real) = (Arc::clone(&asked), behind.clone());
+    drop(thread::spawn(move || {
+        let mut silent = None;
+        while let Ok((client, _)) = listener.accept() {
+            let mut line = String::new();
+            _ = BufReader::new(&client).read_line(&mut line).unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            let method = request["method"].as_str().unwrap().to_owned();
+            if matches!(method.as_str(), "history" | "logs") {
+                seen.lock().unwrap().push(method.clone());
+            }
+            if method == "history" && silent.is_none() {
+                silent = Some(client);
+                continue;
+            }
+            let Ok(server) = UnixStream::connect(&real) else {
+                return;
+            };
+            write!(&server, "{line}").unwrap();
+            drop(thread::spawn(move || io::copy(&mut &server, &mut &client)));
+        }
+    }));
+    let (stopped, reply) = daemon.collie_in(&daemon.0.join("work/shop"), &["stop", "lint"]);
+    assert!(stopped, "{reply}");
+    until("the pane asks for the ended runs", || !asked.lock().unwrap().is_empty());
+    let (ok, lease) = daemon.collie("t:p2", &["dibs", "acquire", "port"]);
+    assert!(ok, "{lease}");
+    pane.shows("\u{2606} dev \u{25be} [running :");
+    pane.shows("listening on ");
+    pane.press("3");
+    pane.shows("\u{25b8} recent  lint \u{2713} ");
+    let order = asked.lock().unwrap().clone();
+    assert_eq!(
+        order[..2],
+        ["history", "history"],
+        "the log waits for the next event: {order:?}"
+    );
+    assert!(order.contains(&"logs".to_owned()), "and is asked for then: {order:?}");
+    fs::rename(&behind, &sock).unwrap();
+    drop(daemon);
+}
+
+#[test]
+fn a_daemon_that_ends_before_it_lists_the_targets_leaves_them_on_show() {
+    let daemon = Daemon::new("pane-keeps-targets");
+    assert!(daemon.collie("t:p1", &["status"]).0, "a daemon runs");
+    let (sock, behind) = (daemon.0.join("collie.sock"), daemon.0.join("behind.sock"));
+    fs::rename(&sock, &behind).unwrap();
+    let listener = UnixListener::bind(&sock).unwrap();
+    let (lists, subscribed) = (Arc::new(AtomicU32::new(1)), Arc::new(Mutex::new(None)));
+    let (asked, stream, real) = (Arc::clone(&lists), Arc::clone(&subscribed), behind.clone());
+    drop(thread::spawn(move || {
+        while let Ok((client, _)) = listener.accept() {
+            let mut line = String::new();
+            _ = BufReader::new(&client).read_line(&mut line).unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            let whole = request["method"] == "targets" && request["params"]["sims"].is_null();
+            if whole && asked.fetch_add(1, Ordering::SeqCst) == 0 {
+                continue;
+            }
+            let Ok(server) = UnixStream::connect(&real) else {
+                return;
+            };
+            if request["method"] == "subscribe" {
+                *stream.lock().unwrap() = Some(server.try_clone().unwrap());
+            }
+            write!(&server, "{line}").unwrap();
+            drop(thread::spawn(move || io::copy(&mut &server, &mut &client)));
+        }
+    }));
+    let pane = Pane::open(&daemon);
+    pane.shows("\u{25be} not running");
+    pane.press("1dev\r");
+    pane.shows("\u{2606} dev \u{25be} not running");
+    let contents = || pane.terminal.lock().unwrap().screen().contents();
+    let asked_again = || {
+        let shown = contents();
+        assert!(shown.contains("\u{2606} dev \u{25be}"), "the targets stay: {shown}");
+        lists.load(Ordering::SeqCst) >= 2
+    };
+    lists.store(0, Ordering::SeqCst);
+    let tasks = "[tasks.fresh]\ncmd = \"sleep 300\"\n";
+    fs::write(daemon.0.join("work/shop/collie.toml"), tasks).unwrap();
+    until("the pane asks again for changed targets", asked_again);
+    lists.store(0, Ordering::SeqCst);
+    let events: UnixStream = subscribed.lock().unwrap().take().unwrap();
+    events.shutdown(Shutdown::Both).unwrap();
+    until("the pane asks again after a reconnect", asked_again);
+    until("the pane is back", || !contents().contains("daemon gone"));
+    pane.press("1fresh\r");
+    pane.shows("\u{2606} fresh \u{25be} not running");
+    fs::rename(&behind, &sock).unwrap();
+    drop(pane);
+    drop(daemon);
+}
+
+#[test]
+fn opening_a_failure_says_so_when_the_daemon_does_not_answer() {
+    let daemon = Daemon::new("pane-failure");
+    let pane = Pane::open(&daemon);
+    pane.shows("\u{25be} not running");
+    pane.press("1test\u{1b}[B\r");
+    pane.shows("\u{2606} test \u{25be} not running");
+    pane.press("r");
+    pane.shows("all tests");
+    let frozen = Frozen::new(&daemon);
+    pane.press("2\r");
+    pane.shows_within(
+        "no answer from the daemon yet; it may still do this",
+        Duration::from_secs(10),
+    );
+    drop(frozen);
+    drop(pane);
+    drop(daemon);
+}
+
+#[test]
+fn quitting_says_that_a_run_was_not_sent() {
+    let daemon = Daemon::new("pane-not-sent");
+    let mut pane = Pane::open(&daemon);
+    pane.shows("\u{25be} not running");
+    pane.press("1dev\r");
+    pane.shows("\u{2606} dev \u{25be} not running");
+    let (sock, behind) = (daemon.0.join("collie.sock"), daemon.0.join("behind.sock"));
+    fs::rename(&sock, &behind).unwrap();
+    drop(UnixListener::bind(&sock).unwrap());
+    pane.press("rq");
+    pane.shows("the daemon didn't answer, so a run you asked for was not sent; start it again");
+    until("the pane quit", || pane.child.try_wait().unwrap().is_some());
+    fs::rename(&behind, &sock).unwrap();
+    let (_, status) = daemon.collie("t:p2", &["status"]);
+    drop(daemon);
+    assert_eq!(status["processes"], json!([]), "nothing started: {status}");
+}
+
+#[test]
+fn quitting_says_that_sending_a_run_failed() {
+    let daemon = Daemon::new("pane-send-fails");
+    let mut pane = Pane::open(&daemon);
+    pane.shows("\u{25be} not running");
+    pane.press("1dev\r");
+    pane.shows("\u{2606} dev \u{25be} not running");
+    let (files, kept) = (["collie.sock", "daemon.lock", "daemon.log"], daemon.0.join("kept"));
+    fs::create_dir_all(&kept).unwrap();
+    for file in files {
+        fs::rename(daemon.0.join(file), kept.join(file)).unwrap();
+    }
+    drop(UnixListener::bind(daemon.0.join("collie.sock")).unwrap());
+    let held = File::create(daemon.0.join("daemon.lock")).unwrap();
+    held.try_lock().unwrap();
+    let no_log = daemon.0.join("daemon.log");
+    fs::create_dir_all(&no_log).unwrap();
+    pane.press("rq");
+    until("the pane closed", || {
+        !pane.terminal.lock().unwrap().screen().contents().contains("\u{2606} dev")
+    });
+    drop(held);
+    pane.shows("a run you asked for was not sent; start it again");
+    let shown = pane.terminal.lock().unwrap().screen().contents();
+    assert!(!shown.contains("didn't answer"), "sending failed, it didn't wait: {shown}");
+    until("the pane quit", || pane.child.try_wait().unwrap().is_some());
+    fs::remove_dir(no_log).unwrap();
+    for file in files {
+        fs::rename(kept.join(file), daemon.0.join(file)).unwrap();
+    }
     drop(daemon);
 }
 

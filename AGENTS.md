@@ -329,6 +329,15 @@ the same change.
   params to change before sending it again, `{}` for none. A `timeout_ms` in it is what is left of
   a waiting limit, less the time until it is sent again. Only `resend` permits sending a request
   again; after a connection that just ended, the request may have run. `subscribe` gets none.
+- No request waits forever on a daemon that hangs (`next_line` in `src/client.rs`). After 10 s
+  without a line the client asks `status` on a second connection, and any line back starts the count
+  again; after 30 s without one on either, connecting and sending included, it fails with
+  `unavailable`. The request may still run later, so no text may say that it didn't. A request sent
+  without `reconnects`, from the pane's drawing thread, gets 2 s and an uncoded error instead; once
+  one ran out, the others of the same key press or daemon event fail at once (`RAN_OUT`), and what
+  they load is asked for again with the next status. A refused connection counts as silence while
+  `daemon.lock` is held: macOS refuses more than 128 waiting ones. Linux lets `connect` wait for a
+  place, so `connect_within` limits that.
 - `events` (`daemon/feed.rs`) answers what changed since a cursor. `daemon/desktop.rs` sends the same
   messages, and takes the same requests except `daemon.stop`, `daemon.update` and the streaming
   ones, over a TCP port on 127.0.0.1, off by default. The messages are described in

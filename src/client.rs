@@ -1,10 +1,13 @@
 use crate::daemon::{self, At as _, Coded, coded};
-use anyhow::{Context as _, Error, Result, bail};
+use anyhow::{Context as _, Error, Result, anyhow, bail};
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::env;
+use std::fs::File;
 use std::io;
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::iter;
+use std::mem;
 use std::net::Shutdown;
 #[cfg(target_os = "macos")]
 use std::os::fd::AsRawFd;
@@ -13,6 +16,7 @@ use std::os::unix::process::parent_id;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::PoisonError;
+use std::sync::mpsc::{self, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -56,6 +60,33 @@ fn stale(daemon: Option<u64>, me: u64) -> Option<String> {
     })
 }
 
+pub(crate) const NO_ANSWER: &str = "the daemon has not answered for 30 s and may still do this \
+    later; if it stays stuck, `collie daemon stop` says how to end it";
+
+thread_local! {
+    /// Whether a request without `reconnects` went unanswered on this thread: later ones then fail
+    /// without waiting, until the pane clears it for its next event.
+    pub(crate) static RAN_OUT: Cell<bool> = const { Cell::new(false) };
+}
+
+#[derive(Clone, Copy)]
+enum Patience {
+    Asks { quiet: Duration, limit: Duration },
+    Brief(Duration),
+}
+
+impl Patience {
+    fn ran_out(self) -> Error {
+        match self {
+            Self::Asks { .. } => coded("unavailable", NO_ANSWER),
+            Self::Brief(_) => {
+                RAN_OUT.set(true);
+                anyhow!("no answer from the daemon yet; it may still do this")
+            }
+        }
+    }
+}
+
 /// Sends one request carrying the caller's holder and cwd (unless `params` names one); yields its
 /// response frames.
 pub(crate) fn send(
@@ -66,7 +97,8 @@ pub(crate) fn send(
 }
 
 /// `send`; without `start`, an error when no daemon runs instead of starting one; without
-/// `reconnects`, an error when the daemon moves to another build instead of waiting for that one.
+/// `reconnects`, an error when the daemon moves to another build instead of waiting for that one,
+/// and when it doesn't answer within 2 s: for the pane's drawing thread.
 /// At `gives_up` it closes its writing side: a run that an update still holds then fails with
 /// `timeout` and never starts, one that is being started goes on.
 pub(crate) fn send_with(
@@ -89,9 +121,21 @@ pub(crate) fn send_with(
     {
         *params.at_mut("within") = run.into();
     }
-    let stream = match UnixStream::connect(daemon::socket_path()) {
+    let patience = if reconnects {
+        Patience::Asks {
+            quiet: Duration::from_secs(10),
+            limit: Duration::from_secs(30),
+        }
+    } else {
+        Patience::Brief(Duration::from_secs(2))
+    };
+    if !reconnects && RAN_OUT.get() {
+        return Err(patience.ran_out());
+    }
+    let mut asked_at = Instant::now();
+    let stream = match connect(&daemon::socket_path(), patience, asked_at) {
         Ok(stream) => stream,
-        Err(err) if !start => return Err(err.into()),
+        Err(err) if !start || !err.is::<io::Error>() => return Err(err),
         // Set in a GitHub Actions job: a daemon started here would be the job's child, which the
         // runner kills (and with it every process the daemon runs) when the job ends or is
         // cancelled.
@@ -104,21 +148,25 @@ pub(crate) fn send_with(
         }
         Err(_) => {
             daemon::start(false)?;
-            UnixStream::connect(daemon::socket_path())?
+            asked_at = Instant::now();
+            connect(&daemon::socket_path(), patience, asked_at)?
         }
     };
-    ask(&stream, method, &params, gives_up)?;
+    ask_within(&stream, method, &params, gives_up, patience, asked_at)?;
+    let mut waited = asked_at.elapsed();
     let sent = method.to_owned();
     let check = !matches!(method, "daemon.stop" | "daemon.update");
-    let mut lines = BufReader::new(stream).lines();
+    let mut lines = BufReader::new(stream);
     let mut resent = false;
     let mut answered = move || loop {
-        let line = match lines.next() {
-            None => return Ok(None),
-            Some(Err(_)) if resent => bail!("daemon closed the connection"),
-            Some(read) => read?,
+        let sock = daemon::socket_path();
+        let line = match next_line(&mut lines, &sock, patience, mem::take(&mut waited)) {
+            Ok(None) => return Ok(None),
+            Err(err) if resent && err.is::<io::Error>() => bail!("daemon closed the connection"),
+            Ok(Some(read)) => read,
+            Err(err) => return Err(err),
         };
-        let msg: Value = serde_json::from_str(&line)?;
+        let msg: Value = serde_json::from_slice(&line)?;
         if reconnects && let Some(resend) = msg.get("resend").and_then(Value::as_object) {
             let since = Instant::now();
             for (key, value) in resend {
@@ -129,11 +177,17 @@ pub(crate) fn send_with(
                 let gone = u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX);
                 *params.at_mut("timeout_ms") = ms.saturating_sub(gone).into();
             }
-            if ask(&next, &sent, &params, gives_up).is_err() {
-                bail!("daemon closed the connection");
-            }
+            let back = Instant::now();
+            ask_within(&next, &sent, &params, gives_up, patience, back).map_err(|err| {
+                if err.is::<io::Error>() {
+                    anyhow!("daemon closed the connection")
+                } else {
+                    err
+                }
+            })?;
+            waited = back.elapsed();
             resent = true;
-            lines = BufReader::new(next).lines();
+            lines = BufReader::new(next);
             continue;
         }
         if check && msg.get("id").is_some() {
@@ -150,6 +204,120 @@ pub(crate) fn send_with(
         return Ok(Some(msg));
     };
     Ok(iter::from_fn(move || answered().transpose()))
+}
+
+fn connect(sock: &Path, patience: Patience, since: Instant) -> Result<UnixStream> {
+    let (Patience::Asks { limit, .. } | Patience::Brief(limit)) = patience;
+    loop {
+        // macOS 27.0 refuses a connection to a daemon that hangs once 128 others wait for it.
+        let refused = match connect_within(sock, limit.saturating_sub(since.elapsed())) {
+            Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => err,
+            Err(err) if timed_out(&err) => return Err(patience.ran_out()),
+            connected => return Ok(connected?),
+        };
+        let held = File::open(sock.with_file_name("daemon.lock"))
+            .is_ok_and(|lock| lock.try_lock().is_err());
+        if !held {
+            return Err(refused.into());
+        }
+        if since.elapsed() >= limit {
+            return Err(patience.ran_out());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn connect_within(sock: &Path, limit: Duration) -> io::Result<UnixStream> {
+    let (tx, rx) = mpsc::channel();
+    let path = sock.to_owned();
+    // Linux waits here for a place in a full queue, and std's `connect` takes no limit.
+    drop(thread::spawn(move || tx.send(UnixStream::connect(path))));
+    rx.recv_timeout(limit).unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+}
+
+fn timed_out(err: &io::Error) -> bool {
+    matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+}
+
+fn next_line(
+    reader: &mut BufReader<UnixStream>,
+    sock: &Path,
+    patience: Patience,
+    mut spent: Duration,
+) -> Result<Option<Vec<u8>>> {
+    let mut line = vec![];
+    let mut asking: Option<(Instant, Option<mpsc::Receiver<bool>>)> = None;
+    loop {
+        let wait = match patience {
+            Patience::Asks { .. } if asking.is_some() => Duration::from_millis(100),
+            Patience::Asks { quiet: most, .. } | Patience::Brief(most) => {
+                most.saturating_sub(spent).max(Duration::from_millis(100))
+            }
+        };
+        // macOS 27.0 refuses this once the daemon has gone; reading then doesn't wait anyway.
+        drop(reader.get_ref().set_read_timeout(Some(wait)));
+        let had = line.len();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(_) => return Ok((!line.is_empty()).then_some(line)),
+            Err(err) if !timed_out(&err) => return Err(err.into()),
+            Err(_) => {}
+        }
+        let Patience::Asks { quiet, limit } = patience else {
+            return Err(patience.ran_out());
+        };
+        if line.len() > had {
+            spent = Duration::ZERO;
+            asking = None;
+            continue;
+        }
+        let (since, second) = asking.get_or_insert_with(|| (Instant::now(), None));
+        let answer = second.get_or_insert_with(|| {
+            let (tx, rx) = mpsc::channel();
+            let path = sock.to_owned();
+            drop(thread::spawn(move || {
+                let read = UnixStream::connect(path).and_then(|mut stream| {
+                    stream.set_read_timeout(Some(limit))?;
+                    ask(&stream, "status", &json!({}), None)?;
+                    stream.read(&mut [0_u8])
+                });
+                tx.send(read.is_ok_and(|count| count > 0))
+            }));
+            rx
+        });
+        match answer.try_recv() {
+            Ok(true) => {
+                spent = Duration::ZERO;
+                asking = None;
+                continue;
+            }
+            Err(TryRecvError::Empty) => {}
+            Ok(false) | Err(TryRecvError::Disconnected) => *second = None,
+        }
+        if since.elapsed() >= limit.saturating_sub(quiet.max(spent)) {
+            return Err(patience.ran_out());
+        }
+    }
+}
+
+fn ask_within(
+    stream: &UnixStream,
+    method: &str,
+    params: &Value,
+    gives_up: Option<Instant>,
+    patience: Patience,
+    since: Instant,
+) -> Result<()> {
+    let (Patience::Asks { limit, .. } | Patience::Brief(limit)) = patience;
+    let left = limit.saturating_sub(since.elapsed()).max(Duration::from_millis(1));
+    // macOS 27.0 refuses this once the daemon has gone, which sending then reports.
+    drop(stream.set_write_timeout(Some(left)));
+    ask(stream, method, params, gives_up).map_err(|err| {
+        if timed_out(&err) {
+            patience.ran_out()
+        } else {
+            err.into()
+        }
+    })
 }
 
 fn ask(
@@ -171,7 +339,22 @@ fn ask(
             _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &raw const on, 4);
         }
     }
-    writeln!(stream, "{}", json!({"id": 1_i32, "method": method, "params": params}))?;
+    let request = format!("{}\n", json!({"id": 1_i32, "method": method, "params": params}));
+    let limit = stream.write_timeout().ok().flatten();
+    let since = Instant::now();
+    let mut rest = request.as_bytes();
+    // A write that times out halfway reports what it wrote, and the next one waits anew.
+    while !rest.is_empty() {
+        match stream.write(rest) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(count) => rest = rest.get(count..).unwrap_or_default(),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+        if !rest.is_empty() && limit.is_some_and(|most| since.elapsed() >= most) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+    }
     if let Some(at) = gives_up {
         let writing = stream.try_clone()?;
         drop(thread::spawn(move || {
@@ -188,7 +371,8 @@ fn ask(
 fn reconnect(sock: &Path, limit: Duration) -> Result<UnixStream> {
     let since = Instant::now();
     loop {
-        let serving = UnixStream::connect(sock).and_then(|stream| {
+        let left_to_connect = limit.saturating_sub(since.elapsed());
+        let serving = connect_within(sock, left_to_connect).and_then(|stream| {
             // `set_read_timeout` refuses zero.
             let left = limit.saturating_sub(since.elapsed()).max(Duration::from_millis(1));
             stream.set_read_timeout(Some(left))?;
@@ -251,6 +435,7 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
     use std::process;
 
     #[test]
@@ -275,6 +460,117 @@ mod tests {
         let asked = hanging.join().unwrap();
         assert_eq!(asked.len(), 1, "the request itself was not sent: {asked:?}");
         assert!(asked[0].contains("\"status\""), "{asked:?}");
+    }
+
+    fn asks(quiet: u64, limit: u64) -> Patience {
+        Patience::Asks {
+            quiet: Duration::from_millis(quiet),
+            limit: Duration::from_millis(limit),
+        }
+    }
+
+    fn scratch_sock(name: &str) -> PathBuf {
+        env::temp_dir().join(format!("collie-{name}-{}.sock", process::id()))
+    }
+
+    #[test]
+    fn a_daemon_that_accepts_and_never_answers_is_given_up_on() {
+        let sock = scratch_sock("silent");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let ended = [asks(100, 500), Patience::Brief(Duration::from_millis(200))].map(|patience| {
+            let stream = UnixStream::connect(&sock).unwrap();
+            ask_within(&stream, "wait", &json!({}), None, patience, Instant::now()).unwrap();
+            next_line(&mut BufReader::new(stream), &sock, patience, Duration::ZERO).unwrap_err()
+        });
+        drop(listener);
+        drop(fs::remove_file(&sock));
+        let coded = ended[0].downcast_ref::<Coded>().unwrap();
+        assert_eq!((coded.0.as_str(), coded.1.as_str()), ("unavailable", NO_ANSWER));
+        assert!(!ended[1].is::<Coded>(), "the pane asks again after it");
+        let brief = "no answer from the daemon yet; it may still do this";
+        assert_eq!(ended[1].to_string(), brief);
+    }
+
+    #[test]
+    fn a_request_waits_as_long_as_the_daemon_answers_another() {
+        let sock = scratch_sock("alive");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let stream = UnixStream::connect(&sock).unwrap();
+        let (mut first, _) = listener.accept().unwrap();
+        drop(thread::spawn(move || {
+            for asking in listener.incoming().map_while(io::Result::ok) {
+                let mut line = String::new();
+                _ = BufReader::new(&asking).read_line(&mut line).unwrap();
+                assert!(line.contains("\"status\""), "only a sign of life is asked for: {line}");
+                writeln!(&asking, "{{}}").unwrap();
+            }
+        }));
+        drop(thread::spawn(move || {
+            thread::sleep(Duration::from_secs(6));
+            writeln!(first, "the answer").unwrap();
+        }));
+        let answer = next_line(&mut BufReader::new(stream), &sock, asks(100, 2000), Duration::ZERO);
+        drop(fs::remove_file(&sock));
+        assert_eq!(answer.unwrap().unwrap(), b"the answer\n");
+    }
+
+    #[test]
+    fn an_answer_counts_while_a_second_connection_is_refused_or_has_no_socket() {
+        let sock = scratch_sock("refused");
+        for case in ["refused", "no socket"] {
+            if case == "refused" {
+                drop(UnixListener::bind(&sock).unwrap());
+            } else {
+                fs::remove_file(&sock).unwrap();
+            }
+            let (stream, mut daemon) = UnixStream::pair().unwrap();
+            drop(thread::spawn(move || {
+                thread::sleep(Duration::from_secs(1));
+                writeln!(daemon, "the answer").unwrap();
+            }));
+            let mut reader = BufReader::new(stream);
+            let answer = next_line(&mut reader, &sock, asks(100, 20_000), Duration::ZERO);
+            assert_eq!(answer.unwrap().unwrap(), b"the answer\n", "{case}");
+        }
+    }
+
+    #[test]
+    fn a_request_that_the_daemon_never_reads_is_given_up_on() {
+        let params = json!({"env": "x".repeat(4_000_000)});
+        for patience in [asks(100, 4000), Patience::Brief(Duration::from_millis(200))] {
+            let (stream, _daemon) = UnixStream::pair().unwrap();
+            let since = Instant::now();
+            let err = ask_within(&stream, "run", &params, None, patience, since).unwrap_err();
+            assert!(since.elapsed() < Duration::from_secs(7), "sending has one limit in all");
+            assert_eq!(err.to_string(), patience.ran_out().to_string());
+            assert_eq!(err.is::<Coded>(), matches!(patience, Patience::Asks { .. }), "{err}");
+        }
+    }
+
+    #[test]
+    fn the_wait_for_a_connection_counts_towards_the_limit() {
+        let sock = scratch_sock("spent");
+        let (stream, _daemon) = UnixStream::pair().unwrap();
+        let since = Instant::now();
+        let mut reader = BufReader::new(stream);
+        let spent = Duration::from_millis(59_900);
+        let err = next_line(&mut reader, &sock, asks(20_000, 60_000), spent).unwrap_err();
+        assert_eq!(err.to_string(), NO_ANSWER);
+        assert!(since.elapsed() < Duration::from_secs(15), "{:?}", since.elapsed());
+    }
+
+    #[test]
+    fn a_line_that_comes_in_two_halves_is_read_whole() {
+        let (stream, mut daemon) = UnixStream::pair().unwrap();
+        drop(thread::spawn(move || {
+            write!(daemon, "one ").unwrap();
+            thread::sleep(Duration::from_secs(1));
+            writeln!(daemon, "line").unwrap();
+        }));
+        let sock = scratch_sock("halves");
+        let mut reader = BufReader::new(stream);
+        let line = next_line(&mut reader, &sock, asks(100, 20_000), Duration::ZERO);
+        assert_eq!(line.unwrap().unwrap(), b"one line\n");
     }
 
     #[test]

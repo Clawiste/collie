@@ -36,6 +36,8 @@ you do any of these, once per session:
 - `logs --mark` before a step, `logs --since` after it; read failures with `logs --level error`.
 - Never run `collie daemon stop` or `collie daemon update`: the first stops every process the daemon
   runs, the second holds everyone's new runs, so they're the user's call.
+- When a command fails with `unavailable` because the daemon has not answered, tell the user. Never
+  run the `kill` command that `collie daemon stop` prints: it costs every running process.
 - Don't work around a build queue (your own shell, stopping someone's build): wait for it.
 - Don't change what the user set up unless asked: `sims set`, `--remote`, `~/.config/collie/`.
 - When you're done, `collie stop` your test runs and simulators and `dibs release` your dibs.
@@ -73,7 +75,8 @@ that the update waits for starts itself isn't held. Once the update is done a he
 and an open `wait`, `logs --follow` or queued dib carries on, by itself. Only when one fails with
 `unavailable`, "the daemon did not come back from moving to another build", did the new build die or
 hang: a held command started nothing, and if it died the processes that ran are lost. `daemon.log`
-says why; run it again.
+says why; run it again. "The daemon has not answered for 30 s" is another case: it hangs, and what
+you asked for may still happen later, so look at `collie status` before you ask again.
 
 ```bash
 collie targets --json            # what can run here, and what each needs (e.g. a port)

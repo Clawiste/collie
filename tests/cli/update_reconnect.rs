@@ -37,7 +37,7 @@ fn swap(daemon: &Daemon, last: &str, during: impl FnOnce()) -> Vec<Value> {
     })
 }
 
-fn open(daemon: &Daemon, repo: &Path, args: &[&str]) -> Child {
+pub(crate) fn open(daemon: &Daemon, repo: &Path, args: &[&str]) -> Child {
     let mut cmd = daemon.cmd("t:p1", args);
     _ = cmd.current_dir(repo).stdout(Stdio::piped()).stderr(Stdio::piped());
     cmd.spawn().unwrap()
@@ -76,14 +76,14 @@ fn relay(daemon: &Daemon) -> impl Fn(&str) -> usize + use<> {
     move |method| requests.lock().unwrap().iter().filter(|sent| *sent == method).count()
 }
 
-fn ended_with(client: Child) -> Value {
+pub(crate) fn ended_with(client: Child) -> Value {
     let out = client.wait_with_output().unwrap();
     assert!(out.status.success(), "{out:?}");
     assert_eq!(String::from_utf8_lossy(&out.stderr), "", "it says nothing about the update");
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
-fn error_of(out: &Output) -> Value {
+pub(crate) fn error_of(out: &Output) -> Value {
     assert_eq!(out.status.code(), Some(1_i32), "{out:?}");
     serde_json::from_slice::<Value>(&out.stderr).unwrap()["error"].take()
 }

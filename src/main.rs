@@ -17,7 +17,9 @@ use cli::{
 };
 #[cfg(test)]
 pub(crate) use client::no_daemon_in_tests;
-pub(crate) use client::{STALE, holder, request, request_with, send, send_with};
+pub(crate) use client::{
+    NO_ANSWER, RAN_OUT, STALE, holder, request, request_with, send, send_with,
+};
 use daemon::{At as _, Coded, coded};
 #[cfg(test)]
 use pty_process as _;
@@ -580,6 +582,18 @@ fn stop_daemon() -> Result<Value> {
         }
         Err(err) if err.is::<io::Error>() && !err.is::<Coded>() => {
             Ok(json!({"stopped": [], "running": false}))
+        }
+        Err(err) if err.downcast_ref::<Coded>().is_some_and(|coded| coded.1 == NO_ANSWER) => {
+            let lock = daemon::state_dir().join("daemon.lock");
+            Err(coded(
+                "unavailable",
+                format!(
+                    "the daemon does not answer, so it can't stop itself. `kill -9 $(lsof -t \
+                    '{}')` ends it; the next command starts a new one, which stops every process \
+                    this one ran",
+                    lock.display().to_string().replace('\'', r"'\''")
+                ),
+            ))
         }
         Err(err) => Err(err),
     }

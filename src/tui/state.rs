@@ -1,6 +1,6 @@
 use super::fmt::{SEP, text};
 use super::sidebar::no_targets;
-use super::{App, ContainerTab, Focus, Input, Item, RunRow, RunSel, VIEW_CAP};
+use super::{App, ContainerTab, Focus, HistoryLoad, Input, Item, RunRow, RunSel, VIEW_CAP};
 use crate::daemon::At as _;
 use crate::daemon::Coded;
 use crate::daemon::pick;
@@ -254,15 +254,24 @@ impl App {
     /// view holds only the last records. Err when the log is gone (pruned); without a daemon, which
     /// the bottom line says, the log on show stays.
     pub(super) fn show_record(&mut self, id: String, cursor: Option<&str>) -> Result<()> {
+        let answer =
+            cursor.map(|since| request_with("logs", json!({"since": since}), false, false));
+        if let Some(Err(err)) = &answer
+            && !err.is::<Coded>()
+            && !err.is::<io::Error>()
+        {
+            self.msg = format!("{err:#}");
+            return Ok(());
+        }
         (self.recent_from, self.run_sel) = (None, RunSel::Shown);
         if self.proc_id.as_ref() != Some(&id) {
             self.run = Some(id);
             self.sync();
         }
-        let Some(since) = cursor else { return Ok(()) };
-        let reply = match request_with("logs", json!({"since": since}), false, false) {
-            Err(err) if !err.is::<Coded>() => return Ok(()),
-            reply => reply?,
+        let reply = match answer {
+            None => return Ok(()),
+            Some(Err(err)) if err.is::<io::Error>() => return Ok(()),
+            Some(reply) => reply?,
         };
         let recs =
             serde_json::from_value::<Vec<Record>>(reply.at("records").clone()).unwrap_or_default();
@@ -457,8 +466,8 @@ impl App {
                 };
                 // With `targets` because both come on (re)connect; runs ending later arrive in
                 // `status`.
-                if reload && let Ok(reply) = request_with("history", json!({}), false, false) {
-                    self.history = reply.at("runs").as_array().cloned().unwrap_or_default();
+                if reload {
+                    self.load_history();
                 }
                 self.rebuild_items();
                 self.refresh_tests();
@@ -527,6 +536,17 @@ impl App {
         }
     }
 
+    fn load_history(&mut self) {
+        self.history_load = match request_with("history", json!({}), false, false) {
+            Ok(reply) => {
+                self.history = reply.at("runs").as_array().cloned().unwrap_or_default();
+                HistoryLoad::Done
+            }
+            Err(err) if err.is::<Coded>() => HistoryLoad::Done,
+            Err(_) => HistoryLoad::Due,
+        };
+    }
+
     /// `on_event` for a `status` frame: the new status, and the history when a process left it.
     fn on_status(&mut self, frame: &Value) {
         let before = self.selected().cloned();
@@ -543,8 +563,8 @@ impl App {
         let dropped =
             frame["dropped"] == true || !ids(&self.status).is_subset(&ids(&frame["data"]));
         self.status = frame["data"].clone();
-        if dropped && let Ok(reply) = request_with("history", json!({}), false, false) {
-            self.history = reply.at("runs").as_array().cloned().unwrap_or_default();
+        if dropped || self.history_load == HistoryLoad::Due {
+            self.load_history();
         }
         self.rebuild_items();
         self.refresh_tests();
