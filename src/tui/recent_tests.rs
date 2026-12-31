@@ -303,15 +303,34 @@ fn starting(shown: &str) -> App {
 fn r_and_f_on_an_ended_run_leave_the_live_run_of_the_same_target_alone() {
     let refused = "this run of api has ended: a newer one is live";
     for state in ["running", "building", "queued"] {
-        for (key, button) in [('r', "(r)"), ('F', "(F)")] {
+        for key in ['r', 'F'] {
             let mut app = starting("e1");
             *app.status.pointer_mut("/processes/0/state").unwrap() = json!(state);
             _ = app.key(KeyCode::Char(key));
             assert_eq!(app.msg, refused, "{state}: {key}");
-            app.msg.clear();
-            let rows = drawn(&mut app, (120, 14));
-            click(&mut app, &rows, button);
-            assert_eq!(app.msg, refused, "{state}: a click on {button}");
+        }
+    }
+}
+
+#[test]
+fn an_ended_run_with_a_newer_one_live_offers_neither_r_nor_f() {
+    for width in [60, 100, 160] {
+        for (focus, container) in [
+            (Focus::Running, ContainerTab::Logs),
+            (Focus::Logs, ContainerTab::Logs),
+            (Focus::Logs, ContainerTab::Tests),
+        ] {
+            let mut app = starting("e1");
+            (app.focus, app.container) = (focus, container);
+            let rows = drawn(&mut app, (width, 14));
+            let screen = rows.join("\n");
+            assert!(
+                !app.hits.iter().any(|(_, act)| matches!(act, Act::Run(_))),
+                "no button starts anything at {width}:\n{screen}"
+            );
+            for words in ["(r)", "(F)", "r run", "F rerun"] {
+                assert!(!shows(&rows, words), "{words} at {width}:\n{screen}");
+            }
         }
     }
 }
