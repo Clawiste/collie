@@ -163,6 +163,10 @@ pub(crate) fn send_with(
         let line = match next_line(&mut lines, &sock, patience, mem::take(&mut waited)) {
             Ok(None) => return Ok(None),
             Err(err) if resent && err.is::<io::Error>() => bail!("daemon closed the connection"),
+            Ok(Some(read)) if !read.ends_with(b"\n") => bail!(
+                "the daemon's answer was cut off, as when nothing reads it for 5 s during an \
+                update; run it again"
+            ),
             Ok(Some(read)) => read,
             Err(err) => return Err(err),
         };

@@ -6,11 +6,12 @@ use serde_json::{Value, json};
 use std::env;
 use std::fs;
 use std::fs::File;
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -138,6 +139,78 @@ fn a_client_that_reads_nothing_during_an_update_finds_its_answer_after_it() {
             assert!(shown.iter().copied().eq((first..).take(shown.len())), "{params}: {shown:?}");
         }
     }
+    drop(daemon);
+}
+
+/// A run whose whole log is an answer of more than 8 MB, twice what a socket takes at most.
+fn flooded(daemon: &Daemon) -> Value {
+    let flood = "yes \"$(printf '%01000d' 0)\" | head -n 8000; exec sleep 600";
+    let repo = app(daemon, &[("flood", flood)]);
+    let id = start(daemon, &repo, &["run", "flood"])["id"].take();
+    let log = daemon.0.join("logs").join(format!("{}.log", id.as_str().unwrap()));
+    until("the log is long", || {
+        fs::metadata(&log).is_ok_and(|file| file.len() > 8_000_000)
+    });
+    id
+}
+
+#[test]
+fn an_update_goes_on_without_clients_that_read_nothing_of_their_answer() {
+    let daemon = Daemon::new("update-stalled");
+    let id = flooded(&daemon);
+    let mut clients = vec![
+        held(&daemon, "logs", &json!({"process": id, "tail": 250_i32})),
+        held(&daemon, "logs", &json!({"process": id, "all": true})),
+    ];
+    let binary = build(&daemon, "second", 60);
+    let (done, updated) = mpsc::channel();
+    let (ok, answer) = thread::scope(|scope| {
+        drop(scope.spawn(|| done.send(update(&daemon, &binary))));
+        let moved = updated.recv_timeout(Duration::from_secs(90));
+        if moved.is_err() {
+            clients.clear();
+        }
+        moved.expect("the update doesn't wait until they read")
+    });
+    assert!(ok, "{answer}");
+    let whole = next_answer(&mut clients[0]);
+    assert_eq!(whole["result"]["records"].as_array().unwrap().len(), 250, "a whole answer");
+    let mut cut = vec![];
+    _ = clients[1].read_until(b'\n', &mut cut).unwrap();
+    assert!(cut.starts_with(b"{"), "a part of the answer came");
+    assert!(!cut.ends_with(b"\n"), "no whole line, so the client can tell that it was cut");
+    drop(daemon);
+}
+
+#[test]
+fn an_update_waits_for_a_client_that_reads_its_answer_slowly() {
+    let daemon = Daemon::new("update-slow");
+    let id = flooded(&daemon);
+    let mut slow = held(&daemon, "logs", &json!({"process": id, "all": true}));
+    let (hurry, hurried) = mpsc::channel();
+    let reading = thread::spawn(move || {
+        let mut line = vec![];
+        while hurried.try_recv().is_err() {
+            let at = line.len();
+            line.resize(at.saturating_add(16_000), 0);
+            slow.read_exact(&mut line[at..]).unwrap();
+            thread::sleep(Duration::from_millis(200));
+        }
+        _ = slow.read_until(b'\n', &mut line).unwrap();
+        line
+    });
+    let mut updating = waiting_update(&daemon, &build(&daemon, "second", 60), &["--json"]);
+    thread::sleep(Duration::from_secs(8));
+    let early = updating.try_wait().unwrap();
+    hurry.send(()).unwrap();
+    let line = reading.join().unwrap();
+    assert_eq!(early, None, "it waits longer than for a client that reads nothing");
+    assert!(line.ends_with(b"\n"), "the line is whole");
+    let answer: Value = serde_json::from_slice(&line).unwrap();
+    assert!(answer["result"]["records"].as_array().unwrap().len() > 7000, "the whole log");
+    let done = updating.wait_with_output().unwrap();
+    let moved: Value = serde_json::from_slice(&done.stdout).unwrap();
+    assert_eq!(moved["updated"], true, "{moved}");
     drop(daemon);
 }
 

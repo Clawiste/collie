@@ -42,6 +42,7 @@ pub(super) enum Doing {
     Works,
     Waits,
     Held,
+    Unread,
 }
 
 pub(super) struct Request {
@@ -141,6 +142,12 @@ impl Working {
         drop(st.swap.requests.insert(key, request));
         drop(st);
         Some(Self(Arc::clone(daemon), key))
+    }
+
+    pub(super) fn now(&self, doing: Doing) {
+        if let Some(request) = self.0.lock().swap.requests.get_mut(&self.1) {
+            request.doing = doing;
+        }
     }
 }
 
@@ -370,7 +377,7 @@ fn blocks(st: &State) -> Vec<Blocker> {
                 let place = queued.iter().position(|waiter| holder == Some(waiter));
                 place.map(|at| queued.swap_remove(at)).is_none()
             }
-            Doing::Waits | Doing::Held => false,
+            Doing::Waits | Doing::Held | Doing::Unread => false,
         };
         if working {
             found.push(Blocker {
