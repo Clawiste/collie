@@ -329,6 +329,9 @@ the same change.
   params to change before sending it again, `{}` for none. A `timeout_ms` in it is what is left of
   a waiting limit, less the time until it is sent again. Only `resend` permits sending a request
   again; after a connection that just ended, the request may have run. `subscribe` gets none.
+- An update waits until an answer is sent, but not while its client takes nothing of it for 5 s
+  (`tell` in `daemon/methods.rs`). What the socket can't keep is then lost, so a last line without
+  its `\n` was cut: `send_with` reports that and never uses the line.
 - No request waits forever on a daemon that hangs (`next_line` in `src/client.rs`). After 10 s
   without a line the client asks `status` on a second connection, and any line back starts the count
   again; after 30 s without one on either, connecting and sending included, it fails with

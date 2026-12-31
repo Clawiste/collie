@@ -346,7 +346,7 @@ pub(super) async fn follow(
         if fs::metadata(&path)?.len() >= off {
             let page = logs::page(&path, off, usize::MAX)?;
             for (record, after) in page.records.iter().filter(|(record, _)| filter.keep(record)) {
-                tell(daemon, w, &json!({"event": "log", "data": record})).await?;
+                tell(daemon, w, &json!({"event": "log", "data": record}), None).await?;
                 if daemon.lock().swap.closed() {
                     return Err(moving(json!({"resume": logs::cursor(&id, *after)})));
                 }

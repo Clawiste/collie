@@ -445,6 +445,24 @@ fn a_daemon_that_dies_after_it_came_back_is_said_to_have_closed_the_connection()
 }
 
 #[test]
+fn a_command_whose_answer_was_cut_off_says_to_run_it_again() {
+    let daemon = Daemon::new("reconnect-cut");
+    let listener = UnixListener::bind(daemon.0.join("collie.sock")).unwrap();
+    let reading = open(&daemon, &daemon.0, &["logs", "--all", "web"]);
+    let stream = accepted(&listener);
+    let mut request = String::new();
+    _ = BufReader::new(&stream).read_line(&mut request).unwrap();
+    write!(&stream, "{{\"id\":1,\"result\":{{\"records\":[{{\"line\":\"a").unwrap();
+    drop(stream);
+    let out = reading.wait_with_output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "", "nothing that looks like the answer");
+    let message = "the daemon's answer was cut off, as when nothing reads it for 5 s during an \
+        update; run it again";
+    assert_eq!(error_of(&out)["message"], message);
+    drop(daemon);
+}
+
+#[test]
 fn a_stop_does_not_pass_a_daemon_that_did_not_come_back_for_none() {
     let daemon = Daemon::new("reconnect-stop-lost");
     let sock = daemon.0.join("collie.sock");
