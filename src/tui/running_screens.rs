@@ -61,17 +61,8 @@ fn a_waiting_run_of_another_worktree_says_its_folder_and_what_it_waits_for() {
         ("api", long, "shop.fix-the"),
         ("shop-integration-tests", long, "shop.fix-the"),
     ] {
-        let waiting = |id: &str, worktree: &str, repo: &str| {
-            let extra = json!({"dir": worktree, "worktree": worktree, "repo": repo,
-                "holder": holder, "ended_at": null, "state": "queued", "awaits_slot": true});
-            run(id, target, 1, 0, &extra)
-        };
-        let nested = format!("/w/shop/.claude/worktrees/{folder}");
-        let three = json!({"processes": [
-            waiting("own1", "/w/shop", "/w/shop/.git"),
-            waiting("nested1", &nested, "/w/shop/.git"),
-            waiting("other1", &format!("/w/{folder}"), "/w/other/.git"),
-        ]});
+        let waiting = json!({"holder": holder, "state": "queued", "awaits_slot": true});
+        let three = own_nested_and_other(target, folder, &waiting);
         for width in [100, 120] {
             let mut app = shop_with("core1", &with(status(), &three));
             let rows = drawn(&mut app, (width, HEIGHT));
@@ -102,6 +93,64 @@ fn a_waiting_run_of_another_worktree_says_its_folder_and_what_it_waits_for() {
             assert_eq!(found, 2, "{width}, their folder: {rows:#?}");
         }
     }
+}
+
+#[test]
+fn a_running_run_of_another_worktree_says_its_folder_whoever_holds_it() {
+    let long = "shop.fix-the-export-of-orders";
+    let uuid = "claude:0b9d6f0e-6c1c-4c53-9a53-3f1f7f0f2d11";
+    let uuid_end = "\u{2026}0e-6c1c-4c53-9a53-3f1f7f0f2d11";
+    let longer = "shop.fix-the-export-of-orders-by-week";
+    for (folder, holder, own, line) in [
+        ("fix", "t2:p1", "t2:p1", "fix \u{b7} t2:p1"),
+        ("fix", uuid, uuid_end, "fix \u{b7} claude:0b9d6f0e-6c1c-4c5\u{2026}"),
+        (long, "t2:p1", "t2:p1", "shop.fix-the-export-of-orders \u{2026}"),
+        (long, uuid, uuid_end, "shop.fix-the-export-of-orders \u{2026}"),
+        (longer, uuid, uuid_end, "\u{2026}x-the-export-of-orders-by-week"),
+    ] {
+        for target in ["api", "shop-integration-tests"] {
+            let running = json!({"holder": holder, "state": "running"});
+            let three = own_nested_and_other(target, folder, &running);
+            let name = format!(" {target} [running]");
+            for width in [100, 120] {
+                let mut app = shop_with("core1", &with(status(), &three));
+                let rows: Vec<String> = drawn(&mut app, (width, HEIGHT))
+                    .iter()
+                    .map(|row| row.chars().skip(1).take(34).collect())
+                    .collect();
+                let at: Vec<usize> =
+                    (0..rows.len()).filter(|row| rows[*row].starts_with(&name)).collect();
+                assert_eq!(at.len(), 3, "{width}: {rows:#?}");
+                assert_eq!(rows[at[0] + 1].trim_end(), format!("   {own}"), "{width}, own");
+                for run in &at[1..] {
+                    assert_eq!(rows[run + 1].trim_end(), format!("   {line}"), "{width}");
+                    assert_eq!(rows[run + 2].trim_end(), "", "{width}, no third line: {rows:#?}");
+                }
+            }
+            for width in [60, 99] {
+                let mut app = shop_with("core1", &with(status(), &three));
+                let rows = drawn(&mut app, (width, HEIGHT));
+                let start: String = folder.chars().take(12).collect();
+                let shown = format!("{name} {start}");
+                let found = rows.iter().filter(|row| row.contains(&shown)).count();
+                assert_eq!(found, 2, "{width}, their folder: {rows:#?}");
+            }
+        }
+    }
+}
+
+/// `processes`: a live `target` of the pane's repo, of its worktree `folder` inside it, and of
+/// another project's `folder`, each with `extra`.
+fn own_nested_and_other(target: &str, folder: &str, extra: &Value) -> Value {
+    let live = |id: &str, worktree: &str, repo: &str| {
+        let place = json!({"dir": worktree, "worktree": worktree, "repo": repo, "ended_at": null});
+        run(id, target, 1, 0, &with(place, extra))
+    };
+    json!({"processes": [
+        live("own1", "/w/shop", "/w/shop/.git"),
+        live("nested1", &format!("/w/shop/.claude/worktrees/{folder}"), "/w/shop/.git"),
+        live("other1", &format!("/w/{folder}"), "/w/other/.git"),
+    ]})
 }
 
 #[test]
