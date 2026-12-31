@@ -681,9 +681,11 @@ fn servers_of_a_build_that_dies_taking_over_are_stopped_by_the_next_daemon() {
         ("update-killed", "echo $$ > resuming; exec sleep 60"),
     ] {
         let daemon = Daemon::new(name);
-        // Silent: one that prints ends by itself when no daemon holds its pipe.
-        let repo = app(&daemon, &[("quiet", "sleep 60")]);
+        // Silent: one that prints ends by itself when no daemon holds its pipe, as npm 10.9 does
+        // with the line it prints before the script runs.
+        let repo = app(&daemon, &[("quiet", "touch began; sleep 60")]);
         drop(start(&daemon, &repo, &["run", "quiet"]));
+        until("npm has printed its line", || repo.join("began").exists());
         let pid = pid_of(&daemon, "quiet");
         let script = format!(
             "case \"$*\" in *--resume*) {on_resume};; esac
@@ -699,7 +701,7 @@ fn servers_of_a_build_that_dies_taking_over_are_stopped_by_the_next_daemon() {
             kill("-TERM", resuming().trim());
         }
         until("nobody listens", || UnixStream::connect(daemon.0.join("collie.sock")).is_err());
-        assert!(alive(&pid), "nobody stopped it yet");
+        assert!(alive(&pid), "{name}: nobody stopped it yet");
         let (ok, status) = daemon.collie("t:p1", &["status"]);
         assert!(ok, "another daemon starts: {status}");
         assert_eq!(status["processes"], json!([]), "{status}");
