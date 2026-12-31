@@ -1,4 +1,4 @@
-use super::methods::send;
+use super::methods::tell;
 use super::update::{closed, moving};
 use super::{At as _, Proc, Shared, coded, newest, now_ms, toplevel};
 use crate::logs::{self, Filter, Record};
@@ -336,17 +336,22 @@ pub(super) async fn follow(
                 }
             },
         )?;
-        let (recs, end) = logs::tail(&daemon.log_path(&id), tail_of(params), &filter)?;
-        for record in recs {
-            send(w, &json!({"event": "log", "data": record})).await?;
-        }
-        (id, end)
+        let page = logs::page(&daemon.log_path(&id), 0, usize::MAX)?;
+        let mut kept = page.records.iter().rev().filter(|(record, _)| filter.keep(record));
+        let start = kept.nth(tail_of(params)).map_or(0, |(_, after)| *after);
+        (id, start)
     };
     loop {
-        let (recs, end) = logs::read(&daemon.log_path(&id), off)?;
-        off = end;
-        for record in recs.iter().filter(|record| filter.keep(record)) {
-            send(w, &json!({"event": "log", "data": record})).await?;
+        let path = daemon.log_path(&id);
+        if fs::metadata(&path)?.len() >= off {
+            let page = logs::page(&path, off, usize::MAX)?;
+            for (record, after) in page.records.iter().filter(|(record, _)| filter.keep(record)) {
+                tell(daemon, w, &json!({"event": "log", "data": record})).await?;
+                if daemon.lock().swap.closed() {
+                    return Err(moving(json!({"resume": logs::cursor(&id, *after)})));
+                }
+            }
+            off = page.end;
         }
         // Moves on to the newest process once the old one's output is drained and read to the end.
         if params["since"].is_null()

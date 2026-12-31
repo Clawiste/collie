@@ -114,6 +114,7 @@
     "sigpipe",
     "simctl",
     "simslim",
+    "sndbuf",
     "strs",
     "supertrait",
     "swiftc",

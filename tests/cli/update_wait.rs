@@ -83,6 +83,65 @@ fn waiting_clients_are_told_to_run_it_again() {
 }
 
 #[test]
+fn a_client_that_reads_nothing_during_an_update_finds_its_answer_after_it() {
+    let daemon = Daemon::new("update-unread");
+    let flood = "i=0; while :; do i=$((i+1)); printf '%01000d\\n' $i; \
+        [ $((i % 20)) = 0 ] && sleep 0.02; done";
+    let repo = app(&daemon, &[("flood", flood)]);
+    let id = start(&daemon, &repo, &["run", "flood"])["id"].take();
+    let log = daemon.0.join("logs").join(format!("{}.log", id.as_str().unwrap()));
+    let written = || fs::metadata(&log).map_or(0, |file| file.len());
+    until("the log is more than a socket holds", || written() > 1_000_000);
+    let start_of_log = format!("{}@0", id.as_str().unwrap());
+    let asking = [
+        ("logs", json!({"target": "flood", "follow": true, "tail": 1_i32})),
+        ("logs", json!({"target": "flood", "follow": true, "tail": 900_i32})),
+        ("logs", json!({"follow": true, "since": start_of_log})),
+        ("subscribe", json!({})),
+    ];
+    let ask = |method: &str, params: &Value| {
+        let mut request = json!({"id": 1_i32, "method": method, "params": params});
+        request["params"]["holder"] = "t:p1".into();
+        request["params"]["cwd"] = repo.to_str().into();
+        let mut stream = UnixStream::connect(daemon.0.join("collie.sock")).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        writeln!(stream, "{request}").unwrap();
+        BufReader::new(stream)
+    };
+    let clients = asking.map(|(method, params)| {
+        let stream = ask(method, &params);
+        (method, params, stream)
+    });
+    let before = written();
+    until("every client's socket is full", || written() > before.saturating_add(1_000_000));
+    let (ok, moved) = update(&daemon, &build(&daemon, "second", 60));
+    assert!(ok, "{moved}");
+    let number = |frame: &Value| frame["data"]["line"].as_str()?.parse::<u64>().ok();
+    for (method, params, stream) in clients {
+        let mut frames: Vec<Value> = stream
+            .lines()
+            .map(|line| serde_json::from_str(&line.unwrap()).expect("a whole line"))
+            .collect();
+        let refused = frames.pop().unwrap();
+        assert_eq!(
+            refused["error"],
+            json!({"code": "unavailable",
+                "message": "the daemon is moving to another build; run it again"}),
+            "{method} {params}"
+        );
+        if method == "logs" {
+            let resume = json!({"follow": true, "resume": refused["resend"]["resume"]});
+            frames.push(next_answer(&mut ask(method, &resume)));
+            let shown: Vec<u64> = frames.iter().filter_map(number).collect();
+            let first = *shown.first().unwrap();
+            assert!(shown.len() > 1, "{params}: it shows lines before and after the update");
+            assert!(shown.iter().copied().eq((first..).take(shown.len())), "{params}: {shown:?}");
+        }
+    }
+    drop(daemon);
+}
+
+#[test]
 fn a_docker_that_never_answers_does_not_block_an_update() {
     let daemon = Daemon::new("update-docker");
     let bin = daemon.0.join("bin");
