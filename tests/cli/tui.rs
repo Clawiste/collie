@@ -1,5 +1,5 @@
 use crate::harness::{Daemon, until, work_repo};
-use crate::update::{build, kill};
+use crate::update::{ask, build, fake, kill, update};
 use crate::update_wait::waiting_update;
 use pty_process::Size;
 use pty_process::blocking::{Command, Pty, open};
@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::num::NonZero;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::Child;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -417,6 +417,72 @@ fn a_key_that_an_update_refuses_says_so_at_once() {
     pane.press("n");
     pane.shows("moving to another build");
     fs::rename(&behind, &sock).unwrap();
+    drop(daemon);
+}
+
+fn tests_end_while_refused(daemon: &Daemon, param: &'static str) -> Pane {
+    let pane = Pane::open(daemon);
+    pane.shows("\u{25be} not running");
+    pane.press("1test\u{1b}[B\r");
+    pane.shows("\u{2606} test \u{25be} not running");
+    let (sock, behind) = (daemon.0.join("collie.sock"), daemon.0.join("behind.sock"));
+    fs::rename(&sock, &behind).unwrap();
+    let listener = UnixListener::bind(&sock).unwrap();
+    drop(thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let mut line = String::new();
+            _ = BufReader::new(&stream).read_line(&mut line).unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            let answer = if request["method"] == "tests" && !request["params"][param].is_null() {
+                let error = json!({"code": "unavailable", "message": "moving to another build"});
+                format!("{}\n", json!({"id": 1_i32, "error": error, "resend": {}}))
+            } else {
+                let mut passed_on = UnixStream::connect(&behind).unwrap();
+                passed_on.write_all(line.as_bytes()).unwrap();
+                let mut answered = String::new();
+                _ = BufReader::new(passed_on).read_line(&mut answered).unwrap();
+                answered
+            };
+            drop(stream.write_all(answer.as_bytes()));
+        }
+    }));
+    pane.press("r");
+    pane.shows("\u{2717} 1 failed");
+    pane.press("2");
+    pane
+}
+
+#[test]
+fn a_run_whose_results_an_update_refused_shows_them_after_it() {
+    let daemon = Daemon::new("pane-refused-run");
+    let pane = tests_end_while_refused(&daemon, "process");
+    pane.shows("from another run:");
+    fs::rename(daemon.0.join("behind.sock"), daemon.0.join("collie.sock")).unwrap();
+    let (ok, moved) = update(&daemon, &build(&daemon, "second", 60));
+    assert!(ok, "{moved}");
+    until("the run's own results show", || {
+        let shown = pane.terminal.lock().unwrap().screen().contents();
+        shown.contains("all tests")
+            && !shown.contains("from another run:")
+            && !shown.contains("daemon gone")
+    });
+    drop(daemon);
+}
+
+#[test]
+fn a_target_whose_results_a_failed_update_refused_shows_them_after_it() {
+    let daemon = Daemon::new("pane-refused-target");
+    let pane = tests_end_while_refused(&daemon, "target");
+    pane.shows("all tests");
+    let (ok, stopped) = daemon.collie_in(&daemon.0.join("work/shop"), &["stop", "test"]);
+    assert!(ok, "{stopped}");
+    pane.shows("r to run all");
+    fs::rename(daemon.0.join("behind.sock"), daemon.0.join("collie.sock")).unwrap();
+    let fails_later = "if [ -e checked ]; then exit 1; fi; touch checked";
+    let frames = ask(&daemon, &fake(&daemon, "second", fails_later));
+    assert_eq!(frames.len(), 2, "it fails only once the daemon has closed: {frames:?}");
+    assert_eq!(frames[1]["error"]["code"], "unavailable", "{frames:?}");
+    pane.shows("all tests");
     drop(daemon);
 }
 

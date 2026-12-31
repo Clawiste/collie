@@ -183,8 +183,12 @@ impl App {
         }
         let results = match request_with("tests", json!({"process": id}), false, false) {
             Ok(reply) => reply,
-            Err(err) if err.is::<Coded>() => Value::Null,
-            // The daemon is gone: asked again once it's back.
+            Err(err)
+                if err.downcast_ref::<Coded>().is_some_and(|coded| coded.0 != "unavailable") =>
+            {
+                Value::Null
+            }
+            // The daemon is gone or moving to another build: asked again once it's back.
             Err(_) => return,
         };
         self.report_data = Some((id, Rc::new(results)));
@@ -219,7 +223,13 @@ impl App {
             let params = json!({"target": target.name, "cwd": dir});
             let results = match request_with("tests", params, false, false) {
                 Ok(reply) => reply,
-                Err(err) if err.is::<Coded>() => Value::Null,
+                Err(err)
+                    if err
+                        .downcast_ref::<Coded>()
+                        .is_some_and(|coded| coded.0 != "unavailable") =>
+                {
+                    Value::Null
+                }
                 // As in `load_report`.
                 Err(_) => return,
             };

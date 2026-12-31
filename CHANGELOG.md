@@ -9,7 +9,8 @@ together: move the daemon to the new build after an upgrade, with `collie daemon
   apps, with their pid, port, dibs and logs. It waits for builds, tests and other short work, and
   holds new runs meanwhile; `Ctrl-C` cancels, and `collie status` shows what it waits for. Held runs
   then start on the new build, and an open `wait`, `run/exec --wait`, `logs --follow`, `events` or
-  queued dib carries on by itself. See [Updating](docs/usage.md#updating). A 0.2.0 or older daemon
+  queued dib carries on by itself. An open `collie tui` also shows the results of tests that ended
+  just as the update went ahead. See [Updating](docs/usage.md#updating). A 0.2.0 or older daemon
   doesn't know the command: run `collie daemon stop` once, which stops every process it runs.
 - Every build, server, task and command collie runs has its run's id in `COLLIE_RUN`, and a
   `[prepare]` that runs before there is a run has an id of its own. A `collie` command run from a
