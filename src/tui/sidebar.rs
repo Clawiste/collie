@@ -135,14 +135,13 @@ impl App {
                 RunRow::Gap => Line::default(),
                 RunRow::Run(section, proc) => live_line(section, proc, wide, width, now),
                 RunRow::About(about) => {
-                    let over = about.chars().count().saturating_sub(width.saturating_sub(3));
-                    let end: String = about.chars().skip(over.saturating_add(1)).collect();
-                    let fits = if over == 0 {
-                        about.clone()
+                    let above = index.checked_sub(1).and_then(|run| self.running.get(run));
+                    let folder = if let Some(RunRow::Run(section, proc)) = above {
+                        folder_elsewhere(section, proc)
                     } else {
-                        format!("\u{2026}{end}")
+                        None
                     };
-                    Line::from(format!("   {fits}")).dim()
+                    about_line(about, folder.as_deref(), width)
                 }
                 RunRow::Slot(_, slot) => Line::from(vec!["   holds ".dim(), slot.as_str().into()]),
                 RunRow::Dib(run, lease) => dib_line(run.is_some(), lease, now),
@@ -342,6 +341,34 @@ fn live_line(section: &str, proc: &Value, wide: bool, width: usize, now: u64) ->
     if waits { line.yellow() } else { line }
 }
 
+/// A line of `about` under a live run, cut to fit: at its end when it starts with `folder`, which
+/// stays whole or else fills the line, and at its start without one.
+fn about_line(about: &str, folder: Option<&str>, width: usize) -> Line<'static> {
+    let room = width.saturating_sub(3);
+    let cut_end = folder.is_some_and(|name| name.chars().count().saturating_add(2) <= room);
+    let shown = if about.chars().count() <= room {
+        about.to_owned()
+    } else if cut_end {
+        let start: String = about.chars().take(room.saturating_sub(1)).collect();
+        format!("{start}\u{2026}")
+    } else {
+        let part = folder.unwrap_or(about);
+        let over = part.chars().count().saturating_sub(room);
+        let end: String = part.chars().skip(over.saturating_add(1)).collect();
+        if over == 0 {
+            part.to_owned()
+        } else {
+            format!("\u{2026}{end}")
+        }
+    };
+    Line::from(format!("   {shown}")).dim()
+}
+
+/// The folder a live run's row names: its worktree's, when that is another.
+fn folder_elsewhere(section: &str, run: &Value) -> Option<String> {
+    section.starts_with("other").then(|| worktree_folder(run))
+}
+
 /// The name of the folder of the worktree `run` belongs to, else of its dir.
 pub(super) fn worktree_folder(run: &Value) -> String {
     let dir = run["worktree"].as_str().unwrap_or_else(|| text(&run["dir"]));
@@ -352,7 +379,7 @@ pub(super) fn worktree_folder(run: &Value) -> String {
 /// Mac it runs on, whose it is, and what it waits for, which comes before the Mac when not `wide`.
 /// One line, but when `wide` the folder of a run that waits has a line of its own.
 pub(super) fn about(section: &str, proc: &Value, wide: bool) -> Vec<String> {
-    let dir = section.starts_with("other").then(|| worktree_folder(proc));
+    let dir = folder_elsewhere(section, proc);
     let remote = &proc["remote"];
     let host = remote["name"]
         .as_str()
