@@ -18,6 +18,16 @@ together: move the daemon to the new build after an upgrade, with `collie daemon
   asked for from inside such a job is refused, since it would wait for itself.
 - `run/exec --wait` also exits 124 when an update held the run until its time limit ran out. It then
   says that the run did not start, and never starts it.
+- A command no longer waits forever on a daemon that hangs: after 30 s without a sign of life it
+  fails with `unavailable`. `collie daemon stop` then prints the command that ends the daemon. A
+  long `wait` or a quiet `logs --follow` on a daemon that works goes on as before. In `collie tui`,
+  a key waits at most 2 s for the daemon; quitting before a run you asked for could be sent waits up
+  to 6 s and then says so on the terminal. See
+  [When the daemon hangs](docs/usage.md#when-the-daemon-hangs).
+- A `collie daemon stop` that was cancelled or gave up before the daemon answered stopped every
+  process but left the daemon up, refusing every run. The daemon now ends too, and the next command
+  starts a new one.
+- `collie tui` keeps its targets when the daemon ends while the pane loads them, and asks again.
 - `status --json` has the daemon's `pid` and, while an update waits, `update`.
 - `collie pin <target>` pins a target for every worktree of the repo (`--rm` unpins it), and
   `collie targets` says on each target whether it is `pinned`.

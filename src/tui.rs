@@ -1,7 +1,7 @@
 use crate::daemon::{At as _, Coded, state_dir, worktree};
 use crate::eco::{Level, Source, Target};
 use crate::logs::Record;
-use crate::{request_with, send_with};
+use crate::{RAN_OUT, request_with, send_with};
 use anyhow::Result;
 use ratatui_core::layout::Rect;
 use ratatui_core::terminal::Terminal;
@@ -206,6 +206,12 @@ enum ContainerTab {
 enum OnFailure {
     OpenTests,
     StayOnLogs,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum HistoryLoad {
+    Done,
+    Due,
 }
 
 /// A row of the tests tab, by its `TreeRow::key`. A failed test is listed above the tree and again
@@ -418,6 +424,7 @@ struct App {
     asked: Vec<Prompt>,
     /// The runs the daemon hasn't answered yet, each with the tests it was limited to.
     starting: Vec<(Item, Vec<String>)>,
+    sending: (mpsc::Sender<()>, mpsc::Receiver<()>),
     msg: String,
     /// `msg` as last drawn and when it first showed, so it clears `MSG_FOR` after.
     msg_since: Option<(String, Instant)>,
@@ -451,6 +458,7 @@ struct App {
     cursor: usize,
     /// Ended runs from `history`, oldest first; fetched on (re)connect.
     history: Vec<Value>,
+    history_load: HistoryLoad,
     /// Every ended run, the last to end first: see `rebuild_runs`.
     runs: Vec<Value>,
     /// The running block's rows: see `rebuild_running`.
@@ -496,12 +504,12 @@ fn targets_event(start: bool) -> Value {
     match request_with("targets", json!({}), start, true) {
         Ok(reply) => json!({"event": "targets", "data": reply.at("targets"), "msg": ""}),
         Err(err) => {
-            let fix = if err.downcast_ref::<Coded>().is_some_and(|coded| coded.0 == "bad_config") {
-                " (fix it; the pane picks it up)"
-            } else {
-                ""
+            let (data, fix) = match err.downcast_ref::<Coded>().map(|coded| &*coded.0) {
+                None | Some("unavailable") => (Value::Null, ""),
+                Some("bad_config") => (json!([]), " (fix it; the pane picks it up)"),
+                Some(_) => (json!([]), ""),
             };
-            json!({"event": "targets", "data": [],
+            json!({"event": "targets", "data": data,
                 "msg": format!("{err:#}{fix}").replace('\n', " ")})
         }
     }
@@ -568,9 +576,10 @@ pub(crate) fn run() -> Result<()> {
     // fixed or broken.
     drop(thread::spawn(move || poll_targets(&poll_tx)));
     drop(thread::spawn(move || {
-        let mut pending = Some(events);
+        let (mut pending, mut first) = (Some(events), None);
         loop {
-            for frame in pending.take().into_iter().flatten().map_while(Result::ok) {
+            let rest = pending.take().into_iter().flatten().map_while(Result::ok);
+            for frame in first.take().into_iter().chain(rest) {
                 if tx.send(frame).is_err() {
                     return;
                 }
@@ -583,9 +592,17 @@ pub(crate) fn run() -> Result<()> {
             // replace the stale state.
             while pending.is_none() {
                 thread::sleep(Duration::from_secs(1));
-                pending = send_with("subscribe", json!({}), false, true, None).ok();
+                pending = send_with("subscribe", json!({}), false, true, None).ok().and_then(
+                    |mut frames| {
+                        first = Some(frames.next()?.ok()?);
+                        Some(frames)
+                    },
+                );
             }
-            if tx.send(targets_event(false)).is_err() {
+            let loaded = targets_event(false);
+            if loaded.at("data").is_null() {
+                (pending, first) = (None, None);
+            } else if tx.send(loaded).is_err() {
                 return;
             }
         }
@@ -610,6 +627,7 @@ pub(crate) fn run() -> Result<()> {
                 frame.at("event") != "log"
                     || app.proc_id.as_deref() == Some(text(frame.at("data").at("process")))
             });
+            RAN_OUT.set(false);
             on_frames(&mut app, frames);
             if redraw {
                 term.clear()?;
@@ -624,6 +642,7 @@ pub(crate) fn run() -> Result<()> {
                 continue;
             }
             let said = mem::take(&mut app.msg);
+            RAN_OUT.set(false);
             dirty |= match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press && !app.key(key.code) => {
                     return Ok(());
@@ -640,6 +659,13 @@ pub(crate) fn run() -> Result<()> {
     })();
     drop(execute!(io::stdout(), DisableMouseCapture));
     restore();
+    let (sending, sent) = app.sending;
+    drop(sending);
+    if sent.recv_timeout(Duration::from_secs(6)) == Err(mpsc::RecvTimeoutError::Timeout) {
+        eprintln!("the daemon didn't answer, so a run you asked for was not sent; start it again");
+    } else if rx.try_iter().any(|frame| frame.at("unsent") == true) {
+        eprintln!("a run you asked for was not sent; start it again");
+    }
     res
 }
 
@@ -672,7 +698,11 @@ fn poll_targets(tx: &mpsc::Sender<Value>) {
         // Without `sims`, which would rerun simctl on every ask.
         let now = match request_with("targets", json!({"sims": false}), false, true) {
             Ok(reply) => Some(reply.at("targets").clone()),
-            Err(err) if err.downcast_ref::<Coded>().is_some() => Some(format!("{err:#}").into()),
+            Err(err)
+                if err.downcast_ref::<Coded>().is_some_and(|coded| coded.0 != "unavailable") =>
+            {
+                Some(format!("{err:#}").into())
+            }
             Err(_) => None,
         };
         // A daemon from before `sims` ignores it and runs simctl on each ask, so it's asked only
@@ -686,8 +716,12 @@ fn poll_targets(tx: &mpsc::Sender<Value>) {
             continue;
         }
         if now.is_some() && now != last {
+            let loaded = targets_event(false);
+            if loaded.at("data").is_null() {
+                continue;
+            }
             last = now;
-            if tx.send(targets_event(false)).is_err() {
+            if tx.send(loaded).is_err() {
                 return;
             }
         }
@@ -753,6 +787,7 @@ impl App {
             prompt: None,
             asked: vec![],
             starting: vec![],
+            sending: mpsc::channel(),
             msg: String::new(),
             msg_since: None,
             no_targets: String::new(),
@@ -773,6 +808,7 @@ impl App {
             focus: Focus::Running,
             cursor: 0,
             history: vec![],
+            history_load: HistoryLoad::Done,
             runs: vec![],
             running: vec![],
             run: None,

@@ -282,8 +282,9 @@ impl App {
         }
     }
 
-    /// `act`'s `Run` or `Take` of `it`: sent at once, so that quitting right after can't lose it,
-    /// and answered in the background, since an update may hold it for long.
+    /// `act`'s `Run` or `Take` of `it`: sent and answered in the background, since a daemon that
+    /// hangs doesn't read it and an update may hold it for long. `sending` keeps the pane from
+    /// closing before it is sent.
     fn run_target(&mut self, it: Item, only: Vec<String>, take: bool) {
         self.prompt = None;
         // `run` goes by name, so it would restart the target's live run. `Take` is the answer to a
@@ -300,10 +301,14 @@ impl App {
         let params = json!({"env": env, "take": take, "only": only, "target": it.name,
             "cwd": it.dir.to_string_lossy()});
         let from = self.picked_of(&it);
-        let sent = send("run", params);
+        #[cfg(test)]
+        crate::no_daemon_in_tests("run");
         self.starting.push((it.clone(), only));
         let tx = self.tx.clone();
+        let sending = self.sending.0.clone();
         let run = move || {
+            let sent = send("run", params);
+            let unsent = sent.is_err().then_some(sending);
             let answer = sent
                 .and_then(|mut frames| frames.next().context("daemon closed the connection")?);
             let (code, error) = match answer {
@@ -315,7 +320,7 @@ impl App {
             };
             let dir = it.dir.to_string_lossy();
             tx.send(json!({"event": "ran", "name": it.name, "dir": dir, "code": code,
-                "error": error, "from": from}))
+                "error": error, "from": from, "unsent": unsent.is_some()}))
         };
         drop(thread::spawn(run));
     }

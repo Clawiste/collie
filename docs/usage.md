@@ -113,3 +113,21 @@ waiting for APP-7, queued for iPhone (held by w1:p2); new runs start as normal, 
   restart.
 - A daemon from before this command (0.2.0 or older) needs one full restart first:
   `collie daemon stop` stops every process it runs, and the next command starts the new build.
+
+## When the daemon hangs
+
+A command that hears nothing for 10 s asks the daemon for a sign of life, and again until one comes.
+While the daemon answers, the command waits on, however long the work takes. After 30 s without an
+answer it fails with `unavailable`. What you asked for may still happen if the daemon wakes up: after
+a failed `collie run web`, `web` can still start.
+
+A daemon that hangs can't stop itself, so `collie daemon stop` prints the command that ends it, a
+`kill -9` of the process that holds `daemon.lock`. Paste it into a shell as it is: the path in it is
+quoted. The next command starts a new daemon, which stops every process the old one ran. Nothing is
+killed unless you run that command yourself. If the daemon wakes up by itself after all, it still
+carries out the stop: it stops every process and ends.
+
+`collie tui` waits at most 2 s after a key, says "no answer from the daemon yet" when you asked for
+something, and shows "daemon gone" after 30 s. It goes on by itself once the daemon answers. Quit it
+before a run you asked for could be sent, and it waits up to 6 s, then says on the terminal that the
+run was not sent: start it again.

@@ -35,7 +35,8 @@ or `ADMIN` for them. When it says anything else, or you can't tell, follow
 
 | Part | Owns |
 | --- | --- |
-| `src/main.rs`, `src/cli/` | the clap definitions, the dispatch, the daemon client; each command's text output |
+| `src/main.rs`, `src/cli/` | the clap definitions, the dispatch; each command's text output |
+| `src/client.rs` | the daemon client: sends a request and waits for its answers |
 | `src/daemon.rs`, `src/daemon/` | the per-user daemon on a Unix socket: every process, dib, simulator, pin, build slot and log, and offload to a remote Mac (`remote*.rs`) |
 | `src/tui.rs`, `src/tui/` | the Collie pane |
 | `src/eco.rs`, `src/eco/` | ecosystems (cargo, node, Xcode, `collie.toml` tasks), device platforms, the Xcode launch scripts |
@@ -64,8 +65,9 @@ or `ADMIN` for them. When it says anything else, or you can't tell, follow
   files: `tui/running.rs` builds its rows, `tui/sidebar.rs` draws them.
   The pop-up list (targets, runtimes, devices) is `tui/picker.rs`: its drawing, rows and, unlike a
   view, keys.
-- CLI: `src/main.rs` keeps `main`, the clap definitions, the dispatch and the daemon client; each
-  `cmd_*` and its text output go in `src/cli/<topic>.rs`, shared output (`print`) in `src/cli.rs`.
+- CLI: `src/main.rs` keeps `main`, the clap definitions and the dispatch; each `cmd_*` and its text
+  output go in `src/cli/<topic>.rs`, shared output (`print`) in `src/cli.rs`. What talks to the
+  daemon is `src/client.rs`.
 - Visibility: `pub(super)` within an area; what other areas use is `pub(crate)` and re-exported from
   the area root, so callers write `crate::eco::Sim`, not `crate::eco::platform::Sim`.
 
@@ -229,7 +231,7 @@ A behaviour change comes with a test of it that fails without the change.
 
 - Unit tests live in `#[cfg(test)] mod tests` of the file they test, helpers shared across files in
   `<area>/testkit.rs`. Logic that otherwise needs a daemon, a terminal or a device gets a pure fn
-  and a unit test (`holder_from` in `src/main.rs`). `src/tui/recent_tests.rs` tests "recent" across
+  and a unit test (`holder_from` in `src/client.rs`). `src/tui/recent_tests.rs` tests "recent" across
   the pane's files, with keys, clicks and drawn rows.
 - CLI tests are `tests/cli/<topic>.rs`, declared from `tests/cli.rs` with `#[path]`. They drive the
   built binary through `Daemon` in `tests/cli/harness.rs`: each has its own state dir under
@@ -245,7 +247,7 @@ A behaviour change comes with a test of it that fails without the change.
   condition with a deadline (`until` in the harness, 20 s); never a fixed `sleep` followed by an
   assertion.
 - No test depends on the user's state dir, herdr or a real simulator or device. A unit test that
-  would send the daemon a request panics (`no_daemon_in_tests` in `src/main.rs`); a new thread that
+  would send the daemon a request panics (`no_daemon_in_tests` in `src/client.rs`); a new thread that
   sends one calls it before spawning.
 
 ### Screens
@@ -309,10 +311,10 @@ the same change.
   the deadline. No other exit code for a new failure: use a coded error.
 - A clap field's `///` doc comment is its `--help` text, which agents read first. Keep it accurate
   and say what a default is.
-- The holder comes from `holder_from` in `src/main.rs`: `HERDR_PANE_ID`, then `COLLIE_HOLDER`, then
+- The holder comes from `holder_from` in `src/client.rs`: `HERDR_PANE_ID`, then `COLLIE_HOLDER`, then
   `CLAUDE_CODE_SESSION_ID` (as `claude:<id>`), then `host:<ppid>`.
 - When the daemon is an older build than the client, the CLI warns once per holder per daemon build
-  (`STALE` in `src/main.rs`).
+  (`STALE` in `src/client.rs`).
 
 ### Socket protocol
 
@@ -327,6 +329,15 @@ the same change.
   params to change before sending it again, `{}` for none. A `timeout_ms` in it is what is left of
   a waiting limit, less the time until it is sent again. Only `resend` permits sending a request
   again; after a connection that just ended, the request may have run. `subscribe` gets none.
+- No request waits forever on a daemon that hangs (`next_line` in `src/client.rs`). After 10 s
+  without a line the client asks `status` on a second connection, and any line back starts the count
+  again; after 30 s without one on either, connecting and sending included, it fails with
+  `unavailable`. The request may still run later, so no text may say that it didn't. A request sent
+  without `reconnects`, from the pane's drawing thread, gets 2 s and an uncoded error instead; once
+  one ran out, the others of the same key press or daemon event fail at once (`RAN_OUT`), and what
+  they load is asked for again with the next status. A refused connection counts as silence while
+  `daemon.lock` is held: macOS refuses more than 128 waiting ones. Linux lets `connect` wait for a
+  place, so `connect_within` limits that.
 - `events` (`daemon/feed.rs`) answers what changed since a cursor. `daemon/desktop.rs` sends the same
   messages, and takes the same requests except `daemon.stop`, `daemon.update` and the streaming
   ones, over a TCP port on 127.0.0.1, off by default. The messages are described in
