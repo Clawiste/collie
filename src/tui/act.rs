@@ -289,8 +289,7 @@ impl App {
         self.prompt = None;
         // `run` goes by name, so it would restart the target's live run. `Take` is the answer to a
         // question about that very run.
-        let ended = self.shown().is_some_and(|proc| !proc["ended_at"].is_null());
-        if !take && ended && self.run_replaces(&it) {
+        if !take && self.hides_live_run(&it) {
             self.msg = format!("this run of {} has ended: a newer one is live", it.name);
             return;
         }
@@ -333,6 +332,13 @@ impl App {
                 && of(proc, it)
         };
         self.status.at("processes").as_array().into_iter().flatten().any(live)
+    }
+
+    /// Whether the run on show has ended while a newer run of `it` is live, which refuses `r` and
+    /// `F`.
+    pub(super) fn hides_live_run(&self, it: &Item) -> bool {
+        let ended = self.shown().is_some_and(|proc| !proc["ended_at"].is_null());
+        ended && self.run_replaces(it)
     }
 
     /// Whether `r` restarts a live run, rather than starting one or refusing.

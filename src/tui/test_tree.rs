@@ -110,9 +110,9 @@ impl App {
 
     /// What `r` runs, in the words its button and the bottom line show, and the tests that takes
     /// (none: the whole target): the marked ones, else the row selected in the tests tab, else the
-    /// target. None for a `collie exec` command.
+    /// target. None for a `collie exec` command, and while `r` would be refused.
     pub(super) fn r_runs(&self) -> Option<(String, Vec<String>)> {
-        if self.shown_exec() {
+        if self.shown_exec() || self.current().is_some_and(|it| self.hides_live_run(&it)) {
             return None;
         }
         let (restarts, marked) = (self.r_restarts(), self.marked());
@@ -143,9 +143,10 @@ impl App {
     }
 
     /// The tests that `F` reruns: the failed ones on the tests tab. None while the shown run is
-    /// live, or for a `collie exec` command.
+    /// live, for a `collie exec` command, or while `F` would be refused.
     pub(super) fn f_reruns(&self) -> Vec<String> {
-        if self.live() || self.shown_exec() {
+        let hides = self.current().is_some_and(|it| self.hides_live_run(&it));
+        if self.live() || self.shown_exec() || hides {
             vec![]
         } else {
             self.failed_ids()

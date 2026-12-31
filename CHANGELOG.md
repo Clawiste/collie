@@ -106,8 +106,9 @@ together: move the daemon to the new build after an upgrade, with `collie daemon
   `collie exec --wait` after its own command had ended, or `collie logs --follow` after the daemon
   had crashed. A run no longer inherits the daemon's connections and other runs' output.
 - In `collie tui`, `r` and `F` on a finished run restarted the live run of the same target. They now
-  start nothing and say that a newer run is live. After a start from a picked run, the pane shows
-  the new run, so the next `r` restarts that one.
+  start nothing and say that a newer run is live, and the header and the bottom line don't offer
+  them there. After a start from a picked run, the pane shows the new run, so the next `r` restarts
+  that one.
 - In `collie tui`, the message after picking a simulator or device said "r to restart" also when `r`
   would not restart the live run, such as with a finished run on show. So did the `r` button and the
   bottom line for a live build-only run, though `r` starts a full run beside it. They now say
