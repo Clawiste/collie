@@ -470,7 +470,7 @@ impl App {
                 let said = failed.chain(self.slow_actions());
                 let actions = said.map(|note| (format!("{note}  \u{2502}  ").yellow(), None));
                 let notes: Vec<(Span<'static>, Option<Act>)> =
-                    gone.into_iter().chain(stale).chain(held).chain(actions).chain(msg).collect();
+                    held.into_iter().chain(actions).chain(msg).chain(gone).chain(stale).collect();
                 let dib = match (self.focus, self.run_sel) {
                     (Focus::Running, RunSel::Dib(id)) if self.input.is_none() => {
                         self.lease(id).map(|lease| self.dib_keys(id, lease))

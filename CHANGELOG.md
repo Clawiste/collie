@@ -34,6 +34,8 @@ together: move the daemon to the new build after an upgrade, with `collie daemon
 - No key in `collie tui` starts a daemon any more, `r` included: after `collie daemon stop` it says
   that it wasn't sent. Open the pane again, or run any other `collie` command, such as
   `collie status`, to start a daemon; a pane that is still open then goes on with it.
+- In the bottom line of `collie tui`, what became of a key comes before "daemon gone" and "the
+  daemon is an older build", which pushed the reason off the edge of an 80-column pane.
 - `collie tui` loads logs, test results and recent runs in the background, so you can move, scroll
   and quit while a slow daemon answers. It says "loading…" when that takes a while, and why when it
   fails, with the older test results still on show; a log without a line in it says "no output".
