@@ -82,7 +82,7 @@ pub(crate) fn cmd_start(json: bool, cmd: &Cmd, started: Instant) -> Result<i32> 
         | Cmd::Skill { .. } => bail!("not a command that starts a process"),
     };
     let deadline = wait.and_then(|ms| started.checked_add(Duration::from_millis(ms)));
-    let answer = send_with(method, params, true, true, deadline)?
+    let answer = send_with(method, params, true, deadline, |_| {})?
         .next()
         .context("daemon closed the connection")?;
     if let Err(err) = &answer {

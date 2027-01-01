@@ -1,18 +1,13 @@
 use super::fmt::text;
 use super::sidebar::dib_label;
 use super::{
-    Act, App, Col, ContainerTab, Expanded, Focus, HistoryLoad, Input, Item, OnFailure, Prompt,
-    RECENT_STEP, Recent, RunRow, RunSel, TOO_SHORT,
+    Act, App, Col, ContainerTab, Expanded, Focus, HistoryLoad, Input, Item, OnFailure, RECENT_STEP,
+    Recent, RunRow, RunSel, TOO_SHORT,
 };
-use crate::daemon::{At as _, Coded, who};
+use crate::daemon::At as _;
 use crate::eco::Level;
-use crate::{holder, request_with, send};
-use anyhow::Context as _;
 use serde_json::{Value, json};
-use std::collections::HashMap;
-use std::env;
 use std::process::{Command, Stdio};
-use std::thread;
 
 impl App {
     pub(super) fn act(&mut self, act: Act) {
@@ -280,48 +275,6 @@ impl App {
         }
     }
 
-    /// `act`'s `Run` or `Take` of `it`: sent and answered in the background, since a daemon that
-    /// hangs doesn't read it and an update may hold it for long. `sending` keeps the pane from
-    /// closing before it is sent.
-    fn run_target(&mut self, it: Item, only: Vec<String>, take: bool) {
-        self.prompt = None;
-        // `run` goes by name, so it would restart the target's live run. `Take` is the answer to a
-        // question about that very run.
-        if !take && self.hides_live_run(&it) {
-            self.msg = format!("this run of {} has ended: a newer one is live", it.name);
-            return;
-        }
-        let env: HashMap<_, _> = env::vars().collect();
-        if self.starting.iter().any(|(other, _)| *other == it) {
-            return;
-        }
-        let params = json!({"env": env, "take": take, "only": only, "target": it.name,
-            "cwd": it.dir.to_string_lossy()});
-        let from = self.picked_of(&it);
-        #[cfg(test)]
-        crate::no_daemon_in_tests("run");
-        self.starting.push((it.clone(), only));
-        let tx = self.tx.clone();
-        let sending = self.sending.0.clone();
-        let run = move || {
-            let sent = send("run", params);
-            let unsent = sent.is_err().then_some(sending);
-            let answer = sent
-                .and_then(|mut frames| frames.next().context("daemon closed the connection")?);
-            let (code, error) = match answer {
-                Ok(_) => (None, None),
-                Err(err) => {
-                    let code = err.downcast_ref::<Coded>().map(|coded| coded.0.clone());
-                    (code, Some(format!("{err:#}")))
-                }
-            };
-            let dir = it.dir.to_string_lossy();
-            tx.send(json!({"event": "ran", "name": it.name, "dir": dir, "code": code,
-                "error": error, "from": from, "unsent": unsent.is_some()}))
-        };
-        drop(thread::spawn(run));
-    }
-
     /// Whether a live run of `it` is one that `run` would restart: not a build-only one.
     pub(super) fn run_replaces(&self, it: &Item) -> bool {
         let live = |proc: &Value| {
@@ -329,7 +282,7 @@ impl App {
                 && proc["scope"] != "build-only"
                 && of(proc, it)
         };
-        self.status.at("processes").as_array().into_iter().flatten().any(live)
+        self.last_status().at("processes").as_array().into_iter().flatten().any(live)
     }
 
     /// Whether the run on show has ended while a newer run of `it` is live, which refuses `r` and
@@ -349,84 +302,6 @@ impl App {
         self.picked()
             .filter(|proc| of(proc, it))
             .map(|proc| text(&proc["id"]).to_owned())
-    }
-
-    /// The runs an update holds, as the bottom line says it; None: it holds none.
-    pub(super) fn held_runs(&self) -> Option<String> {
-        let update = self.status.at("update");
-        if self.starting.is_empty() || update.at("holds_runs") != true {
-            return None;
-        }
-        // Those asked for before it held any are being started, and it waits for them.
-        let mine = |work: &&Value| {
-            work.at("id").is_null()
-                && work.at("target") == "run"
-                && work.at("holder") == holder().as_str()
-        };
-        let started = update.at("for").as_array().into_iter().flatten().filter(mine).count();
-        let held = self.starting.iter().skip(started).map(|(it, _)| it.name.as_str());
-        let names: Vec<&str> = held.collect();
-        let verb = if names.len() == 1 { "waits" } else { "wait" };
-        (!names.is_empty())
-            .then(|| format!("{} {verb} for a collie daemon update", names.join(", ")))
-    }
-
-    /// `on_event` for what became of a `run_target`.
-    pub(super) fn on_ran(&mut self, frame: &Value) {
-        let (name, dir) = (text(frame.at("name")), text(frame.at("dir")));
-        let mut starting = self.starting.iter();
-        let Some(at) =
-            starting.position(|(it, _)| it.name == name && it.dir.to_string_lossy() == dir)
-        else {
-            return;
-        };
-        let (it, only) = self.starting.remove(at);
-        if frame.at("code") == "held" {
-            let by = self
-                .proc_of(&it)
-                .map_or(String::new(), |proc| who(text(&proc["holder"]), proc["agent"].as_str()));
-            self.asked.push(Prompt::Take(it, by, only));
-            return;
-        }
-        if let Some(err) = frame.at("error").as_str() {
-            self.msg = err.into();
-            return;
-        }
-        let what = if only.is_empty() {
-            String::new()
-        } else {
-            format!(" ({} of its tests)", only.len())
-        };
-        if self.marks.len() == only.len()
-            && self
-                .marks
-                .iter()
-                .all(|mark| only.iter().any(|id| *mark == format!("{name}\t{id}")))
-        {
-            self.marks.clear();
-        }
-        self.msg = format!("started {name}{what}");
-        // Unpicked rather than picking the new id: `status` may not have it yet, and
-        // `rebuild_items` drops a picked run it can't find.
-        if let Some(from) = frame.at("from").as_str()
-            && self.run.as_deref() == Some(from)
-        {
-            (self.sel, self.run) = (Some(it), None);
-            self.sync();
-        }
-    }
-
-    /// `act`'s `Stop` of `it`, unless the run on show is one that ended.
-    fn stop_target(&mut self, it: &Item) {
-        // `stop` goes by name, so it would hit the target's live run instead.
-        if self.shown().is_some_and(|proc| !proc["ended_at"].is_null()) {
-            self.msg = format!("this run of {} has ended", it.name);
-            return;
-        }
-        self.msg = match Self::req("stop", it, json!({})) {
-            Ok(_) => format!("stopped {}", it.name),
-            Err(err) => format!("{err:#}"),
-        }
     }
 
     /// Opens `it`'s port in the browser, or its running simulator in `DeviceHub`.
@@ -479,23 +354,17 @@ impl App {
                 });
                 let Some((label, also)) = known else {
                     self.run_sel = RunSel::Shown;
-                    self.msg = if self.status.is_null() {
-                        "nothing done: the daemon is gone".into()
-                    } else {
-                        "that dib is already gone".into()
-                    };
+                    self.msg = "that dib is already gone".into();
                     return;
                 };
-                let release = matches!(act, Act::Release(_));
-                let method = if release { "lease.release" } else { "lease.renew" };
-                self.msg = match request_with(method, json!({"id": id}), true, false) {
-                    Ok(_) if release => {
-                        self.run_sel = RunSel::Shown;
-                        format!("released {label}{also}")
-                    }
-                    Ok(_) => format!("renewed {label} for 2h"),
-                    Err(err) => format!("{err:#}"),
-                }
+                let (method, doing, done) = if matches!(act, Act::Release(_)) {
+                    let done = format!("released {label}{also}");
+                    ("lease.release", format!("releasing {label}"), done)
+                } else {
+                    let done = format!("renewed {label} for 2h");
+                    ("lease.renew", format!("renewing {label}"), done)
+                };
+                self.send_action(method, json!({"id": id}), doing, done);
             }
             Act::Targets
             | Act::Pin(_)
@@ -534,7 +403,7 @@ impl App {
     fn act_input(&mut self, act: Act) {
         match act {
             Act::Targets => self.open_targets(),
-            Act::Pin(it) => self.set_pin(it),
+            Act::Pin(it) => self.set_pin(&it),
             // The destination list still opens with physical devices when no runtime is installed.
             Act::Edit(i @ (Input::Runtime | Input::Device))
                 if self.runtimes.as_ref().is_none_or(|runtimes| {
@@ -721,124 +590,6 @@ mod tests {
     use super::*;
     use ratatui_crossterm::crossterm::event::KeyCode;
     use std::sync::mpsc;
-
-    #[test]
-    fn a_run_someone_else_holds_asks_to_take_it_over_with_the_same_tests() {
-        let mut app = App::new(mpsc::channel().0, "/w".into());
-        let it = Item {
-            name: "tests".into(),
-            dir: "/w".into(),
-            local: true,
-        };
-        app.starting.push((it, vec!["one".into()]));
-        app.on_ran(&json!({"event": "ran", "name": "tests", "dir": "/w", "code": "held",
-            "error": "tests is held by t:p2"}));
-        app.settle_msg(String::new());
-        assert!(
-            matches!(&app.prompt, Some(Prompt::Take(_, _, only)) if *only == ["one"]),
-            "{}",
-            app.msg
-        );
-        assert!(app.starting.is_empty(), "it can be started again");
-    }
-
-    #[test]
-    fn a_started_run_clears_its_own_marks_whatever_is_selected() {
-        let item = |name: &str| Item {
-            name: name.into(),
-            dir: "/w".into(),
-            local: true,
-        };
-        let mut app = App::new(mpsc::channel().0, "/w".into());
-        app.sel = Some(item("web-tests"));
-        for (marked, sent, left) in [
-            (&["api-tests\tone"][..], &["one"][..], 0),
-            (&["web-tests\tone"], &["one"], 1),
-            (&["api-tests\tone", "api-tests\ttwo"], &["one", "one"], 2),
-        ] {
-            app.marks = marked.iter().map(|&mark| mark.to_owned()).collect();
-            app.starting
-                .push((item("api-tests"), sent.iter().map(|&id| id.to_owned()).collect()));
-            app.on_ran(&json!({"event": "ran", "name": "api-tests", "dir": "/w"}));
-            assert_eq!(app.marks.len(), left, "{marked:?}: api-tests was started with {sent:?}");
-        }
-    }
-
-    #[test]
-    fn a_take_over_question_waits_until_nothing_else_is_open() {
-        let mut app = App::new(mpsc::channel().0, "/w".into());
-        let held = |pane: &mut App| {
-            let it = Item {
-                name: "dev".into(),
-                dir: "/w".into(),
-                local: true,
-            };
-            pane.starting.push((it, vec![]));
-            pane.on_ran(&json!({"event": "ran", "name": "dev", "dir": "/w", "code": "held"}));
-            pane.settle_msg(String::new());
-        };
-        let take =
-            |pane: &App| matches!(&pane.prompt, Some(Prompt::Take(it, ..)) if it.name == "dev");
-        app.act(Act::Edit(Input::Search));
-        held(&mut app);
-        assert!(app.prompt.is_none() && app.input == Some(Input::Search), "still typing");
-        _ = app.key(KeyCode::Esc);
-        app.settle_msg(String::new());
-        assert!(take(&app), "asked once the search is closed");
-        _ = app.key(KeyCode::Char('n'));
-        app.settle_msg(String::new());
-        assert!(app.prompt.is_none(), "asked once");
-
-        let api = Item {
-            name: "api".into(),
-            dir: "/w".into(),
-            local: true,
-        };
-        app.prompt = Some(Prompt::Take(api, String::new(), vec![]));
-        held(&mut app);
-        assert!(app.prompt.is_some() && !take(&app), "the other question stays");
-        _ = app.key(KeyCode::Esc);
-        app.settle_msg(String::new());
-        assert!(take(&app), "asked after the other question");
-    }
-
-    #[test]
-    fn a_run_is_said_to_wait_while_an_update_holds_it() {
-        let mut app = App::new(mpsc::channel().0, "/w".into());
-        let press = |pane: &mut App, name: &str| {
-            let it = Item {
-                name: name.into(),
-                dir: "/w".into(),
-                local: true,
-            };
-            pane.starting.push((it, vec![]));
-        };
-        let update =
-            |holds: bool, work: Value| json!({"update": {"holds_runs": holds, "for": [work]}});
-        let test = json!({"id": "t1", "target": "test", "holder": holder()});
-        app.status = update(true, test.clone());
-        assert_eq!(app.held_runs(), None, "nothing was asked for");
-        press(&mut app, "dev");
-        assert_eq!(app.held_runs().unwrap(), "dev waits for a collie daemon update");
-        press(&mut app, "api");
-        assert_eq!(app.held_runs().unwrap(), "dev, api wait for a collie daemon update");
-        app.status = update(false, test);
-        assert_eq!(app.held_runs(), None, "new runs start as normal");
-        app.status = json!({});
-        assert_eq!(app.held_runs(), None, "no update waits");
-
-        let run = |by: &str| json!({"id": null, "target": "run", "holder": by});
-        app.status = update(true, run(&holder()));
-        assert_eq!(
-            app.held_runs().unwrap(),
-            "api waits for a collie daemon update",
-            "the update waits for dev, which is being started"
-        );
-        app.status = update(true, run("w9:p9"));
-        assert_eq!(app.held_runs().unwrap(), "dev, api wait for a collie daemon update");
-        app.on_ran(&json!({"event": "ran", "name": "dev", "dir": "/w"}));
-        assert_eq!(app.held_runs().unwrap(), "api waits for a collie daemon update");
-    }
 
     #[test]
     fn only_a_newly_picked_ended_test_run_with_failures_opens_the_tests() {

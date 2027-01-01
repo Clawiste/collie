@@ -430,8 +430,8 @@ fn r_is_called_restart_only_when_it_restarts_a_live_run() {
 /// The daemon's answer to the start that `starting` marked, made from what `app` shows now.
 fn answer(app: &App, code: Option<&str>) -> Value {
     let it = app.current().unwrap();
-    json!({"event": "ran", "name": it.name, "dir": it.dir.to_string_lossy(), "code": code,
-        "error": code, "from": app.picked_of(&it)})
+    json!({"event": "ran", "name": it.name, "dir": it.dir.to_string_lossy(), "only": [],
+        "code": code, "error": code, "from": app.picked_of(&it)})
 }
 
 #[test]

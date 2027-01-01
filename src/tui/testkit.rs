@@ -1,6 +1,7 @@
-use super::{Land, Log, LogLoad, Results};
+use super::{Action, App, Land, Log, LogLoad, Results};
 use serde_json::Value;
 use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -37,6 +38,29 @@ pub(super) fn loading_results(age: Duration) -> Results {
         former: None,
         why: None,
     }
+}
+
+/// Action number `ask`, made `age` ago, whose words are `method`'s: "lease.renew going",
+/// "lease.renew done".
+pub(super) fn action(ask: u64, method: &'static str, params: Value, age: Duration) -> Action {
+    Action {
+        ask,
+        method,
+        params,
+        doing: format!("{method} going"),
+        done: format!("{method} done"),
+        since: asked(age),
+        run_since: false,
+    }
+}
+
+/// Whether `act` asks the daemon for `method`; in a unit test that panics, so `act` ends there.
+pub(super) fn asks(app: &mut App, method: &str, act: impl FnOnce(&mut App)) -> bool {
+    catch_unwind(AssertUnwindSafe(|| act(app))).is_err_and(|panicked| {
+        panicked
+            .downcast_ref::<String>()
+            .is_some_and(|said| said.contains(&format!("a unit test sent `{method}`")))
+    })
 }
 
 pub(super) fn asked(age: Duration) -> Instant {

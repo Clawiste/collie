@@ -192,7 +192,7 @@ impl App {
     }
 
     pub(super) fn lease(&self, id: u64) -> Option<&Value> {
-        self.status
+        self.last_status()
             .at("leases")
             .as_array()?
             .iter()
@@ -212,7 +212,7 @@ impl App {
             proc["ended_at"].is_null()
                 && proc["leases"].as_array().is_some_and(|held| held.contains(&lease["id"]))
         };
-        let run = self.status.at("processes").as_array().into_iter().flatten().find(holds);
+        let run = self.last_status().at("processes").as_array().into_iter().flatten().find(holds);
         let stopped = run.map(|proc| format!(", {stops} {}", text(&proc["target"])));
         let gone = if lease["service"].is_object() {
             format!(", {deletes} the database")

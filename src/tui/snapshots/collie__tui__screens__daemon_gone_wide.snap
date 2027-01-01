@@ -2,9 +2,9 @@
 source: src/tui/screens.rs
 expression: terminal.backend()
 ---
-"┌running 5─────────────────↓ 1 more┐☆ api ▾ not running                                                                 "
-"│yours                             │ ▶ run (r)   ⚑ mark (m)                                                             "
-"│ api [running :3001] 12m          │┌ logs  problems ✗1 ⚠2 (+2) ────────────────────────────────────────────────── api ┐"
+"┌running 5─────────────────↓ 1 more┐☆ api ▾ [running :3001]  t1:p1  up 12m                                              "
+"│yours                             │ ⟳ restart (r)   ■ stop (s)   ↗ open (o)   ⚑ mark (m)                               "
+"│›api [running :3001] 12m          │┌ logs  problems ✗1 ⚠2 (+2) ────────────────────────────────────────────────── api ┐"
 "│   t1:p1                          ││filter   search    level all  err  warn  info  source all  build  out  err    meta│"
 "│   holds port 3001                ││   Compiling shop v0.4.0 (/w/shop)                                                │"
 "│   holds postgres :54320          ││  12:34:00.000 · I · build                                                        │"
@@ -35,4 +35,4 @@ expression: terminal.backend()
 "│ ⇄ macmini: 1 of 2 slots free     ││                                                                                  │"
 "│                                  ││                                                                                  │"
 "└──────────────────────────────────┘└──────────────────────────────────────────────────────────────────────────────────┘"
-"daemon gone — reconnecting…  │  ↑/↓ run  ←/→ section  r run  1 target  tab next                                   ? keys"
+"daemon gone — reconnecting…  │  ↑/↓ run  ←/→ section  r restart  1 target  tab next                               ? keys"

@@ -1,12 +1,10 @@
-use super::fmt::{SEP, text};
+use super::fmt::text;
 use super::sidebar::no_targets;
 use super::{App, ContainerTab, HistoryLoad, Input, Item, Land, Log, LogLoad, RunRow, RunSel};
 use crate::daemon::At as _;
-use crate::daemon::Coded;
 use crate::daemon::pick;
 use crate::eco::Target;
 use crate::request_with;
-use anyhow::Result;
 use ratatui_crossterm::crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use ratatui_crossterm::crossterm::execute;
 use serde_json::{Value, json};
@@ -45,16 +43,6 @@ fn on_sim(target: &Value) -> bool {
         .is_some_and(|n| n.iter().any(|need| need["kind"] == "simulator"))
 }
 
-/// What to tell the person when `pin.set` failed with `err`. The bottom line cuts it at its end,
-/// after its warning of an older daemon.
-pub(super) fn pin_error(err: &anyhow::Error) -> String {
-    if err.downcast_ref::<Coded>().is_some_and(|coded| coded.0 == "unknown_method") {
-        "restart it to pin: stops every process it runs (`collie daemon stop`)".into()
-    } else {
-        format!("{err:#}")
-    }
-}
-
 impl App {
     const fn selected(&self) -> Option<&Item> {
         self.sel.as_ref()
@@ -68,9 +56,18 @@ impl App {
             .any(|target| target.name == it.name && target.dir == it.dir && target.kind == "build")
     }
 
+    /// The daemon's status, or the last one while it is gone: what a key pressed then is about.
+    pub(super) fn last_status(&self) -> &Value {
+        if self.status.is_null() {
+            &self.before_gone
+        } else {
+            &self.status
+        }
+    }
+
     /// `it`'s process, by `daemon::pick`'s rule.
     pub(super) fn proc_of(&self, it: &Item) -> Option<&Value> {
-        let procs = self.status.at("processes").as_array()?;
+        let procs = self.last_status().at("processes").as_array()?;
         let mine = procs.iter().rev().filter(|proc| {
             text(&proc["target"]) == it.name && text(&proc["dir"]) == it.dir.to_string_lossy()
         });
@@ -78,10 +75,32 @@ impl App {
     }
 
     /// The selected item and its simulator choice, when it is a local target that runs on a
-    /// simulator.
+    /// simulator. Includes what was chosen and isn't answered yet, since the next choice may build
+    /// on it: a new runtime keeps the device.
     pub(super) fn sim_choice(&self) -> Option<(Item, Value)> {
         let it = self.current().filter(|i| i.local)?;
-        let sim = self.sim.get(&it.name)?.clone();
+        let mut sim = self.sim.get(&it.name)?.clone();
+        for action in self.actions.iter().filter(|action| action.asks("sim.set", &it)) {
+            let params = &action.params;
+            let physical =
+                self.physical.iter().find(|device| device.at("udid") == params.at("physical"));
+            if let Some(device) = physical {
+                *sim.at_mut("physical") = device.clone();
+            } else if let Some(runtime) = self.runtime(params.at("runtime")) {
+                let mut devices = runtime.at("devices").as_array().into_iter().flatten();
+                let device = devices.find(|device| device.at("id") == params.at("device"));
+                sim = json!({
+                    "device": params.at("device"), "device_name": device.map(|dev| dev.at("name")),
+                    "runtime": runtime.at("id"), "runtime_name": runtime.at("name"),
+                    "default": false, "installed": true, "head": sim.at("head") == true,
+                    "template": sim.at("template") == true, "slim": sim.at("slim")
+                });
+            } else if let Some(head) = params.at("head").as_bool().filter(|_| !sim.is_null()) {
+                *sim.at_mut("head") = head.into();
+            } else if let Some(slim) = params.at("slim").as_str().filter(|_| !sim.is_null()) {
+                *sim.at_mut("slim") = if slim == "off" { Value::Null } else { json!([]) };
+            }
+        }
         Some((it, sim))
     }
 
@@ -102,7 +121,8 @@ impl App {
         let running = self
             .proc_of(it)
             .is_some_and(|proc| matches!(text(&proc["state"]), "running" | "building" | "queued"));
-        if self.r_restarts() {
+        let on_show = self.current().is_some_and(|cur| cur.name == it.name && cur.dir == it.dir);
+        if on_show && self.r_restarts() {
             " \u{2014} applies on next run (r to restart)"
         } else if running {
             " \u{2014} applies on next run"
@@ -113,48 +133,16 @@ impl App {
 
     /// Stores the choice in the daemon; it applies to the next run.
     pub(super) fn set_sim(&mut self, it: &Item, params: &Value, note: &str) {
-        match Self::req("sim.set", it, params.clone()) {
-            Ok(reply) => {
-                let sim = reply.at("sim").clone();
-                let later = self.applies_later(it);
-                let head = match (params["head"].as_bool(), params["slim"].as_str()) {
-                    (Some(on), _) => format!("{SEP}head {}", if on { "on" } else { "off" }),
-                    (_, Some(categories)) => format!("{SEP}slim {categories}"),
-                    _ => String::new(),
-                };
-                let ph = sim.at("physical");
-                let to = if ph.is_object() {
-                    format!(
-                        "{}{SEP}{}{SEP}{}",
-                        text(&ph["name"]),
-                        text(&ph["model"]),
-                        text(&ph["os"])
-                    )
-                } else {
-                    format!("{}{SEP}{}", text(sim.at("device_name")), text(sim.at("runtime_name")))
-                };
-                self.msg = format!("{note}{to}{head}{later}");
-                drop(self.sim.insert(it.name.clone(), sim));
-            }
-            Err(err) => self.msg = format!("{err:#}"),
-        }
+        let doing = format!("setting the simulator of {}", it.name);
+        self.send_action("sim.set", Self::params_of(it, params.clone()), doing, note.into());
     }
 
     /// Pins `it`, or unpins it.
-    pub(super) fn set_pin(&mut self, it: Item) {
-        let pinned = !self.pins.contains(&it);
-        match Self::req("pin.set", &it, json!({"pinned": pinned})) {
-            Ok(_) => {
-                self.msg = format!("{} {}", if pinned { "pinned" } else { "unpinned" }, it.name);
-                if pinned {
-                    self.pins.push(it);
-                } else {
-                    self.pins.retain(|pin| *pin != it);
-                }
-                self.rebuild_items();
-            }
-            Err(err) => self.msg = pin_error(&err),
-        }
+    pub(super) fn set_pin(&mut self, it: &Item) {
+        let pinned = !self.pins.contains(it);
+        let un = if pinned { "" } else { "un" };
+        let (doing, done) = (format!("{un}pinning {}", it.name), format!("{un}pinned {}", it.name));
+        self.send_action("pin.set", Self::params_of(it, json!({"pinned": pinned})), doing, done);
     }
 
     /// This worktree's targets. While none is chosen, once the status is known, chooses the first
@@ -223,7 +211,7 @@ impl App {
     /// stays shown when it ends.
     pub(super) fn picked(&self) -> Option<&Value> {
         let id = self.run.as_ref()?;
-        self.status
+        self.last_status()
             .at("processes")
             .as_array()
             .into_iter()
@@ -359,10 +347,10 @@ impl App {
 
     /// Requests about `it` run in its own directory, so processes elsewhere resolve like local
     /// ones.
-    pub(super) fn req(method: &str, it: &Item, mut params: Value) -> Result<Value> {
+    pub(super) fn params_of(it: &Item, mut params: Value) -> Value {
         *params.at_mut("target") = it.name.clone().into();
         *params.at_mut("cwd") = it.dir.to_string_lossy().into();
-        request_with(method, params, true, false)
+        params
     }
 
     pub(super) fn log_id(&self) -> Option<&str> {
@@ -408,7 +396,7 @@ impl App {
         #[cfg(test)]
         crate::no_daemon_in_tests("sims");
         let tx = self.tx.clone();
-        let sims = move || match request_with("sims", json!({}), false, true) {
+        let sims = move || match request_with("sims", json!({}), false) {
             Ok(reply) => tx.send(json!({"event": "sims", "data": reply})),
             Err(err) => tx.send(json!({"event": "sims", "error": format!("simulators: {err:#}")})),
         };
@@ -471,7 +459,6 @@ impl App {
                 }
             }
             Some("gone") => {
-                self.run_sel = RunSel::Shown;
                 if !self.status.is_null() {
                     self.before_gone = mem::take(&mut self.status);
                 }
@@ -483,6 +470,7 @@ impl App {
             Some("logs") => self.on_logs(frame),
             Some("tests") => self.on_tests(frame),
             Some("ran") => self.on_ran(frame),
+            Some("acted") => self.on_acted(frame),
             Some("problems") => {
                 self.fetching = false;
                 match frame.at("error").as_str() {
@@ -558,6 +546,13 @@ impl App {
         // Until a reconnect's first status, and where `subscribe` skipped log events to catch up,
         // records may be missing: reload the tail, keeping the place unless following.
         let missed = frame["lagged"] == true || self.status.is_null();
+        // A restarted daemon may have given the number of the selected dib to another one.
+        if self.status.is_null()
+            && self.before_gone.at("pid") != frame.at("data").at("pid")
+            && matches!(self.run_sel, RunSel::Dib(_))
+        {
+            self.run_sel = RunSel::Shown;
+        }
         self.status = frame["data"].clone();
         self.rebuild_items();
         self.refresh_tests();

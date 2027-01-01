@@ -62,20 +62,8 @@ fn stale(daemon: Option<u64>, me: u64) -> Option<String> {
 pub(crate) const NO_ANSWER: &str = "the daemon has not answered for 30 s and may still do this \
     later; if it stays stuck, `collie daemon stop` says how to end it";
 
-#[derive(Clone, Copy)]
-enum Patience {
-    Asks { quiet: Duration, limit: Duration },
-    Brief(Duration),
-}
-
-impl Patience {
-    fn ran_out(self) -> Error {
-        match self {
-            Self::Asks { .. } => coded("unavailable", NO_ANSWER),
-            Self::Brief(_) => anyhow!("no answer from the daemon yet; it may still do this"),
-        }
-    }
-}
+const QUIET: Duration = Duration::from_secs(10);
+const LIMIT: Duration = Duration::from_secs(30);
 
 /// Sends one request carrying the caller's holder and cwd (unless `params` names one); yields its
 /// response frames.
@@ -83,21 +71,24 @@ pub(crate) fn send(
     method: &str,
     params: Value,
 ) -> Result<impl Iterator<Item = Result<Value>> + use<>> {
-    send_with(method, params, true, true, None)
+    send_with(method, params, true, None, |_| {})
 }
 
-/// `send`; without `start`, an error when no daemon runs instead of starting one; without
-/// `reconnects`, an error when the daemon moves to another build instead of waiting for that one,
-/// and when it doesn't answer within 2 s: for the pane's drawing thread.
+/// `send`; without `start`, an error when no daemon runs instead of starting one.
 /// At `gives_up` it closes its writing side: a run that an update still holds then fails with
 /// `timeout` and never starts, one that is being started goes on.
-pub(crate) fn send_with(
+/// `on_sent` gets `true` each time the whole request is sent, `false` once the daemon refused it
+/// and it has to be sent again, also when sending it had failed.
+pub(crate) fn send_with<F>(
     method: &str,
     mut params: Value,
     start: bool,
-    reconnects: bool,
     gives_up: Option<Instant>,
-) -> Result<impl Iterator<Item = Result<Value>> + use<>> {
+    on_sent: F,
+) -> Result<impl Iterator<Item = Result<Value>> + use<F>>
+where
+    F: Fn(bool),
+{
     #[cfg(test)]
     no_daemon_in_tests(method);
     if params.at("cwd").is_null() {
@@ -111,16 +102,8 @@ pub(crate) fn send_with(
     {
         *params.at_mut("within") = run.into();
     }
-    let patience = if reconnects {
-        Patience::Asks {
-            quiet: Duration::from_secs(10),
-            limit: Duration::from_secs(30),
-        }
-    } else {
-        Patience::Brief(Duration::from_secs(2))
-    };
     let mut asked_at = Instant::now();
-    let stream = match connect(&daemon::socket_path(), patience, asked_at) {
+    let stream = match connect(&daemon::socket_path(), LIMIT, asked_at) {
         Ok(stream) => stream,
         Err(err) if !start || !err.is::<io::Error>() => return Err(err),
         // Set in a GitHub Actions job: a daemon started here would be the job's child, which the
@@ -136,16 +119,18 @@ pub(crate) fn send_with(
         Err(_) => {
             daemon::start(false)?;
             asked_at = Instant::now();
-            connect(&daemon::socket_path(), patience, asked_at)?
+            connect(&daemon::socket_path(), LIMIT, asked_at)?
         }
     };
     let mut lines = BufReader::new(stream);
-    if let Err(err) = ask_within(lines.get_ref(), method, &params, gives_up, patience, asked_at) {
+    if let Err(err) = ask_within(lines.get_ref(), method, &params, gives_up, LIMIT, asked_at) {
         let answers =
             err.is::<io::Error>() && lines.fill_buf().is_ok_and(|unread| unread.ends_with(b"\n"));
         if !answers {
             return Err(err);
         }
+    } else {
+        on_sent(true);
     }
     let mut waited = asked_at.elapsed();
     let sent = method.to_owned();
@@ -153,7 +138,7 @@ pub(crate) fn send_with(
     let mut resent = false;
     let mut answered = move || loop {
         let sock = daemon::socket_path();
-        let line = match next_line(&mut lines, &sock, patience, mem::take(&mut waited)) {
+        let line = match next_line(&mut lines, &sock, (QUIET, LIMIT), mem::take(&mut waited)) {
             Ok(None) => return Ok(None),
             Err(err) if resent && err.is::<io::Error>() => bail!("daemon closed the connection"),
             Ok(Some(read)) if !read.ends_with(b"\n") => bail!(
@@ -164,18 +149,20 @@ pub(crate) fn send_with(
             Err(err) => return Err(err),
         };
         let msg: Value = serde_json::from_slice(&line)?;
-        if reconnects && let Some(resend) = msg.get("resend").and_then(Value::as_object) {
+        if let Some(resend) = msg.get("resend").and_then(Value::as_object) {
             let since = Instant::now();
+            on_sent(false);
             let next = reconnect(&daemon::socket_path(), Duration::from_secs(30))?;
             change(&sent, &mut params, resend, since.elapsed());
             let back = Instant::now();
-            ask_within(&next, &sent, &params, gives_up, patience, back).map_err(|err| {
+            ask_within(&next, &sent, &params, gives_up, LIMIT, back).map_err(|err| {
                 if err.is::<io::Error>() {
                     anyhow!("daemon closed the connection")
                 } else {
                     err
                 }
             })?;
+            on_sent(true);
             waited = back.elapsed();
             resent = true;
             lines = BufReader::new(next);
@@ -208,13 +195,12 @@ fn change(method: &str, params: &mut Value, resend: &Map<String, Value>, moved: 
     }
 }
 
-fn connect(sock: &Path, patience: Patience, since: Instant) -> Result<UnixStream> {
-    let (Patience::Asks { limit, .. } | Patience::Brief(limit)) = patience;
+fn connect(sock: &Path, limit: Duration, since: Instant) -> Result<UnixStream> {
     loop {
         // macOS 27.0 refuses a connection to a daemon that hangs once 128 others wait for it.
         let refused = match connect_within(sock, limit.saturating_sub(since.elapsed())) {
             Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => err,
-            Err(err) if timed_out(&err) => return Err(patience.ran_out()),
+            Err(err) if timed_out(&err) => return Err(coded("unavailable", NO_ANSWER)),
             connected => return Ok(connected?),
         };
         let held = File::open(sock.with_file_name("daemon.lock"))
@@ -223,7 +209,7 @@ fn connect(sock: &Path, patience: Patience, since: Instant) -> Result<UnixStream
             return Err(refused.into());
         }
         if since.elapsed() >= limit {
-            return Err(patience.ran_out());
+            return Err(coded("unavailable", NO_ANSWER));
         }
         thread::sleep(Duration::from_millis(100));
     }
@@ -244,17 +230,16 @@ fn timed_out(err: &io::Error) -> bool {
 fn next_line(
     reader: &mut BufReader<UnixStream>,
     sock: &Path,
-    patience: Patience,
+    (quiet, limit): (Duration, Duration),
     mut spent: Duration,
 ) -> Result<Option<Vec<u8>>> {
     let mut line = vec![];
     let mut asking: Option<(Instant, Option<mpsc::Receiver<bool>>)> = None;
     loop {
-        let wait = match patience {
-            Patience::Asks { .. } if asking.is_some() => Duration::from_millis(100),
-            Patience::Asks { quiet: most, .. } | Patience::Brief(most) => {
-                most.saturating_sub(spent).max(Duration::from_millis(100))
-            }
+        let wait = if asking.is_some() {
+            Duration::from_millis(100)
+        } else {
+            quiet.saturating_sub(spent).max(Duration::from_millis(100))
         };
         // macOS 27.0 refuses this once the daemon has gone; reading then doesn't wait anyway.
         drop(reader.get_ref().set_read_timeout(Some(wait)));
@@ -264,9 +249,6 @@ fn next_line(
             Err(err) if !timed_out(&err) => return Err(err.into()),
             Err(_) => {}
         }
-        let Patience::Asks { quiet, limit } = patience else {
-            return Err(patience.ran_out());
-        };
         if line.len() > had {
             spent = Duration::ZERO;
             asking = None;
@@ -296,7 +278,7 @@ fn next_line(
             Ok(false) | Err(TryRecvError::Disconnected) => *second = None,
         }
         if since.elapsed() >= limit.saturating_sub(quiet.max(spent)) {
-            return Err(patience.ran_out());
+            return Err(coded("unavailable", NO_ANSWER));
         }
     }
 }
@@ -306,16 +288,15 @@ fn ask_within(
     method: &str,
     params: &Value,
     gives_up: Option<Instant>,
-    patience: Patience,
+    limit: Duration,
     since: Instant,
 ) -> Result<()> {
-    let (Patience::Asks { limit, .. } | Patience::Brief(limit)) = patience;
     let left = limit.saturating_sub(since.elapsed()).max(Duration::from_millis(1));
     // macOS 27.0 refuses this once the daemon has gone, which sending then reports.
     drop(stream.set_write_timeout(Some(left)));
     ask(stream, method, params, gives_up).map_err(|err| {
         if timed_out(&err) {
-            patience.ran_out()
+            coded("unavailable", NO_ANSWER)
         } else {
             err.into()
         }
@@ -341,20 +322,24 @@ fn ask(
             _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &raw const on, 4);
         }
     }
+    let (limit, since) = (stream.write_timeout().ok().flatten(), Instant::now());
     let request = format!("{}\n", json!({"id": 1_i32, "method": method, "params": params}));
-    let limit = stream.write_timeout().ok().flatten();
-    let since = Instant::now();
     let mut rest = request.as_bytes();
-    // A write that times out halfway reports what it wrote, and the next one waits anew.
     while !rest.is_empty() {
-        match stream.write(rest) {
+        if let Some(most) = limit {
+            let left = most.saturating_sub(since.elapsed());
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            // macOS 27.0 refuses this once the daemon has gone, which writing then reports.
+            drop(stream.set_write_timeout(Some(left)));
+        }
+        // In one large write, macOS 27.0 and Linux 7.0 wait anew whenever the daemon reads a part.
+        match stream.write(rest.get(..2048).unwrap_or(rest)) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(count) => rest = rest.get(count..).unwrap_or_default(),
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
             Err(err) => return Err(err),
-        }
-        if !rest.is_empty() && limit.is_some_and(|most| since.elapsed() >= most) {
-            return Err(io::ErrorKind::TimedOut.into());
         }
     }
     if let Some(at) = gives_up {
@@ -416,17 +401,12 @@ pub(crate) fn no_daemon_in_tests(method: &str) {
 }
 
 pub(crate) fn request(method: &str, params: Value) -> Result<Value> {
-    request_with(method, params, true, true)
+    request_with(method, params, true)
 }
 
-/// `request`; `start` and `reconnects` as in `send_with`.
-pub(crate) fn request_with(
-    method: &str,
-    params: Value,
-    start: bool,
-    reconnects: bool,
-) -> Result<Value> {
-    let frame = send_with(method, params, start, reconnects, None)?
+/// `request`; `start` as in `send_with`.
+pub(crate) fn request_with(method: &str, params: Value, start: bool) -> Result<Value> {
+    let frame = send_with(method, params, start, None, |_| {})?
         .next()
         .context("daemon closed the connection")??;
     Ok(frame.at("result").clone())
@@ -443,7 +423,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "a unit test sent `status` to the collie daemon")]
     fn a_unit_test_cannot_reach_the_daemon() {
-        drop(request_with("status", json!({}), false, true));
+        drop(request_with("status", json!({}), false));
     }
 
     #[test]
@@ -479,11 +459,8 @@ mod tests {
         }
     }
 
-    fn asks(quiet: u64, limit: u64) -> Patience {
-        Patience::Asks {
-            quiet: Duration::from_millis(quiet),
-            limit: Duration::from_millis(limit),
-        }
+    fn asks(quiet: u64, limit: u64) -> (Duration, Duration) {
+        (Duration::from_millis(quiet), Duration::from_millis(limit))
     }
 
     fn scratch_sock(name: &str) -> PathBuf {
@@ -494,18 +471,14 @@ mod tests {
     fn a_daemon_that_accepts_and_never_answers_is_given_up_on() {
         let sock = scratch_sock("silent");
         let listener = UnixListener::bind(&sock).unwrap();
-        let ended = [asks(100, 500), Patience::Brief(Duration::from_millis(200))].map(|patience| {
-            let stream = UnixStream::connect(&sock).unwrap();
-            ask_within(&stream, "wait", &json!({}), None, patience, Instant::now()).unwrap();
-            next_line(&mut BufReader::new(stream), &sock, patience, Duration::ZERO).unwrap_err()
-        });
+        let stream = UnixStream::connect(&sock).unwrap();
+        ask(&stream, "wait", &json!({}), None).unwrap();
+        let mut reader = BufReader::new(stream);
+        let err = next_line(&mut reader, &sock, asks(100, 500), Duration::ZERO).unwrap_err();
         drop(listener);
         drop(fs::remove_file(&sock));
-        let coded = ended[0].downcast_ref::<Coded>().unwrap();
+        let coded = err.downcast_ref::<Coded>().unwrap();
         assert_eq!((coded.0.as_str(), coded.1.as_str()), ("unavailable", NO_ANSWER));
-        assert!(!ended[1].is::<Coded>(), "the pane asks again after it");
-        let brief = "no answer from the daemon yet; it may still do this";
-        assert_eq!(ended[1].to_string(), brief);
     }
 
     #[test]
@@ -554,14 +527,30 @@ mod tests {
     #[test]
     fn a_request_that_the_daemon_never_reads_is_given_up_on() {
         let params = json!({"env": "x".repeat(4_000_000)});
-        for patience in [asks(100, 4000), Patience::Brief(Duration::from_millis(200))] {
-            let (stream, _daemon) = UnixStream::pair().unwrap();
-            let since = Instant::now();
-            let err = ask_within(&stream, "run", &params, None, patience, since).unwrap_err();
-            assert!(since.elapsed() < Duration::from_secs(7), "sending has one limit in all");
-            assert_eq!(err.to_string(), patience.ran_out().to_string());
-            assert_eq!(err.is::<Coded>(), matches!(patience, Patience::Asks { .. }), "{err}");
-        }
+        let (stream, _daemon) = UnixStream::pair().unwrap();
+        let (limit, since) = (Duration::from_secs(4), Instant::now());
+        let err = ask_within(&stream, "run", &params, None, limit, since).unwrap_err();
+        assert!(since.elapsed() < Duration::from_secs(7), "sending has one limit in all");
+        let coded = err.downcast_ref::<Coded>().unwrap();
+        assert_eq!((coded.0.as_str(), coded.1.as_str()), ("unavailable", NO_ANSWER));
+    }
+
+    #[test]
+    fn a_request_that_the_daemon_reads_too_slowly_is_given_up_on() {
+        let params = json!({"env": "x".repeat(4_000_000)});
+        let (stream, mut daemon) = UnixStream::pair().unwrap();
+        drop(thread::spawn(move || {
+            let mut part = vec![0_u8; 200_000];
+            for _ in 0_i32..6_i32 {
+                thread::sleep(Duration::from_secs(1));
+                _ = daemon.read(&mut part).unwrap();
+            }
+        }));
+        let (limit, since) = (Duration::from_secs(4), Instant::now());
+        let err = ask_within(&stream, "run", &params, None, limit, since).unwrap_err();
+        let took = since.elapsed();
+        assert!(took < Duration::from_secs(7), "one limit in all, not one a read: {took:?}");
+        assert_eq!(err.to_string(), NO_ANSWER);
     }
 
     #[test]

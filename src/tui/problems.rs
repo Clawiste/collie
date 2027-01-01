@@ -48,7 +48,7 @@ impl App {
         crate::no_daemon_in_tests("problems");
         let tx = self.tx.clone();
         drop(thread::spawn(move || {
-            drop(tx.send(match request_with("problems", json!({"rescan": rescan}), false, true) {
+            drop(tx.send(match request_with("problems", json!({"rescan": rescan}), false) {
                 Ok(reply) => json!({"event": "problems", "data": reply}),
                 Err(err) => json!({"event": "problems", "error": format!("problems: {err:#}")}),
             }));

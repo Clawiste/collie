@@ -44,6 +44,8 @@ mod runs;
 mod skill;
 #[path = "cli/tui.rs"]
 mod tui;
+#[path = "cli/tui_sends.rs"]
+mod tui_sends;
 #[path = "cli/update.rs"]
 mod update;
 #[path = "cli/update_reconnect.rs"]

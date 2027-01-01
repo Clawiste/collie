@@ -1,6 +1,6 @@
 use super::recent_tests::{drawn, shows};
 use super::screens::{HEIGHT, check, run, shop, status, with, with_logs};
-use super::testkit::{asked, loaded_log, loaded_results, loading_log, loading_results};
+use super::testkit::{asked, asks, loaded_log, loaded_results, loading_log, loading_results};
 use super::{
     App, ContainerTab, Failure, Focus, HistoryLoad, LOADING_AFTER, Land, Log, LogLoad, OnFailure,
     Results, STATUS_WAITS, VIEW_CAP,
@@ -9,7 +9,6 @@ use crate::daemon::At as _;
 use ratatui_crossterm::crossterm::event::KeyCode;
 use serde_json::{Value, json};
 use std::ops::Range;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
 
 const YOUNG: Duration = Duration::from_millis(100);
@@ -45,15 +44,6 @@ fn lines(app: &App) -> Vec<&str> {
 
 fn failure(why: &str, again: bool) -> Failure {
     Failure { why: why.into(), again }
-}
-
-/// Whether `act` asks the daemon for `method`; in a unit test that panics, so `act` ends there.
-fn asks(app: &mut App, method: &str, act: impl FnOnce(&mut App)) -> bool {
-    catch_unwind(AssertUnwindSafe(|| act(app))).is_err_and(|panicked| {
-        panicked
-            .downcast_ref::<String>()
-            .is_some_and(|said| said.contains(&format!("a unit test sent `{method}`")))
-    })
 }
 
 /// A log of `count` lines from the record that the person jumped to, as the answer to request 2.

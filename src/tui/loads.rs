@@ -19,15 +19,15 @@ use std::time::Instant;
 pub(super) fn load_logs(asked: &mpsc::Receiver<(u64, Value)>, tx: &mpsc::Sender<Value>) {
     while let Ok(first) = asked.recv() {
         let (ask, params) = asked.try_iter().last().unwrap_or(first);
-        let answer = request_with("logs", params, false, true);
+        let answer = request_with("logs", params, false);
         if tx.send(answer_event("logs", json!({"ask": ask}), answer)).is_err() {
             return;
         }
     }
 }
 
-fn answer_event(method: &str, mut about: Value, answer: Result<Value>) -> Value {
-    *about.at_mut("event") = method.into();
+pub(super) fn answer_event(event: &str, mut about: Value, answer: Result<Value>) -> Value {
+    *about.at_mut("event") = event.into();
     match answer {
         Ok(reply) => *about.at_mut("data") = reply,
         Err(err) => {
@@ -303,7 +303,8 @@ impl App {
         }
     }
 
-    /// Since when each load that is out has been, except of a log whose lines are on show.
+    /// Since when each load and action that is out has been, except of a log whose lines are on
+    /// show.
     pub(super) fn loads(&self) -> impl Iterator<Item = Instant> {
         let history = match &self.history_load {
             HistoryLoad::Loading { since, .. } => Some(*since),
@@ -312,10 +313,14 @@ impl App {
         let report = self.report_data.iter().map(|(_, results)| results);
         let tests = report.chain(self.results.values().map(|(_, results)| results));
         let waits = self.lines_wait().into_iter();
-        waits.chain(history).chain(tests.filter_map(|results| match results {
-            Results::Loading { since, .. } => Some(*since),
-            Results::Loaded(_) | Results::Failed { .. } => None,
-        }))
+        let actions = self.actions.iter().map(|action| action.since);
+        waits
+            .chain(history)
+            .chain(actions)
+            .chain(tests.filter_map(|results| match results {
+                Results::Loading { since, .. } => Some(*since),
+                Results::Loaded(_) | Results::Failed { .. } => None,
+            }))
     }
 
     /// Clears the lines on show once their log has been loading for `LOADING_AFTER`, so that no key
@@ -345,7 +350,7 @@ impl App {
         crate::no_daemon_in_tests(method);
         let tx = self.tx.clone();
         drop(thread::spawn(move || {
-            drop(tx.send(answer_event(method, about, request_with(method, params, false, true))));
+            drop(tx.send(answer_event(method, about, request_with(method, params, false))));
         }));
     }
 
@@ -407,12 +412,7 @@ impl App {
     /// rerun drops a live run: in neither, the picked one would be unpicked. When such a run ended,
     /// only the history knows.
     fn apply_alone(&mut self, frame: &Value) {
-        let last = if self.status.is_null() {
-            &self.before_gone
-        } else {
-            &self.status
-        };
-        let mut left = last["processes"].as_array().cloned().unwrap_or_default();
+        let mut left = self.last_status()["processes"].as_array().cloned().unwrap_or_default();
         let now = frame.at("data")["processes"].as_array();
         left.retain(|proc| !now.is_some_and(|all| all.iter().any(|its| its["id"] == proc["id"])));
         for proc in left.iter_mut().filter(|proc| proc["ended_at"].is_null()) {
