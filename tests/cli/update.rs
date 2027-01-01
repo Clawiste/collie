@@ -1,4 +1,4 @@
-use crate::harness::{Daemon, until, work_repo};
+use crate::harness::{Daemon, PATIENCE, until, work_repo};
 use serde_json::{Value, json};
 use std::fs;
 use std::fs::File;
@@ -80,7 +80,7 @@ fn collie_of(binary: &Path, daemon: &Daemon, args: &[&str]) -> (bool, Value) {
 
 pub(crate) fn ask(daemon: &Daemon, binary: &Path) -> Vec<Value> {
     let mut stream = UnixStream::connect(daemon.0.join("collie.sock")).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(40))).unwrap();
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
     let params = json!({"binary": binary, "holder": "t:p1", "cwd": "/"});
     let request = json!({"id": 1_i32, "method": "daemon.update", "params": params});
     writeln!(stream, "{request}").unwrap();
@@ -101,7 +101,7 @@ pub(crate) fn ask(daemon: &Daemon, binary: &Path) -> Vec<Value> {
 
 pub(crate) fn frame_of(daemon: &Daemon, method: &str) -> Value {
     let mut stream = UnixStream::connect(daemon.0.join("collie.sock")).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
     writeln!(stream, "{}", json!({"id": 1_i32, "method": method, "params": {}})).unwrap();
     let mut line = String::new();
     _ = BufReader::new(stream).read_line(&mut line).unwrap();
@@ -267,8 +267,8 @@ fn ends_before_during_and_after_an_update_are_recorded() {
         ("before", "exit 7"),
         ("during", during.as_str()),
         ("after", after.as_str()),
-        ("killed-during", "sleep 60"),
-        ("killed-after", "sleep 60"),
+        ("killed-during", "sleep 600"),
+        ("killed-after", "sleep 600"),
     ];
     let repo = app(&daemon, &scripts);
     for (name, _) in scripts {
@@ -494,7 +494,7 @@ fn a_server_whose_log_cannot_be_opened_runs_on_through_an_update() {
 #[test]
 fn a_daemon_told_to_stop_during_the_swap_stops_as_always() {
     let daemon = Daemon::new("update-stopped");
-    let repo = app(&daemon, &[("quiet", "sleep 60")]);
+    let repo = app(&daemon, &[("quiet", "sleep 600")]);
     drop(start(&daemon, &repo, &["run", "quiet"]));
     let pid = pid_of(&daemon, "quiet");
     let own_pid = daemon_pid(&daemon);
@@ -527,7 +527,7 @@ fn a_daemon_told_to_stop_while_it_closes_down_answers_and_stops_its_servers() {
     let python = Command::new("python3").arg("--version").output();
     drop(python.expect("this test needs python3"));
     let daemon = Daemon::new("update-stopped-closing");
-    let repo = app(&daemon, &[("quiet", "sleep 60"), ("leave", "exec python3 leave.py")]);
+    let repo = app(&daemon, &[("quiet", "sleep 600"), ("leave", "exec python3 leave.py")]);
     fs::write(repo.join("leave.py"), LEAVE).unwrap();
     drop(start(&daemon, &repo, &["run", "quiet"]));
     let pid = pid_of(&daemon, "quiet");
@@ -540,7 +540,7 @@ fn a_daemon_told_to_stop_while_it_closes_down_answers_and_stops_its_servers() {
     touch checked";
     let binary = fake(&daemon, "new", script);
     let mut waiting = UnixStream::connect(daemon.0.join("collie.sock")).unwrap();
-    waiting.set_read_timeout(Some(Duration::from_secs(40))).unwrap();
+    waiting.set_read_timeout(Some(PATIENCE)).unwrap();
     let params = json!({"target": "quiet", "until": "exited", "holder": "t:p1", "cwd": repo});
     writeln!(waiting, "{}", json!({"id": 1_i32, "method": "wait", "params": params})).unwrap();
     drop(start(&daemon, &repo, &["run", "leave"]));
@@ -616,7 +616,7 @@ fn a_pane_closed_during_an_update_is_closed_whichever_build_goes_on() {
         list("panes.json", json!([pane("t:p1", "a"), pane("t:p4", "d"), pane("t:p2", "b")]));
         list("after.json", json!([pane("t:p1", "a"), pane("u:p1", "d")]));
         let subscribers = herdr(&daemon);
-        let silent = "sleep 60";
+        let silent = "sleep 600";
         let servers = [
             ("open", "t:p1"),
             ("closed", "t:p2"),
@@ -683,7 +683,7 @@ fn servers_of_a_build_that_dies_taking_over_are_stopped_by_the_next_daemon() {
         let daemon = Daemon::new(name);
         // Silent: one that prints ends by itself when no daemon holds its pipe, as npm 10.9 does
         // with the line it prints before the script runs.
-        let repo = app(&daemon, &[("quiet", "touch began; sleep 60")]);
+        let repo = app(&daemon, &[("quiet", "touch began; sleep 600")]);
         drop(start(&daemon, &repo, &["run", "quiet"]));
         until("npm has printed its line", || repo.join("began").exists());
         let pid = pid_of(&daemon, "quiet");

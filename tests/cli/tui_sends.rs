@@ -177,7 +177,7 @@ fn the_next_action_goes_when_one_has_no_answer_for_30_s_from_a_daemon_that_works
     pane.press("s4");
     pane.shows("4 next dib");
     pane.press("x");
-    pane.shows_within(&format!("released {port}"), Duration::from_secs(50));
+    pane.shows(&format!("released {port}"));
     let waited = since.elapsed();
     pane.shows("stopping api\u{2026}");
     pane.press("s");

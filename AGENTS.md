@@ -247,8 +247,9 @@ A behaviour change comes with a test of it that fails without the change.
   `.expect("this test needs lsof")`. CI installs what the tests need, and
   [CONTRIBUTING.md](CONTRIBUTING.md) lists it.
 - Timing-based tests get wide margins, since a loaded machine stretches every delay. Poll for a
-  condition with a deadline (`until` in the harness, 20 s); never a fixed `sleep` followed by an
-  assertion.
+  condition with a deadline: `until` in the harness, or its `PATIENCE` (2 min) as the limit of a
+  read; never a fixed `sleep` followed by an assertion. A stand-in process that must outlive such a
+  wait sleeps for 600 s.
 - No test depends on the user's state dir, herdr or a real simulator or device. A unit test that
   would send the daemon a request panics (`no_daemon_in_tests` in `src/client.rs`); a new thread that
   sends one calls it before spawning.

@@ -1,4 +1,4 @@
-use crate::harness::{Daemon, until};
+use crate::harness::{Daemon, PATIENCE, until};
 use crate::update::{
     COUNT, app, build, built, daemon_pid, frame_of, kill, pid_of, row, start, update,
 };
@@ -38,7 +38,7 @@ fn waiting_clients_are_told_to_run_it_again() {
         params["holder"] = "t:p1".into();
         params["cwd"] = repo.to_str().into();
         let mut stream = UnixStream::connect(daemon.0.join("collie.sock")).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        stream.set_read_timeout(Some(PATIENCE)).unwrap();
         writeln!(stream, "{}", json!({"id": 1_i32, "method": method, "params": params})).unwrap();
         (method, BufReader::new(stream))
     });
@@ -105,7 +105,7 @@ fn a_client_that_reads_nothing_during_an_update_finds_its_answer_after_it() {
         request["params"]["holder"] = "t:p1".into();
         request["params"]["cwd"] = repo.to_str().into();
         let mut stream = UnixStream::connect(daemon.0.join("collie.sock")).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        stream.set_read_timeout(Some(PATIENCE)).unwrap();
         writeln!(stream, "{request}").unwrap();
         BufReader::new(stream)
     };
@@ -167,7 +167,7 @@ fn an_update_goes_on_without_clients_that_read_nothing_of_their_answer() {
     let (done, updated) = mpsc::channel();
     let (ok, answer) = thread::scope(|scope| {
         drop(scope.spawn(|| done.send(update(&daemon, &binary))));
-        let moved = updated.recv_timeout(Duration::from_secs(90));
+        let moved = updated.recv_timeout(PATIENCE);
         if moved.is_err() {
             clients.clear();
         }
@@ -279,7 +279,7 @@ fn next_answer(answers: &mut BufReader<UnixStream>) -> Value {
 /// Sends the request together with a `status`, whose answer says that the daemon has read both.
 fn held(daemon: &Daemon, method: &str, params: &Value) -> BufReader<UnixStream> {
     let mut stream = UnixStream::connect(daemon.0.join("collie.sock")).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
     let status = json!({"id": 0_i32, "method": "status", "params": {}});
     let request = json!({"id": 1_i32, "method": method, "params": params});
     stream.write_all(format!("{status}\n{request}\n").as_bytes()).unwrap();
@@ -289,7 +289,7 @@ fn held(daemon: &Daemon, method: &str, params: &Value) -> BufReader<UnixStream> 
 }
 
 fn sleeps(name: &str, repo: &Path) -> Value {
-    json!({"name": name, "args": ["sleep", "60"], "holder": "t:p1", "cwd": repo})
+    json!({"name": name, "args": ["sleep", "600"], "holder": "t:p1", "cwd": repo})
 }
 
 pub(crate) fn now_ms() -> u64 {
@@ -306,8 +306,8 @@ fn targets(daemon: &Daemon) -> Vec<String> {
 #[test]
 fn a_cancelled_update_starts_the_runs_it_held_once() {
     let daemon = Daemon::new("update-cancelled");
-    let repo = app(&daemon, &[("quiet", "sleep 60")]);
-    let run = start(&daemon, &repo, &["exec", "--name", "hold", "--", "sleep", "60"]);
+    let repo = app(&daemon, &[("quiet", "sleep 600")]);
+    let run = start(&daemon, &repo, &["exec", "--name", "hold", "--", "sleep", "600"]);
     let own = (daemon_pid(&daemon), built(&daemon));
     let binary = build(&daemon, "second", 60);
     let mut updating = waiting_update(&daemon, &binary, &[]);
@@ -358,11 +358,11 @@ fn a_cancelled_update_starts_the_runs_it_held_once() {
 #[test]
 fn a_waiting_update_goes_on_once_nothing_is_in_the_way() {
     let daemon = Daemon::new("update-waits");
-    let repo = app(&daemon, &[("quiet", "sleep 60")]);
+    let repo = app(&daemon, &[("quiet", "sleep 600")]);
     drop(start(&daemon, &repo, &["run", "quiet"]));
     drop(pid_of(&daemon, "quiet"));
     let before = row(&daemon, "quiet");
-    drop(start(&daemon, &repo, &["exec", "--name", "hold", "--", "sleep", "60"]));
+    drop(start(&daemon, &repo, &["exec", "--name", "hold", "--", "sleep", "600"]));
     let updating = waiting_update(&daemon, &build(&daemon, "second", 60), &["--json"]);
     let dib = |resource: &str| json!({"resource": resource, "holder": "t:p1", "cwd": repo});
     let requests = [
@@ -494,7 +494,7 @@ fn an_update_from_inside_a_job_it_would_wait_for_is_refused() {
 fn the_time_limit_of_a_held_run_counts_and_it_never_starts() {
     let daemon = Daemon::new("update-limit");
     let repo = app(&daemon, &[]);
-    drop(start(&daemon, &repo, &["exec", "--name", "hold", "--", "sleep", "60"]));
+    drop(start(&daemon, &repo, &["exec", "--name", "hold", "--", "sleep", "600"]));
     let mut updating = waiting_update(&daemon, &build(&daemon, "second", 60), &[]);
     let mut late = daemon.cmd("t:p1", &["exec", "--name", "late", "--wait=500", "--", "true"]);
     _ = late.current_dir(&repo).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -512,7 +512,7 @@ fn the_time_limit_of_a_held_run_counts_and_it_never_starts() {
     until("the update is over", || {
         frame_of(&daemon, "status")["result"]["update"].is_null()
     });
-    drop(start(&daemon, &repo, &["exec", "--name", "next", "--", "sleep", "60"]));
+    drop(start(&daemon, &repo, &["exec", "--name", "next", "--", "sleep", "600"]));
     assert_eq!(targets(&daemon), ["hold", "next"], "the held run never starts");
     drop(daemon);
 }
@@ -521,7 +521,7 @@ fn the_time_limit_of_a_held_run_counts_and_it_never_starts() {
 fn a_killed_update_starts_the_runs_it_held() {
     let daemon = Daemon::new("update-killed");
     let repo = app(&daemon, &[]);
-    let run = start(&daemon, &repo, &["exec", "--name", "hold", "--", "sleep", "60"]);
+    let run = start(&daemon, &repo, &["exec", "--name", "hold", "--", "sleep", "600"]);
     let own = (daemon_pid(&daemon), built(&daemon));
     let mut updating = waiting_update(&daemon, &build(&daemon, "second", 60), &[]);
     let mut kept_out = held(&daemon, "exec", &sleeps("late", &repo));
@@ -543,7 +543,7 @@ fn a_killed_update_starts_the_runs_it_held() {
 fn a_daemon_stopped_while_an_update_waits_starts_nothing_and_stays_stopped() {
     let daemon = Daemon::new("update-stop");
     let repo = app(&daemon, &[]);
-    let run = start(&daemon, &repo, &["exec", "--name", "hold", "--", "sleep", "60"]);
+    let run = start(&daemon, &repo, &["exec", "--name", "hold", "--", "sleep", "600"]);
     let mut updating = waiting_update(&daemon, &build(&daemon, "second", 60), &["--json"]);
     let mut kept_out = held(&daemon, "exec", &sleeps("late", &repo));
     let mut inner = sleeps("inner", &repo);
@@ -591,7 +591,7 @@ fn held_runs_start_once_a_run_is_queued_for_a_device() {
             "Test iPhone",
             "--",
             "sleep",
-            "60",
+            "600",
         ]
     };
     drop(start(&daemon, &repo, &phone("first")));
@@ -610,7 +610,7 @@ fn held_runs_start_once_a_run_is_queued_for_a_device() {
     assert!(started["result"]["id"].is_string(), "the held run starts: {started}");
     assert!(row(&daemon, "late")["since"].as_u64().unwrap() >= queued, "only then");
     assert!(queueing.wait().unwrap().success());
-    drop(start(&daemon, &repo, &["exec", "--name", "new", "--", "sleep", "60"]));
+    drop(start(&daemon, &repo, &["exec", "--name", "new", "--", "sleep", "600"]));
     let waits = update_of();
     assert_eq!(waits["holds_runs"], false, "{waits}");
     let id = row(&daemon, "second")["id"].take();
