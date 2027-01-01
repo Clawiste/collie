@@ -36,7 +36,7 @@ pub(super) fn waiting_for(update: &Value) -> String {
 pub(crate) fn cmd_update(json: bool) -> Result<Value> {
     let binary = env::current_exe()?.canonicalize()?;
     let params = json!({"cwd": "/", "binary": binary.to_string_lossy()});
-    let mut frames = match send_with("daemon.update", params, false, true, None) {
+    let mut frames = match send_with("daemon.update", params, false, None, |_| {}) {
         Ok(frames) => frames,
         Err(err) if err.is::<io::Error>() => {
             return Ok(json!({"updated": false, "running": false}));
@@ -76,7 +76,7 @@ pub(crate) fn cmd_update(json: bool) -> Result<Value> {
     drop(thread::spawn(move || {
         let mut refused = None;
         let status = loop {
-            let answer = match send_with("status", json!({"cwd": "/"}), false, true, None) {
+            let answer = match send_with("status", json!({"cwd": "/"}), false, None, |_| {}) {
                 Ok(mut answers) => answers.next(),
                 Err(err) => Some(Err(err)),
             };

@@ -1,6 +1,6 @@
 use super::recent_tests::{click, drawn, shows};
 use super::screens::{HEIGHT, check, empty, run, shop, shop_with, status, with, with_logs};
-use super::testkit::{loaded_log, loaded_results};
+use super::testkit::{asks, loaded_log, loaded_results};
 use super::{Act, App, Focus, RECENT_STEP, Recent, RunSel};
 use crate::daemon::At as _;
 use ratatui_crossterm::crossterm::event::KeyCode;
@@ -270,7 +270,7 @@ fn a_click_on_the_keys_of_a_selected_dib_presses_them() {
                 only.push(line.clone());
                 app.msg.clear();
                 click(&mut app, &only, keys);
-                assert_eq!(app.msg, "nothing done: the daemon is gone", "{size:?}: {line}");
+                assert_eq!(app.msg, "that dib is already gone", "{size:?}: {line}");
             }
         }
     }
@@ -305,15 +305,41 @@ fn the_bottom_line_offers_no_moves_when_no_run_is_listed() {
 }
 
 #[test]
-fn a_dib_is_not_kept_selected_or_called_gone_when_the_daemon_goes() {
-    for key in ['x', 'n'] {
+fn while_the_daemon_is_gone_keys_act_on_the_dib_and_the_run_that_were_picked() {
+    let gone = || {
         let mut app = shop("api1");
         app.act(Act::Lease(8));
         app.on_event(&json!({"event": "gone"}));
-        assert_eq!(app.run_sel, RunSel::Shown, "the selection is dropped");
-        _ = app.key(KeyCode::Char('4'));
-        _ = app.key(KeyCode::Char(key));
-        assert_eq!(app.msg, "nothing done: the daemon is gone", "{key}");
+        assert_eq!(app.run_sel, RunSel::Dib(8), "the dib stays selected");
+        app
+    };
+    for (key, method) in [('x', "lease.release"), ('n', "lease.renew")] {
+        let press = |pane: &mut App| _ = pane.key(KeyCode::Char(key));
+        assert!(asks(&mut gone(), method, press), "{key} is sent");
+    }
+    let three = own_nested_and_other("api", "fix", &json!({"state": "running"}));
+    let mut other = shop_with("other1", &with(status(), &three));
+    let picked = other.current();
+    other.on_event(&json!({"event": "gone"}));
+    assert!(other.current() == picked, "s and r are about the picked run, not the target");
+    assert!(other.r_restarts(), "which ran when the daemon went");
+    assert_eq!(other.shown().unwrap()["id"], "other1", "s stops that run");
+}
+
+#[test]
+fn a_dib_stays_selected_when_the_same_daemon_is_back_but_not_with_another_one() {
+    for (pid, selected) in [(1_i32, RunSel::Dib(8)), (2_i32, RunSel::Shown)] {
+        let mut app = shop("api1");
+        app.fetching = true;
+        *app.status.at_mut("pid") = json!(1_i32);
+        let mut back = app.status.clone();
+        *back.at_mut("pid") = json!(pid);
+        app.act(Act::Lease(8));
+        app.on_event(&json!({"event": "gone"}));
+        let applies = |pane: &mut App| pane.on_event(&json!({"event": "status", "data": back}));
+        assert!(asks(&mut app, "logs", applies), "the log may have missed records");
+        assert!(app.lease(8).is_some(), "it has a dib of that number");
+        assert_eq!(app.run_sel, selected, "the daemon's pid was 1 and is {pid}");
     }
 }
 

@@ -463,8 +463,14 @@ impl App {
                 });
                 let held =
                     self.held_runs().map(|runs| (format!("{runs}  \u{2502}  ").yellow(), None));
+                self.failed.retain_mut(|(_, shown)| {
+                    shown.get_or_insert_with(Instant::now).elapsed() < MSG_FOR
+                });
+                let failed = self.failed.iter().map(|(why, _)| why.clone());
+                let said = failed.chain(self.slow_actions());
+                let actions = said.map(|note| (format!("{note}  \u{2502}  ").yellow(), None));
                 let notes: Vec<(Span<'static>, Option<Act>)> =
-                    gone.into_iter().chain(stale).chain(held).chain(msg).collect();
+                    gone.into_iter().chain(stale).chain(held).chain(actions).chain(msg).collect();
                 let dib = match (self.focus, self.run_sel) {
                     (Focus::Running, RunSel::Dib(id)) if self.input.is_none() => {
                         self.lease(id).map(|lease| self.dib_keys(id, lease))

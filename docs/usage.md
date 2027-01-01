@@ -132,8 +132,22 @@ killed unless you run that command yourself. If the daemon wakes up by itself af
 carries out the stop: it stops every process and ends.
 
 `collie tui` loads logs, test results and recent runs in the background: you can go on moving,
-scrolling and quitting, and it says "loading…" until they are there. The keys that stop a run,
-release or renew a dib, pin, or choose a simulator wait at most 2 s, then say "no answer from the
-daemon yet". After 30 s the pane shows "daemon gone". It goes on by itself once the daemon answers.
-Quit it before a run you asked for could be sent, and it waits up to 6 s, then says on the terminal
-that the run was not sent: start it again.
+scrolling and quitting, and it says "loading…" until they are there. After 30 s the pane shows
+"daemon gone". It goes on by itself once the daemon answers.
+
+What a key asks for, such as a stop, a release or a pin, is sent in the background too, and the
+bottom line says "stopping web…" until it is done. What you press meanwhile follows in that order,
+except that after 30 s without an answer the next one goes ahead. A second stop, release or pin of
+the same thing changes nothing while the first is on its way, and a stop ends only the run it was
+pressed for, not a newer one. After 30 s without a sign of life the pane says that it failed; it may
+still happen later, if the daemon wakes up. What you press while the pane says "daemon gone" happens
+once an update's new build is up.
+
+No key starts a daemon, `r` included: after `collie daemon stop` the pane says that it wasn't sent.
+Open the pane again, or run any other `collie` command, such as `collie status`, to start a daemon;
+a pane that is still open then goes on with it. Pick a dib again before you release or renew it.
+
+Quit while something wasn't sent yet, and the pane waits up to 6 s for it, then says on the terminal
+that it was not sent: do it again. What was sent less than a second ago it gives the rest of that
+second, in case an update makes it send that again. The terminal also says what failed, and that
+quitting cancels a run that an update still holds.

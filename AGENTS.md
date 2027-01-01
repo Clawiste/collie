@@ -65,7 +65,8 @@ or `ADMIN` for them. When it says anything else, or you can't tell, follow
   files: `tui/running.rs` builds its rows, `tui/sidebar.rs` draws them.
   The pop-up list (targets, runtimes, devices) is `tui/picker.rs`: its drawing, rows and, unlike a
   view, keys. `tui/loads.rs` asks the daemon for logs, results and the history in the background and
-  takes the answers; what the other events and a new status change is in `tui/state.rs`.
+  takes the answers; `tui/sends.rs` sends what a key asks the daemon to do and takes those answers;
+  what the other events and a new status change is in `tui/state.rs`.
 - CLI: `src/main.rs` keeps `main`, the clap definitions and the dispatch; each `cmd_*` and its text
   output go in `src/cli/<topic>.rs`, shared output (`print`) in `src/cli.rs`. What talks to the
   daemon is `src/client.rs`.
@@ -265,7 +266,7 @@ A behaviour change comes with a test of it that fails without the change.
   `.snap` files of a removed screen by hand. CI never writes one: there a missing or changed
   snapshot fails.
 - `tests/cli/tui.rs` runs the pane in a real pseudo-terminal against a scratch daemon, reads what the
-  terminal shows, presses keys and quits.
+  terminal shows, presses keys and quits; `tests/cli/tui_sends.rs` does so for what its keys send.
 - Panic terminal restore, real herdr panes and mouse input in a real terminal are covered by
   neither: say so instead of "verified".
 
@@ -346,11 +347,19 @@ the same change.
   again; after 30 s without one on either, connecting and sending included, it fails with
   `unavailable`. The request may still run later, so no text may say that it didn't. The pane loads
   logs, results and the history in the background (`load_logs` and `ask` in `tui/loads.rs`), and
-  asks again with the next status for what failed with `unavailable` or without a code. Its action
-  keys (stop, release, renew, pin, the simulator) still ask from the drawing thread, without
-  `reconnects`: they get 2 s and an uncoded error instead. A refused connection counts as silence
-  while `daemon.lock` is held: macOS refuses more than 128 waiting ones. Linux lets `connect` wait
-  for a place, so `connect_within` limits that.
+  asks again with the next status for what failed with `unavailable` or without a code. What its keys
+  ask for is sent in the background too, each once the one before it is answered, has had no answer
+  for 30 s, or is sent when that is a run (`in_turn` in `tui/sends.rs`), and never asked again. None
+  of it starts a daemon; only opening the pane does. What is pressed while the daemon is gone acts
+  on what the last status showed (`last_status` in `tui/state.rs`). A daemon started after a real
+  stop gives out the numbers of dibs again, an update doesn't and keeps the pid: a release or renew
+  that waited, or was pressed while the daemon is gone, is sent only to a daemon with the pid of the
+  last status, and a selected dib stays selected only then. Those that an update refuses are sent
+  again in the same order.
+  Quitting waits at most 6 s for what isn't sent yet, or has to be sent again after a `resend`
+  (`on_sent` of `send_with`), and then says so (`lost_by_quitting`); what just went out gets 1 s for
+  that `resend`. A refused connection counts as silence while `daemon.lock` is held: macOS refuses
+  more than 128 waiting ones. Linux lets `connect` wait for a place, so `connect_within` limits that.
 - `events` (`daemon/feed.rs`) answers what changed since a cursor. `daemon/desktop.rs` sends the same
   messages, and takes the same requests except `daemon.stop`, `daemon.update` and the streaming
   ones, over a TCP port on 127.0.0.1, off by default. The messages are described in

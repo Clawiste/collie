@@ -46,6 +46,7 @@ mod running;
 mod running_screens;
 #[cfg(test)]
 mod screens;
+mod sends;
 mod sidebar;
 mod state;
 mod test_tree;
@@ -53,6 +54,7 @@ mod test_tree;
 mod testkit;
 
 use fmt::{text, utc_offset};
+use sends::{Action, Turn};
 
 pub(crate) use draw::progress_text;
 pub(crate) use fmt::{SEP, ago};
@@ -531,7 +533,12 @@ struct App {
     asked: Vec<Prompt>,
     /// The runs the daemon hasn't answered yet, each with the tests it was limited to.
     starting: Vec<(Item, Vec<String>)>,
-    sending: (mpsc::Sender<()>, mpsc::Receiver<()>),
+    /// The other requests it hasn't answered yet, in the order they were made.
+    actions: Vec<Action>,
+    /// What became of those that failed, and when each first showed, so it clears `MSG_FOR` after.
+    failed: Vec<(String, Option<Instant>)>,
+    /// Every run and action without an answer, which the next one and quitting wait for.
+    sending: Vec<Turn>,
     msg: String,
     /// `msg` as last drawn and when it first showed, so it clears `MSG_FOR` after.
     msg_since: Option<(String, Instant)>,
@@ -608,7 +615,7 @@ struct App {
 /// polls for, or a reconnect) picks a fixed file up.
 /// `start` as in `request_with`.
 fn targets_event(start: bool) -> Value {
-    match request_with("targets", json!({}), start, true) {
+    match request_with("targets", json!({}), start) {
         Ok(reply) => json!({"event": "targets", "data": reply.at("targets"), "msg": ""}),
         Err(err) => {
             let (data, fix) = match err.downcast_ref::<Coded>().map(|coded| &*coded.0) {
@@ -677,7 +684,8 @@ pub(crate) fn run() -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let app_tx = tx.clone();
     let poll_tx = tx.clone();
-    let events = send_with("subscribe", json!({}), true, true, None)?;
+    let subscribe = |start| send_with("subscribe", json!({}), start, None, |_| {});
+    let events = subscribe(true)?;
     // Targets come and go without the daemon hearing of it: an Xcode project has none until its
     // workspace exists (a new worktree, before `tuist generate`), a scheme is added, collie.toml is
     // fixed or broken.
@@ -699,12 +707,10 @@ pub(crate) fn run() -> Result<()> {
             // replace the stale state.
             while pending.is_none() {
                 thread::sleep(Duration::from_secs(1));
-                pending = send_with("subscribe", json!({}), false, true, None).ok().and_then(
-                    |mut frames| {
-                        first = Some(frames.next()?.ok()?);
-                        Some(frames)
-                    },
-                );
+                pending = subscribe(false).ok().and_then(|mut frames| {
+                    first = Some(frames.next()?.ok()?);
+                    Some(frames)
+                });
             }
             let loaded = targets_event(false);
             if loaded.at("data").is_null() {
@@ -768,12 +774,8 @@ pub(crate) fn run() -> Result<()> {
     })();
     drop(execute!(io::stdout(), DisableMouseCapture));
     restore();
-    let (sending, sent) = app.sending;
-    drop(sending);
-    if sent.recv_timeout(Duration::from_secs(6)) == Err(mpsc::RecvTimeoutError::Timeout) {
-        eprintln!("the daemon didn't answer, so a run you asked for was not sent; start it again");
-    } else if rx.try_iter().any(|frame| frame.at("unsent") == true) {
-        eprintln!("a run you asked for was not sent; start it again");
+    for lost in app.lost_by_quitting(&rx) {
+        eprintln!("{lost}");
     }
     res
 }
@@ -805,7 +807,7 @@ fn poll_targets(tx: &mpsc::Sender<Value>) {
     loop {
         thread::sleep(Duration::from_secs(2));
         // Without `sims`, which would rerun simctl on every ask.
-        let now = match request_with("targets", json!({"sims": false}), false, true) {
+        let now = match request_with("targets", json!({"sims": false}), false) {
             Ok(reply) => Some(reply.at("targets").clone()),
             Err(err)
                 if err.downcast_ref::<Coded>().is_some_and(|coded| coded.0 != "unavailable") =>
@@ -902,7 +904,9 @@ impl App {
             prompt: None,
             asked: vec![],
             starting: vec![],
-            sending: mpsc::channel(),
+            actions: vec![],
+            failed: vec![],
+            sending: vec![],
             msg: String::new(),
             msg_since: None,
             no_targets: String::new(),

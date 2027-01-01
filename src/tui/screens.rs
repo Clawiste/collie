@@ -1,9 +1,8 @@
 use super::sidebar::no_targets;
-use super::state::pin_error;
-use super::testkit::{loaded_log, loaded_results};
+use super::testkit::{action, loaded_log, loaded_results};
 use super::{Act, App, ContainerTab, Expanded, Focus, Input, Item, Meta, Prompt, Results, TestRow};
 use crate::STALE;
-use crate::daemon::{At as _, coded, now_ms};
+use crate::daemon::{At as _, now_ms};
 use crate::eco::Level;
 use insta::assert_snapshot;
 use ratatui_core::backend::TestBackend;
@@ -18,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::{LazyLock, mpsc};
+use std::time::Duration;
 
 const ROOT: &str = "/w/shop";
 pub(super) const HEIGHT: u16 = 34;
@@ -840,6 +840,27 @@ fn the_simulator_choice() {
 }
 
 #[test]
+fn a_simulator_choice_builds_on_the_one_before_it_that_is_not_answered_yet() {
+    let mut app = with_sim(iphone());
+    let it = app.current().unwrap();
+    let mut choose = |params: Value| {
+        app.actions
+            .push(action(0, "sim.set", App::params_of(&it, params), Duration::ZERO));
+        app.sim_choice().unwrap().1
+    };
+    let device = choose(json!({"device": "d2", "runtime": "r26"}));
+    assert_eq!(device["device"], "d2", "a new runtime keeps this device");
+    assert_eq!(device["device_name"], "iPhone 17 Pro");
+    assert_eq!(choose(json!({"head": true}))["head"], true, "h then hides it again");
+    assert!(choose(json!({"slim": "off"}))["slim"].is_null(), "slim can be turned on again");
+    let phone = choose(json!({"physical": "u1"}));
+    assert_eq!(phone["physical"]["name"], "Test iPhone");
+    let simulator = choose(json!({"device": "d1", "runtime": "r26"}));
+    assert!(simulator["physical"].is_null(), "a simulator replaces the device");
+    assert_eq!(simulator["head"], true, "what was chosen before stays");
+}
+
+#[test]
 fn a_slim_simulator_from_a_template() {
     let mut app = with_sim(with(iphone(), &json!({"default": false, "template": true})));
     let running = app.status.pointer_mut("/processes/1/simulator").unwrap();
@@ -909,6 +930,15 @@ fn the_bottom_line() {
     app.starting = vec![(web.clone(), vec![])];
     check("run_waits_for_update", &mut app, HEIGHT);
     app.status = status;
+    app.starting.clear();
+    app.actions = [(0, "stop"), (1, "lease.renew")]
+        .map(|(ask, method)| action(ask, method, json!({}), Duration::from_secs(1)))
+        .into();
+    check("actions_on_their_way", &mut app, HEIGHT);
+    app.on_event(&json!({"event": "acted", "ask": 0_i32, "error": "nothing to stop"}));
+    app.on_event(&json!({"event": "acted", "ask": 1_i32, "data": {}}));
+    check("action_failed", &mut app, HEIGHT);
+    app.failed.clear();
     app.prompt = Some(Prompt::Take(web, "t1:p2 (claude)".into(), vec![]));
     check("take_prompt", &mut app, HEIGHT);
 }
@@ -936,7 +966,14 @@ fn a_daemon_of_an_older_build() {
     *STALE.lock().unwrap() = Some((String::new(), 0));
     let mut app = shop("api1");
     check("daemon_older_build", &mut app, HEIGHT);
-    app.msg = pin_error(&coded("unknown_method", "unknown method pin.set"));
+    app.actions = vec![action(
+        0,
+        "pin.set",
+        json!({"target": "api"}),
+        Duration::ZERO,
+    )];
+    app.on_event(&json!({"event": "acted", "ask": 0_i32, "code": "unknown_method",
+        "error": "unknown method pin.set"}));
     let whole = "restart it to pin: stops every process it runs (`collie daemon stop`)";
     for (width, said) in [(60, "restart it to pin"), (120, whole)] {
         let mut terminal = Terminal::new(TestBackend::new(width, HEIGHT)).unwrap();

@@ -12,26 +12,31 @@ use std::num::NonZero;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-struct Pane {
-    child: Child,
+pub(crate) struct Pane {
+    pub(crate) child: Child,
     pty: Arc<Pty>,
-    terminal: Arc<Mutex<vt100::Parser>>,
+    pub(crate) terminal: Arc<Mutex<vt100::Parser>>,
 }
 
 impl Pane {
-    fn open(daemon: &Daemon) -> Self {
+    pub(crate) fn open(daemon: &Daemon) -> Self {
+        Self::open_with(daemon, &[])
+    }
+
+    pub(crate) fn open_with(daemon: &Daemon, env: &[(&str, &str)]) -> Self {
         let (rows, cols) = (NonZero::new(34).unwrap(), NonZero::new(120).unwrap());
         let (pty, pts) = open().unwrap();
         pty.resize(Size::new(rows.get(), cols.get())).unwrap();
         let mut cmd = daemon.cmd("t:p1", &["tui"]);
         _ = cmd
             .current_dir(work_repo(daemon, "shop", Some("node-app")))
-            .env("TERM", "xterm-256color");
+            .env("TERM", "xterm-256color")
+            .envs(env.iter().copied());
         let child = Command::from(cmd).spawn(pts).unwrap();
         let pane = Self {
             child,
@@ -49,15 +54,22 @@ impl Pane {
         pane
     }
 
-    fn press(&self, keys: &str) {
+    /// Makes room for several messages on the bottom line, which is cut at the right edge.
+    pub(crate) fn widen(&self) {
+        let (rows, cols) = (NonZero::new(34).unwrap(), NonZero::new(400).unwrap());
+        self.terminal.lock().unwrap().screen_mut().set_size(rows, cols);
+        self.pty.resize(Size::new(rows.get(), cols.get())).unwrap();
+    }
+
+    pub(crate) fn press(&self, keys: &str) {
         self.pty.as_ref().write_all(keys.as_bytes()).unwrap();
     }
 
-    fn shows(&self, text: &str) {
+    pub(crate) fn shows(&self, text: &str) {
         self.shows_within(text, Duration::from_secs(20));
     }
 
-    fn shows_within(&self, text: &str, limit: Duration) {
+    pub(crate) fn shows_within(&self, text: &str, limit: Duration) {
         let t0 = Instant::now();
         loop {
             let shown = self.terminal.lock().unwrap().screen().contents();
@@ -82,32 +94,51 @@ impl Pane {
 }
 
 /// Stands between the pane and its daemon, and holds each request for one method back.
-struct HeldBack {
+pub(crate) struct HeldBack {
     sock: PathBuf,
     behind: PathBuf,
     requests: Arc<Mutex<Vec<(String, UnixStream)>>>,
+    /// The method of every request so far.
+    pub(crate) seen: Arc<Mutex<Vec<String>>>,
+    holds: Arc<AtomicBool>,
 }
 
 impl HeldBack {
-    fn new(daemon: &Daemon, method: &'static str) -> Self {
+    pub(crate) fn new(daemon: &Daemon, method: &'static str) -> Self {
         let (sock, behind) = (daemon.0.join("collie.sock"), daemon.0.join("behind.sock"));
         fs::rename(&sock, &behind).unwrap();
         let listener = UnixListener::bind(&sock).unwrap();
         let requests = Arc::new(Mutex::new(vec![]));
         let (held, real) = (Arc::clone(&requests), behind.clone());
+        let (seen, holds) = (Arc::new(Mutex::new(vec![])), Arc::new(AtomicBool::new(true)));
+        let (asked, holding) = (Arc::clone(&seen), Arc::clone(&holds));
         drop(thread::spawn(move || {
             while let Ok((client, _)) = listener.accept() {
                 let mut line = String::new();
                 _ = BufReader::new(&client).read_line(&mut line).unwrap();
                 let request: Value = serde_json::from_str(&line).unwrap();
-                if request["method"] == method {
+                asked.lock().unwrap().push(request["method"].as_str().unwrap().to_owned());
+                if request["method"] == method && holding.load(Ordering::SeqCst) {
                     held.lock().unwrap().push((line, client));
                 } else if !pass_on(&line, client, &real) {
                     return;
                 }
             }
         }));
-        Self { sock, behind, requests }
+        Self { sock, behind, requests, seen, holds }
+    }
+
+    /// Passes on what was held back, and every request from now on.
+    pub(crate) fn let_through(&self) {
+        self.holds.store(false, Ordering::SeqCst);
+        for (line, client) in self.requests.lock().unwrap().drain(..) {
+            assert!(pass_on(&line, client, &self.behind), "the daemon listens");
+        }
+    }
+
+    /// Closes the connections held back, as a daemon that ends does.
+    pub(crate) fn hang_up(&self) {
+        self.requests.lock().unwrap().clear();
     }
 
     fn count(&self) -> usize {
@@ -115,7 +146,7 @@ impl HeldBack {
     }
 
     /// Lets the daemon answer what was held back and take new requests itself.
-    fn release(self) {
+    pub(crate) fn release(self) {
         fs::rename(&self.behind, &self.sock).unwrap();
         for (line, client) in self.requests.lock().unwrap().drain(..) {
             assert!(pass_on(&line, client, &self.sock), "the daemon listens");
@@ -123,12 +154,20 @@ impl HeldBack {
     }
 }
 
-fn pass_on(line: &str, client: UnixStream, daemon: &Path) -> bool {
+pub(crate) fn pass_on(line: &str, client: UnixStream, daemon: &Path) -> bool {
     let Ok(server) = UnixStream::connect(daemon) else {
         return false;
     };
     write!(&server, "{line}").unwrap();
-    drop(thread::spawn(move || io::copy(&mut &server, &mut &client)));
+    let (asks, answers) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+    drop(thread::spawn(move || {
+        drop(io::copy(&mut &answers, &mut &client));
+        client.shutdown(Shutdown::Both)
+    }));
+    drop(thread::spawn(move || {
+        drop(io::copy(&mut &asks, &mut &server));
+        server.shutdown(Shutdown::Write)
+    }));
     true
 }
 
@@ -498,7 +537,7 @@ fn quitting_says_that_a_run_was_not_sent() {
     fs::rename(&sock, &behind).unwrap();
     drop(UnixListener::bind(&sock).unwrap());
     pane.press("rq");
-    pane.shows("the daemon didn't answer, so a run you asked for was not sent; start it again");
+    pane.shows("something you asked for was not sent in time; do it again");
     until("the pane quit", || pane.child.try_wait().unwrap().is_some());
     fs::rename(&behind, &sock).unwrap();
     let (_, status) = daemon.collie("t:p2", &["status"]);
@@ -528,9 +567,9 @@ fn quitting_says_that_sending_a_run_failed() {
         !pane.terminal.lock().unwrap().screen().contents().contains("\u{2606} dev")
     });
     drop(held);
-    pane.shows("a run you asked for was not sent; start it again");
+    pane.shows("something you asked for was not sent; do it again");
     let shown = pane.terminal.lock().unwrap().screen().contents();
-    assert!(!shown.contains("didn't answer"), "sending failed, it didn't wait: {shown}");
+    assert!(!shown.contains("in time"), "sending failed, it didn't wait: {shown}");
     until("the pane quit", || pane.child.try_wait().unwrap().is_some());
     fs::remove_dir(no_log).unwrap();
     for file in files {
@@ -675,38 +714,6 @@ fn a_selected_dib_is_renewed_and_released_and_the_others_stay() {
     );
     assert_eq!(renewed[1], before[1], "n leaves the other dib alone");
     assert_eq!(after[0]["port"], kept, "x leaves the other dib alone: {after}");
-}
-
-#[test]
-fn a_key_that_an_update_refuses_says_so_at_once() {
-    let daemon = Daemon::new("pane-refused");
-    let (ok, lease) = daemon.collie("t:p2", &["dibs", "acquire", "port"]);
-    assert!(ok, "{lease}");
-    let pane = Pane::open(&daemon);
-    pane.shows("held without a run");
-    pane.press("4");
-    pane.shows("4 next dib");
-    let (sock, behind) = (daemon.0.join("collie.sock"), daemon.0.join("behind.sock"));
-    fs::rename(&sock, &behind).unwrap();
-    let listener = UnixListener::bind(&sock).unwrap();
-    drop(thread::spawn(move || {
-        while let Ok((stream, _)) = listener.accept() {
-            let mut line = String::new();
-            _ = BufReader::new(&stream).read_line(&mut line).unwrap();
-            let request: Value = serde_json::from_str(&line).unwrap();
-            if request["method"] == "lease.renew" {
-                let error = json!({"code": "unavailable", "message": "moving to another build"});
-                writeln!(&stream, "{}", json!({"id": 1_i32, "error": error, "resend": {}}))
-                    .unwrap();
-            } else if request["method"] != "daemon.stop" {
-                drop(thread::spawn(move || BufReader::new(stream).lines().count()));
-            }
-        }
-    }));
-    pane.press("n");
-    pane.shows("moving to another build");
-    fs::rename(&behind, &sock).unwrap();
-    drop(daemon);
 }
 
 fn tests_end_while_refused(daemon: &Daemon, param: &'static str) -> Pane {

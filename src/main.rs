@@ -573,7 +573,7 @@ fn main() {
 fn stop_daemon() -> Result<Value> {
     // A `cwd` spares `send_with` reading the current dir (unused by `daemon.stop`), which
     // fails in a deleted one and would pass for "not running".
-    match request_with("daemon.stop", json!({"cwd": "/"}), false, true) {
+    match request_with("daemon.stop", json!({"cwd": "/"}), false) {
         Ok(stopped) => {
             daemon::wait_gone();
             Ok(stopped)
