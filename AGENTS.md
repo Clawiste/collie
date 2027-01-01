@@ -64,7 +64,8 @@ or `ADMIN` for them. When it says anything else, or you can't tell, follow
   sub-dispatchers in `tui/act.rs`; `App`'s fields stay in `src/tui.rs`. The running list is two
   files: `tui/running.rs` builds its rows, `tui/sidebar.rs` draws them.
   The pop-up list (targets, runtimes, devices) is `tui/picker.rs`: its drawing, rows and, unlike a
-  view, keys.
+  view, keys. `tui/loads.rs` asks the daemon for logs, results and the history in the background and
+  takes the answers; what the other events and a new status change is in `tui/state.rs`.
 - CLI: `src/main.rs` keeps `main`, the clap definitions and the dispatch; each `cmd_*` and its text
   output go in `src/cli/<topic>.rs`, shared output (`print`) in `src/cli.rs`. What talks to the
   daemon is `src/client.rs`.
@@ -232,7 +233,8 @@ A behaviour change comes with a test of it that fails without the change.
 - Unit tests live in `#[cfg(test)] mod tests` of the file they test, helpers shared across files in
   `<area>/testkit.rs`. Logic that otherwise needs a daemon, a terminal or a device gets a pure fn
   and a unit test (`holder_from` in `src/client.rs`). `src/tui/recent_tests.rs` tests "recent" across
-  the pane's files, with keys, clicks and drawn rows.
+  the pane's files, with keys, clicks and drawn rows; `src/tui/loads_tests.rs` tests what it loads
+  in the background, with the daemon's answers as events.
 - CLI tests are `tests/cli/<topic>.rs`, declared from `tests/cli.rs` with `#[path]`. They drive the
   built binary through `Daemon` in `tests/cli/harness.rs`: each has its own state dir under
   `CARGO_TARGET_TMPDIR`, no herdr, and a lock so one runs at a time; it stops on drop.
@@ -253,13 +255,15 @@ A behaviour change comes with a test of it that fails without the change.
 ### Screens
 
 - `src/tui/screens.rs` draws every screen of the pane at a wide and a narrow size and compares it
-  with `src/tui/snapshots/`; those of the running list are in `src/tui/running_screens.rs`. A new
-  screen or state gets a `check` there. The snapshots hold text and layout, not colours.
+  with `src/tui/snapshots/`; those of the running list are in `src/tui/running_screens.rs`, those
+  of loads in `src/tui/loads_tests.rs`. A new screen or state gets a `check` there. The snapshots
+  hold text and layout, not colours.
 - A changed screen fails the test and shows the difference. Write the new snapshots with
-  `INSTA_UPDATE=always cargo test --locked screens`, then read `git diff src/tui/snapshots/` line by
-  line, as you would code; with [cargo-insta](https://insta.rs) installed, `cargo insta review` shows
-  them one by one. Delete the `.snap` files of a removed screen by hand. CI never writes one: there
-  a missing or changed snapshot fails.
+  `INSTA_UPDATE=always cargo test --locked --bin collie tui`, then read
+  `git diff src/tui/snapshots/` line by line, as you would code; with
+  [cargo-insta](https://insta.rs) installed, `cargo insta review` shows them one by one. Delete the
+  `.snap` files of a removed screen by hand. CI never writes one: there a missing or changed
+  snapshot fails.
 - `tests/cli/tui.rs` runs the pane in a real pseudo-terminal against a scratch daemon, reads what the
   terminal shows, presses keys and quits.
 - Panic terminal restore, real herdr panes and mouse input in a real terminal are covered by
@@ -340,12 +344,13 @@ the same change.
 - No request waits forever on a daemon that hangs (`next_line` in `src/client.rs`). After 10 s
   without a line the client asks `status` on a second connection, and any line back starts the count
   again; after 30 s without one on either, connecting and sending included, it fails with
-  `unavailable`. The request may still run later, so no text may say that it didn't. A request sent
-  without `reconnects`, from the pane's drawing thread, gets 2 s and an uncoded error instead; once
-  one ran out, the others of the same key press or daemon event fail at once (`RAN_OUT`), and what
-  they load is asked for again with the next status. A refused connection counts as silence while
-  `daemon.lock` is held: macOS refuses more than 128 waiting ones. Linux lets `connect` wait for a
-  place, so `connect_within` limits that.
+  `unavailable`. The request may still run later, so no text may say that it didn't. The pane loads
+  logs, results and the history in the background (`load_logs` and `ask` in `tui/loads.rs`), and
+  asks again with the next status for what failed with `unavailable` or without a code. Its action
+  keys (stop, release, renew, pin, the simulator) still ask from the drawing thread, without
+  `reconnects`: they get 2 s and an uncoded error instead. A refused connection counts as silence
+  while `daemon.lock` is held: macOS refuses more than 128 waiting ones. Linux lets `connect` wait
+  for a place, so `connect_within` limits that.
 - `events` (`daemon/feed.rs`) answers what changed since a cursor. `daemon/desktop.rs` sends the same
   messages, and takes the same requests except `daemon.stop`, `daemon.update` and the streaming
   ones, over a TCP port on 127.0.0.1, off by default. The messages are described in

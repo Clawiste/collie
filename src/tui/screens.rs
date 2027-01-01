@@ -1,6 +1,7 @@
 use super::sidebar::no_targets;
 use super::state::pin_error;
-use super::{Act, App, ContainerTab, Expanded, Focus, Input, Item, Meta, Prompt, TestRow};
+use super::testkit::{loaded_log, loaded_results};
+use super::{Act, App, ContainerTab, Expanded, Focus, Input, Item, Meta, Prompt, Results, TestRow};
 use crate::STALE;
 use crate::daemon::{At as _, coded, now_ms};
 use crate::eco::Level;
@@ -205,17 +206,20 @@ pub(super) fn shop_with(shown: &str, status: &Value) -> App {
         ("/w/blog".into(), git("/w/blog")),
     ]);
     app.history = history();
-    drop(app.results.insert("shop-tests".into(), ("rust1".into(), results().into())));
+    let newest = ("rust1".into(), loaded_results(results()));
+    drop(app.results.insert("shop-tests".into(), newest));
     let own = if shown == "rust1" { results() } else { Value::Null };
-    app.report_data = Some((shown.into(), own.into()));
+    app.report_data = Some((shown.into(), loaded_results(own)));
     app.problems = problems();
     app.fetching = true;
-    app.proc_id = Some(shown.into());
+    app.log = Some(loaded_log(shown));
+    // Not the first status since a reconnect, which asks for the log again.
+    app.status = status.clone();
     app.run = (shown != "api1").then(|| shown.into());
     app.no_targets = String::new();
     app.on_event(&json!({"event": "status", "data": status}));
     app.fetching = false;
-    assert_eq!(app.proc_id.as_deref(), Some(shown), "the pane shows the process it was given");
+    assert_eq!(app.log_id(), Some(shown), "the pane shows the process it was given");
     assert_eq!(app.msg, "", "the pane asked the daemon for nothing");
     app
 }
@@ -240,7 +244,7 @@ pub(super) fn empty() -> App {
 
 fn log(app: &mut App, second: u64, source: &str, level: &str, line: &str) {
     let ts = LOG_START.saturating_add(second.saturating_mul(1000));
-    let data = json!({"process": app.proc_id, "ts": ts, "source": source, "level": level,
+    let data = json!({"process": app.log_id(), "ts": ts, "source": source, "level": level,
         "line": line});
     app.on_event(&json!({"event": "log", "data": data}));
 }
@@ -473,7 +477,7 @@ fn the_tests_of_a_collie_exec_command_offer_no_rerun() {
     let failed = json!({"kind": "exec", "state": "failed", "code": 101_i32,
         "tests": {"passed": 3_i32, "failed": 2_i32}});
     let mut app = shop_showing(&run("one1", "one", 5, 1, &failed));
-    app.report_data = Some(("one1".into(), results().into()));
+    app.report_data = Some(("one1".into(), loaded_results(results())));
     for code in [KeyCode::Char('2'), KeyCode::Down] {
         _ = app.key(code);
     }
@@ -526,7 +530,8 @@ fn moving_through_the_whole_test_tree_keeps_the_header_and_what_s_stops() {
     let mut app = shop_showing(&proc("rust2", "shop-tests", 1, &json!({"kind": "test"})));
     let on_show = |pane: &mut App| {
         let header = screen(pane).lines().next().map(String::from);
-        (header, pane.run.clone(), pane.proc_id.clone(), pane.current().unwrap().name)
+        let log = pane.log_id().map(String::from);
+        (header, pane.run.clone(), log, pane.current().unwrap().name)
     };
     let before = on_show(&mut app);
     _ = app.key(KeyCode::Char('2'));
@@ -550,7 +555,7 @@ fn a_failure_of_another_run_leaves_the_run_on_show() {
     for code in [KeyCode::Char('2'), KeyCode::Down, KeyCode::Enter] {
         _ = app.key(code);
     }
-    assert_eq!(app.proc_id.as_deref(), Some("rust2"), "the live run stays");
+    assert_eq!(app.log_id(), Some("rust2"), "the live run stays");
     assert!(app.container == ContainerTab::Tests, "the tests stay");
     assert!(app.msg.contains("another run"), "enter says why: {}", app.msg);
 }
@@ -560,7 +565,7 @@ fn marks_and_rerun_failed_are_of_the_target_on_show() {
     let mut app = shop("rust1");
     let other = json!({"sep": "/", "tests": [{"id": "logs_in", "name": "logs_in",
         "path": ["logs_in"], "status": "failed", "process": "e2e1"}]});
-    drop(app.results.insert("e2e".into(), ("e2e1".into(), other.into())));
+    drop(app.results.insert("e2e".into(), ("e2e1".into(), loaded_results(other))));
     _ = app.marks.insert("e2e\tlogs_in".into());
     assert_eq!(app.marked(), Vec::<String>::new(), "a mark of e2e isn't one of shop-tests");
     let failed = ["cart::totals::adds_tax", "login::rejects_an_expired_token"];
@@ -658,15 +663,16 @@ fn the_test_rows_follow_each_of_their_inputs_on_the_next_draw() {
     _ = app.key(KeyCode::Left);
     assert_eq!(drawn_rows(&mut app), folded, "left folds it");
 
-    app.report_data = Some(("rust1".into(), one_test("again").into()));
+    app.report_data = Some(("rust1".into(), loaded_results(one_test("again"))));
     assert_eq!(drawn_rows(&mut app), ["shop-tests again"], "the same run, fetched again");
 
     let shared: Rc<Value> = one_test("newest").into();
     for name in ["shop-tests", "e2e"] {
-        drop(app.results.insert(name.into(), ("rust1".into(), Rc::clone(&shared))));
+        let newest = ("rust1".into(), Results::Loaded(Rc::clone(&shared)));
+        drop(app.results.insert(name.into(), newest));
     }
     assert_eq!(drawn_rows(&mut app), ["shop-tests again"], "the shown run keeps its own");
-    (app.run, app.proc_id) = (None, None);
+    (app.run, app.log) = (None, None);
     for name in ["shop-tests", "e2e"] {
         app.sel = app.items.iter().find(|it| it.name == name).cloned();
         assert_eq!(drawn_rows(&mut app), [format!("{name} newest")], "{name} on show");
@@ -696,8 +702,11 @@ fn a_live_run_and_its_log_leave_the_test_rows_as_built_until_it_ends() {
 
     // Stored as `load_report` and `refresh_tests` do, so the end below asks no daemon for them.
     let ended: Rc<Value> = one_test("empties").into();
-    app.report_data = Some(("rust2".into(), Rc::clone(&ended)));
-    drop(app.results.insert("shop-tests".into(), ("rust2".into(), ended)));
+    app.report_data = Some(("rust2".into(), Results::Loaded(Rc::clone(&ended))));
+    drop(
+        app.results
+            .insert("shop-tests".into(), ("rust2".into(), Results::Loaded(ended))),
+    );
     app.on_event(&showing(&json!({"ended_at": ago(0), "state": "exited", "code": 0_i32,
         "tests": {"passed": 1_i32, "failed": 0_i32}})));
     let after = drawn_rows(&mut app);

@@ -1,6 +1,6 @@
 use super::draw::{chip, fit_tabs};
 use super::fmt::{SEP, clock, level_style, line_text, text_form, wrap};
-use super::{Act, App, Col, ContainerTab, Expanded, Focus, Input, RowsKey};
+use super::{Act, App, Col, ContainerTab, Expanded, Focus, Input, LOADING_AFTER, LogLoad, RowsKey};
 use crate::daemon::At as _;
 use crate::eco::{Level, Source};
 use crate::logs::{Filter, Record};
@@ -201,6 +201,8 @@ impl App {
                 self.draw_logs(frame, rows);
                 if self.scroll > 0 {
                     format!("{name} \u{2191}{} (G to follow)", self.scroll)
+                } else if self.log.as_ref().is_some_and(|log| matches!(log.load, LogLoad::Cut)) {
+                    format!("{name} (G to follow)")
                 } else {
                     name
                 }
@@ -293,6 +295,23 @@ impl App {
         let focused = self.focus == Focus::Logs;
         let width = usize::from(inner.width);
         let len = self.rows(width).len();
+        let missing = match self.log.as_ref().map(|log| &log.load) {
+            // With lines, a filter hides them all.
+            Some(LogLoad::Loading { since, .. })
+                if self.view.is_empty() && since.elapsed() >= LOADING_AFTER =>
+            {
+                "loading\u{2026}".into()
+            }
+            Some(LogLoad::Failed { failure, .. }) => format!("log not loaded: {}", failure.why),
+            Some(LogLoad::Loaded { silent: true, .. }) if self.live() => "no output yet".into(),
+            Some(LogLoad::Loaded { silent: true, .. }) => "no output".into(),
+            Some(LogLoad::Loading { .. } | LogLoad::Loaded { .. } | LogLoad::Cut) | None => {
+                String::new()
+            }
+        };
+        if len == 0 {
+            frame.render_widget(Line::from(missing).dim(), inner);
+        }
         self.page = usize::from(inner.height);
         self.scroll = self.scroll.min(len.saturating_sub(self.page));
         // The cursor follows the window when g/G or paging move it.

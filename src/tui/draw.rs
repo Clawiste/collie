@@ -122,10 +122,11 @@ impl App {
                     format!("  {}", who(holder, proc.at("agent").as_str())).into()
                 });
                 let since = proc.at("since").as_u64().unwrap_or_default();
-                info.push(proc.at("ended_at").as_u64().map_or_else(
-                    || format!("  up {}", ago(now_ms().saturating_sub(since))).dim(),
-                    |end| format!("  took {}", ago(end.saturating_sub(since))).dim(),
-                ));
+                if let Some(end) = proc.at("ended_at").as_u64() {
+                    info.push(format!("  took {}", ago(end.saturating_sub(since))).dim());
+                } else if proc.at("ended_at").is_null() {
+                    info.push(format!("  up {}", ago(now_ms().saturating_sub(since))).dim());
+                }
                 // A run sent there as it starts doesn't await a slot here, but is moving while its
                 // copy syncs.
                 if let (Some(remote), true) = (
@@ -535,7 +536,7 @@ impl App {
                 let rows = self.test_rows();
                 let selected = self.test_at(&rows).and_then(|at| rows.get(at));
                 let enter = match (self.enter_opens(&rows), selected) {
-                    (Some(Act::Failure(id, _)), _) if self.proc_id.as_ref() == Some(&id) => {
+                    (Some(Act::Failure(id, _)), _) if self.log_id() == Some(&id) => {
                         "enter open in logs"
                     }
                     (_, Some((TestRow::Group(_), _))) => "enter fold",

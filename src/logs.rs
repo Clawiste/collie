@@ -7,7 +7,7 @@ use std::io;
 use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::Path;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Record {
     /// Unix milliseconds.
     pub ts: u64,
@@ -236,7 +236,7 @@ mod tests {
             ["new 0", "new 1", "new 2"]
         );
         assert_eq!(end, log.len);
-        assert!(read(&path, end).unwrap().0.is_empty());
+        assert_eq!(read(&path, end).unwrap().0.len(), 0);
 
         let warn = Filter {
             level: Some(Level::Warn),

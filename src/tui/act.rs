@@ -1,8 +1,8 @@
 use super::fmt::text;
 use super::sidebar::dib_label;
 use super::{
-    Act, App, Col, ContainerTab, Expanded, Focus, Input, Item, OnFailure, Prompt, RECENT_STEP,
-    Recent, RunRow, RunSel, TOO_SHORT,
+    Act, App, Col, ContainerTab, Expanded, Focus, HistoryLoad, Input, Item, OnFailure, Prompt,
+    RECENT_STEP, Recent, RunRow, RunSel, TOO_SHORT,
 };
 use crate::daemon::{At as _, Coded, who};
 use crate::eco::Level;
@@ -26,7 +26,11 @@ impl App {
             (Act::Recent, _) => {
                 let listed = |row| matches!(row, &RunRow::Folded(..) | &RunRow::Unfolded { .. });
                 if !self.running.iter().any(listed) {
-                    self.msg = "no finished runs in this repository".into();
+                    self.msg = if matches!(self.history_load, HistoryLoad::Loading { .. }) {
+                        "still loading".into()
+                    } else {
+                        "no finished runs in this repository".into()
+                    };
                     return;
                 }
                 self.recent = match self.recent {
@@ -117,9 +121,9 @@ impl App {
     /// when the person chose those.
     fn sync_picked(&mut self) {
         (self.recent_from, self.run_sel) = (None, RunSel::Shown);
-        let before = self.proc_id.clone();
+        let before = self.log_id().map(String::from);
         self.sync();
-        if self.proc_id != before {
+        if self.log_id() != before.as_deref() {
             self.test_sel = None;
         }
         if opens_tests(before.as_deref(), self.shown()) {
@@ -172,14 +176,12 @@ impl App {
                     self.focus_on(Focus::Logs);
                 }
             }
-            Act::Failure(id, _) if self.proc_id.as_ref() != Some(&id) => {
+            Act::Failure(id, _) if self.log_id() != Some(&id) => {
                 self.msg =
                     "it failed in another run: open that one from the recent runs (3)".into();
             }
             Act::Failure(id, cursor) => {
-                if let Err(err) = self.show_record(id, cursor.as_deref()) {
-                    self.msg = format!("{err:#}");
-                }
+                self.show_record(id, cursor.as_deref());
                 (self.container, self.focus) = (ContainerTab::Logs, Focus::Logs);
                 if cursor.is_none() {
                     self.level = Some(Level::Error);
@@ -228,15 +230,11 @@ impl App {
                     .and_then(|row| row.item.as_ref())
                     .map(|problem| problem.at("sources").at(0).clone())
                     .filter(Value::is_object);
-                if let Some(chosen) = source
-                    && self
-                        .show_record(
-                            text(chosen.at("process")).into(),
-                            chosen.at("cursor").as_str(),
-                        )
-                        .is_err()
-                {
-                    self.msg = "log no longer kept".into();
+                if let Some(chosen) = source {
+                    self.show_record(
+                        text(chosen.at("process")).into(),
+                        chosen.at("cursor").as_str(),
+                    );
                 }
             }
             Act::ProblemsNew(on) => (self.problems_new, self.problems_sel) = (on, 0),
@@ -719,6 +717,7 @@ fn opens_tests(before: Option<&str>, picked: Option<&Value>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::testkit::{loaded_log, loaded_results};
     use super::*;
     use ratatui_crossterm::crossterm::event::KeyCode;
     use std::sync::mpsc;
@@ -871,12 +870,12 @@ mod tests {
         }]});
         let open = |pane: &App| matches!(pane.container, ContainerTab::Problems { .. });
         app.act(Act::View(ContainerTab::Problems { from_tests: false }));
-        app.proc_id = Some("x".into());
+        app.log = Some(loaded_log("x"));
         app.sync_picked();
         assert!(open(&app), "another process, no failed run: open");
         // t1 already loaded, as the preview leaves it, so no pick below asks a daemon for its log.
-        (app.run, app.proc_id) = (Some("t1".into()), Some("t1".into()));
-        app.report_data = Some(("t1".into(), json!({}).into()));
+        (app.run, app.log) = (Some("t1".into()), Some(loaded_log("t1")));
+        app.report_data = Some(("t1".into(), loaded_results(json!({}))));
         app.act(Act::Recent);
         app.act(Act::Problem(1));
         assert!(open(&app), "the preview stays");
@@ -892,8 +891,9 @@ mod tests {
             "id": "t1", "target": "app-tests", "dir": "/w", "kind": "test", "state": "failed",
             "since": 0_i32, "ended_at": 1_i32, "tests": {"failed": 4_i32}
         })];
-        (app.run, app.proc_id) = (Some("t1".into()), Some("t1".into()));
-        (app.report_data, app.problems) = (Some(("t1".into(), json!({}).into())), json!({}));
+        (app.run, app.log) = (Some("t1".into()), Some(loaded_log("t1")));
+        let report = ("t1".into(), loaded_results(json!({})));
+        (app.report_data, app.problems) = (Some(report), json!({}));
         assert!(app.on_failure == OnFailure::OpenTests, "nothing chosen: the tests open");
         for (code, want) in [
             ('t', OnFailure::OpenTests),

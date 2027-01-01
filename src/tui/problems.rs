@@ -21,7 +21,7 @@ impl App {
             .runs
             .iter()
             .filter(here)
-            .max_by_key(|run| run["ended_at"].as_u64())
+            .max_by_key(|run| run["ended_at"].as_u64().unwrap_or(u64::MAX))
             .map(|run| text(&run["id"]).to_owned());
         // While a fetch is out this stays stale, and the reply checks again.
         if newest != self.problems_after && !self.fetching {

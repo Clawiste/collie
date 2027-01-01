@@ -23,9 +23,18 @@ together: move the daemon to the new build after an upgrade, with `collie daemon
 - A command no longer waits forever on a daemon that hangs: after 30 s without a sign of life it
   fails with `unavailable`. `collie daemon stop` then prints the command that ends the daemon. A
   long `wait` or a quiet `logs --follow` on a daemon that works goes on as before. In `collie tui`,
-  a key waits at most 2 s for the daemon; quitting before a run you asked for could be sent waits up
-  to 6 s and then says so on the terminal. See
-  [When the daemon hangs](docs/usage.md#when-the-daemon-hangs).
+  the keys that stop a run, release or renew a dib, pin, or choose a simulator wait at most 2 s for
+  the daemon; quitting before a run you asked for could be sent waits up to 6 s and then says so on
+  the terminal. See [When the daemon hangs](docs/usage.md#when-the-daemon-hangs).
+- `collie tui` loads logs, test results and recent runs in the background, so you can move, scroll
+  and quit while a slow daemon answers. It says "loading…" when that takes a while, and why when it
+  fails, with the older test results still on show; a log without a line in it says "no output".
+- In `collie tui`, a jump from a problem or a failed test into a very long log keeps the line you
+  jumped to on show, also while the run prints on; `G` goes to the end. In any log, the lines you
+  scrolled up to stay in place when the pane loads it again.
+- In `collie tui`, the log of a run that prints faster than the pane can follow stays on show and
+  goes on; it could go empty and stay so. A run that ended while the recent runs couldn't be loaded
+  shows as stopped, without a time, until they load.
 - A `collie daemon stop` that was cancelled or gave up before the daemon answered stopped every
   process but left the daemon up, refusing every run. The daemon now ends too, and the next command
   starts a new one.

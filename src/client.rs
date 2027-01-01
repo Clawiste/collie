@@ -1,7 +1,6 @@
 use crate::daemon::{self, At as _, Coded, coded};
 use anyhow::{Context as _, Error, Result, anyhow, bail};
 use serde_json::{Map, Value, json};
-use std::cell::Cell;
 use std::env;
 use std::fs::File;
 use std::io;
@@ -63,12 +62,6 @@ fn stale(daemon: Option<u64>, me: u64) -> Option<String> {
 pub(crate) const NO_ANSWER: &str = "the daemon has not answered for 30 s and may still do this \
     later; if it stays stuck, `collie daemon stop` says how to end it";
 
-thread_local! {
-    /// Whether a request without `reconnects` went unanswered on this thread: later ones then fail
-    /// without waiting, until the pane clears it for its next event.
-    pub(crate) static RAN_OUT: Cell<bool> = const { Cell::new(false) };
-}
-
 #[derive(Clone, Copy)]
 enum Patience {
     Asks { quiet: Duration, limit: Duration },
@@ -79,10 +72,7 @@ impl Patience {
     fn ran_out(self) -> Error {
         match self {
             Self::Asks { .. } => coded("unavailable", NO_ANSWER),
-            Self::Brief(_) => {
-                RAN_OUT.set(true);
-                anyhow!("no answer from the daemon yet; it may still do this")
-            }
+            Self::Brief(_) => anyhow!("no answer from the daemon yet; it may still do this"),
         }
     }
 }
@@ -129,9 +119,6 @@ pub(crate) fn send_with(
     } else {
         Patience::Brief(Duration::from_secs(2))
     };
-    if !reconnects && RAN_OUT.get() {
-        return Err(patience.ran_out());
-    }
     let mut asked_at = Instant::now();
     let stream = match connect(&daemon::socket_path(), patience, asked_at) {
         Ok(stream) => stream,
