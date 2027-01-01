@@ -85,8 +85,8 @@ pub(super) async fn tell(
             request.now(if unread { Doing::Unread } else { Doing::Works });
         }
     }
-    // ponytail: Linux gives about 416 KB of it by default, so a longer rest still gets cut there;
-    // hand it over to the new build if lines grow that long.
+    // ponytail: Linux makes it about 8 MB by default (7.0), 416 KB on older kernels, so a longer
+    // rest still gets cut there; hand it over to the new build if lines grow that long.
     let room: i32 = 4 * 1024 * 1024;
     // SAFETY: `w` is an open socket for the call, which only reads `room`'s 4 bytes.
     unsafe {

@@ -142,14 +142,15 @@ fn a_client_that_reads_nothing_during_an_update_finds_its_answer_after_it() {
     drop(daemon);
 }
 
-/// A run whose whole log is an answer of more than 8 MB, twice what a socket takes at most.
+/// A run whose whole log is an answer of more than 12 MB. A socket takes at most 8 MB of it: Linux
+/// doubles the 4 MB of `SO_SNDBUF` that an update asks for.
 fn flooded(daemon: &Daemon) -> Value {
-    let flood = "yes \"$(printf '%01000d' 0)\" | head -n 8000; exec sleep 600";
+    let flood = "yes \"$(printf '%01000d' 0)\" | head -n 12000; exec sleep 600";
     let repo = app(daemon, &[("flood", flood)]);
     let id = start(daemon, &repo, &["run", "flood"])["id"].take();
     let log = daemon.0.join("logs").join(format!("{}.log", id.as_str().unwrap()));
     until("the log is long", || {
-        fs::metadata(&log).is_ok_and(|file| file.len() > 8_000_000)
+        fs::metadata(&log).is_ok_and(|file| file.len() > 12_000_000)
     });
     id
 }
@@ -177,8 +178,11 @@ fn an_update_goes_on_without_clients_that_read_nothing_of_their_answer() {
     assert_eq!(whole["result"]["records"].as_array().unwrap().len(), 250, "a whole answer");
     let mut cut = vec![];
     _ = clients[1].read_until(b'\n', &mut cut).unwrap();
-    assert!(cut.starts_with(b"{"), "a part of the answer came");
-    assert!(!cut.ends_with(b"\n"), "no whole line, so the client can tell that it was cut");
+    let start = String::from_utf8_lossy(&cut[..cut.len().min(200)]);
+    let end = String::from_utf8_lossy(&cut[cut.len().saturating_sub(200)..]);
+    let got = format!("{} bytes: {start:?} \u{2026} {end:?}", cut.len());
+    assert!(cut.starts_with(b"{"), "a part of the answer came, not {got}");
+    assert!(!cut.ends_with(b"\n"), "no whole line, so the client can tell it was cut: {got}");
     drop(daemon);
 }
 
@@ -207,7 +211,7 @@ fn an_update_waits_for_a_client_that_reads_its_answer_slowly() {
     assert_eq!(early, None, "it waits longer than for a client that reads nothing");
     assert!(line.ends_with(b"\n"), "the line is whole");
     let answer: Value = serde_json::from_slice(&line).unwrap();
-    assert!(answer["result"]["records"].as_array().unwrap().len() > 7000, "the whole log");
+    assert!(answer["result"]["records"].as_array().unwrap().len() > 11_000, "the whole log");
     let done = updating.wait_with_output().unwrap();
     let moved: Value = serde_json::from_slice(&done.stdout).unwrap();
     assert_eq!(moved["updated"], true, "{moved}");
