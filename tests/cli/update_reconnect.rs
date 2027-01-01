@@ -463,6 +463,132 @@ fn a_command_whose_answer_was_cut_off_says_to_run_it_again() {
 }
 
 #[test]
+fn a_request_the_daemon_did_not_read_before_it_closed_runs_once_after_the_update() {
+    for (name, last) in [
+        ("reconnect-unread", "exec \"$REAL\" \"$@\""),
+        ("reconnect-unread-back", "exit 1"),
+    ] {
+        let daemon = Daemon::new(name);
+        let repo = app(&daemon, &[]);
+        assert!(daemon.collie("t:p1", &["status"]).0, "it runs");
+        let sock = daemon.0.join("collie.sock");
+        let behind = daemon.0.join("behind.sock");
+        fs::rename(&sock, &behind).unwrap();
+        let listener = UnixListener::bind(&sock).unwrap();
+        let args = [
+            "exec",
+            "--name",
+            "late",
+            "--wait",
+            "--",
+            "sh",
+            "-c",
+            "echo ran >> ran",
+        ];
+        let late = open(&daemon, &repo, &args);
+        let client = accepted(&listener);
+        let mut request = String::new();
+        _ = BufReader::new(&client).read_line(&mut request).unwrap();
+        let server = UnixStream::connect(&behind).unwrap();
+        fs::rename(&behind, &sock).unwrap();
+        drop(swap(&daemon, last, || {
+            drop((&server).write_all(request.as_bytes()));
+            drop(io::copy(&mut &server, &mut &client));
+        }));
+        drop((client, server));
+        let out = late.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(fs::read_to_string(repo.join("ran")).unwrap(), "ran\n", "once");
+        drop(daemon);
+    }
+}
+
+#[test]
+fn a_command_that_could_not_send_its_whole_request_sends_it_to_the_next_build() {
+    let daemon = Daemon::new("reconnect-half-sent");
+    let sock = daemon.0.join("collie.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    // More than a socket holds, so the command is still sending when the connection closes.
+    let long = "x".repeat(100_000);
+    let mut args = vec!["exec", "--name", "late", "--", "true"];
+    args.extend([long.as_str(); 5]);
+    let late = open(&daemon, &daemon.0, &args);
+    let refusal = json!({"id": null, "built": u64::MAX,
+        "error": {"code": "unavailable", "message": "moving"}, "resend": {}});
+    writeln!(accepted(&listener), "{refusal}").unwrap();
+    drop(listener);
+    let stream = accepted(&comes_back(&sock));
+    let mut requests = BufReader::new(&stream).lines();
+    let probe: Value = serde_json::from_str(&requests.next().unwrap().unwrap()).unwrap();
+    assert_eq!(probe["method"], "status");
+    writeln!(&stream, "{}", json!({"id": 1_i32, "result": {}})).unwrap();
+    let again: Value = serde_json::from_str(&requests.next().unwrap().unwrap()).unwrap();
+    assert_eq!((&again["method"], &again["params"]["name"]), (&json!("exec"), &json!("late")));
+    writeln!(
+        &stream,
+        "{}",
+        json!({"id": 1_i32, "built": u64::MAX, "result": {"id": "late-1"}})
+    )
+    .unwrap();
+    assert_eq!(ended_with(late), json!({"id": "late-1"}));
+    drop(daemon);
+}
+
+#[test]
+fn the_time_limit_of_a_wait_the_daemon_did_not_read_goes_on_counting() {
+    let daemon = Daemon::new("reconnect-unread-limit");
+    let repo = app(&daemon, &[]);
+    let sock = daemon.0.join("collie.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let args = ["wait", "--until", "exited", "--timeout", "90000", "web"];
+    let waiting = open(&daemon, &repo, &args);
+    let refusal = json!({"id": null, "built": u64::MAX,
+        "error": {"code": "unavailable", "message": "moving"}, "resend": {}});
+    let first = answers(&listener, &refusal)["params"]["timeout_ms"].as_u64().unwrap();
+    drop(listener);
+    thread::sleep(Duration::from_secs(1));
+    let stream = accepted(&comes_back(&sock));
+    let mut requests = BufReader::new(&stream).lines();
+    drop(requests.next().unwrap().unwrap());
+    writeln!(&stream, "{}", json!({"id": 1_i32, "result": {}})).unwrap();
+    let again: Value = serde_json::from_str(&requests.next().unwrap().unwrap()).unwrap();
+    let left = again["params"]["timeout_ms"].as_u64().unwrap();
+    assert!(left < first, "{left} ms of {first} are left");
+    writeln!(&stream, "{}", json!({"id": 1_i32, "built": u64::MAX, "result": {}})).unwrap();
+    drop(waiting.wait_with_output().unwrap());
+    drop(daemon);
+}
+
+#[test]
+fn a_silent_connection_is_told_to_send_again_by_an_update_but_not_by_a_stop() {
+    let daemon = Daemon::new("reconnect-silent");
+    assert!(daemon.collie("t:p1", &["status"]).0, "it runs");
+    let silent = || {
+        let stream = UnixStream::connect(daemon.0.join("collie.sock")).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        stream
+    };
+    let told = |stream: UnixStream| {
+        BufReader::new(stream).lines().map_while(Result::ok).collect::<Vec<String>>()
+    };
+    let mut half = silent();
+    half.write_all(b"{\"id\":1,\"method\":\"exec\"").unwrap();
+    let updated = [silent(), half];
+    drop(swap(&daemon, "exec \"$REAL\" \"$@\"", || {}));
+    for stream in updated {
+        let lines = told(stream);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let frame: Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!((&frame["id"], &frame["resend"]), (&Value::Null, &json!({})), "{frame}");
+        assert_eq!(frame["error"]["code"], "unavailable", "{frame}");
+    }
+    let stopped = silent();
+    assert!(daemon.collie("t:p1", &["daemon", "stop"]).0, "it stops");
+    assert_eq!(told(stopped), Vec::<String>::new(), "nothing to send again to");
+    drop(daemon);
+}
+
+#[test]
 fn a_stop_does_not_pass_a_daemon_that_did_not_come_back_for_none() {
     let daemon = Daemon::new("reconnect-stop-lost");
     let sock = daemon.0.join("collie.sock");

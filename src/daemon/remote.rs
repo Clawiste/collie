@@ -218,12 +218,11 @@ pub(super) async fn remote_call(
             };
             let (reader, mut w) = stream.into_split();
             send(&mut w, &json!({"id": 1_i32, "method": method, "params": asked})).await?;
-            let line = BufReader::new(reader)
-                .lines()
-                .next_line()
-                .await?
-                .context("its daemon doesn't answer")?;
-            let value: Value = serde_json::from_str(&line)?;
+            let mut line = vec![];
+            _ = BufReader::new(reader).read_until(b'\n', &mut line).await?;
+            ensure!(!line.is_empty(), "its daemon doesn't answer");
+            ensure!(line.ends_with(b"\n"), "its daemon's answer was cut off");
+            let value: Value = serde_json::from_slice(&line)?;
             if let Some(resend) = value.at("resend").as_object()
                 && !can_be_held(method, params)
             {
@@ -529,6 +528,7 @@ mod tests {
     use crate::daemon::testkit::*;
     use std::sync::{Arc, Mutex};
     use std::{env, fs, process};
+    use tokio::io::AsyncWriteExt as _;
     use tokio::net::UnixListener;
     use tokio::sync::Notify;
     use tokio::sync::broadcast;
@@ -854,6 +854,32 @@ mod tests {
                 let refused = err.downcast_ref::<Coded>().unwrap();
                 assert_eq!(refused.0, "unavailable", "it goes back to the queue here");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_remote_answer_that_was_cut_off_is_no_answer() {
+        let sock = env::temp_dir().join(format!("collie-cut-{}.sock", process::id()));
+        let whole = json!({"id": 1_i32, "result": {"id": "web-1"}}).to_string();
+        for (sent, why) in [
+            ("", "its daemon doesn't answer"),
+            (r#"{"id":1,"result":{"i"#, "its daemon's answer was cut off"),
+            (&whole, "its daemon's answer was cut off"),
+        ] {
+            let listener = UnixListener::bind(&sock).unwrap();
+            let serving = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, mut writer) = stream.into_split();
+                drop(BufReader::new(reader).lines().next_line().await.unwrap());
+                writer.write_all(sent.as_bytes()).await.unwrap();
+            };
+            let limit = Duration::from_secs(20);
+            let no_params = json!({});
+            let (answer, ()) = tokio::join!(remote_call(&sock, "exec", &no_params, limit), serving);
+            drop(fs::remove_file(&sock));
+            let err = answer.unwrap_err();
+            assert_eq!(err.to_string(), why, "{sent:?}");
+            assert!(err.downcast_ref::<Coded>().is_none(), "it may have run there");
         }
     }
 

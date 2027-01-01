@@ -382,6 +382,10 @@ async fn serve(
     let mut update = loop {
         tokio::select! {
             Ok((stream, _)) = listener.accept() => {
+                {
+                    let mut st = daemon.lock();
+                    st.swap.unread = st.swap.unread.saturating_add(1);
+                }
                 drop(tokio::spawn(conn(Arc::clone(&daemon), stream, end.clone())));
             }
             Some(update) = ended.recv() => break update,

@@ -9,7 +9,7 @@ use super::run::{run, run_exec};
 use super::sim_templates::template;
 use super::sims::{set_sim, sims, targets};
 use super::stop::stop_where;
-use super::update::{Doing, Working, closed, ready, working};
+use super::update::{Doing, Working, closed, moving, ready, working};
 use super::update_swap::Update;
 use super::wait::wait;
 use super::{
@@ -85,8 +85,8 @@ pub(super) async fn tell(
             request.now(if unread { Doing::Unread } else { Doing::Works });
         }
     }
-    // ponytail: Linux gives about 416 KB of it by default, so a longer rest still gets cut there;
-    // hand it over to the new build if lines grow that long.
+    // ponytail: Linux makes it about 8 MB by default (7.0), 416 KB on older kernels, so a longer
+    // rest still gets cut there; hand it over to the new build if lines grow that long.
     let room: i32 = 4 * 1024 * 1024;
     // SAFETY: `w` is an open socket for the call, which only reads `room`'s 4 bytes.
     unsafe {
@@ -251,11 +251,24 @@ async fn left(lines: &mut Lines<BufReader<OwnedReadHalf>>) {
     }
 }
 
-/// `end` tells the daemon to stop, or to update.
+/// The caller has counted it in `unread`. `end` tells the daemon to stop, or to update.
 pub(super) async fn conn(daemon: Shared, stream: UnixStream, end: mpsc::Sender<Option<Update>>) {
     let (reader, mut w) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    let mut next = tokio::select! {
+        biased;
+        read = lines.next_line() => read.ok().flatten(),
+        () = closed(&daemon) => {
+            let unread = answer(&daemon, &Value::Null, Err(moving(json!({}))));
+            drop(fill(&w, &mut format!("{unread}\n").as_bytes()));
+            None
+        }
+    };
+    {
+        let mut st = daemon.lock();
+        st.swap.unread = st.swap.unread.saturating_sub(1);
+    }
+    while let Some(line) = next {
         let req: Value = serde_json::from_str(&line).unwrap_or_default();
         let (id, method, params) =
             (req.at("id"), req.at("method").as_str().unwrap_or_default(), req.at("params"));
@@ -309,6 +322,7 @@ pub(super) async fn conn(daemon: Shared, stream: UnixStream, end: mpsc::Sender<O
         if sent.is_err() {
             return;
         }
+        next = lines.next_line().await.ok().flatten();
     }
 }
 

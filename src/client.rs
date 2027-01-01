@@ -1,6 +1,6 @@
 use crate::daemon::{self, At as _, Coded, coded};
 use anyhow::{Context as _, Error, Result, anyhow, bail};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::env;
 use std::fs::File;
 use std::io;
@@ -139,11 +139,17 @@ pub(crate) fn send_with(
             connect(&daemon::socket_path(), patience, asked_at)?
         }
     };
-    ask_within(&stream, method, &params, gives_up, patience, asked_at)?;
+    let mut lines = BufReader::new(stream);
+    if let Err(err) = ask_within(lines.get_ref(), method, &params, gives_up, patience, asked_at) {
+        let answers =
+            err.is::<io::Error>() && lines.fill_buf().is_ok_and(|unread| unread.ends_with(b"\n"));
+        if !answers {
+            return Err(err);
+        }
+    }
     let mut waited = asked_at.elapsed();
     let sent = method.to_owned();
     let check = !matches!(method, "daemon.stop" | "daemon.update");
-    let mut lines = BufReader::new(stream);
     let mut resent = false;
     let mut answered = move || loop {
         let sock = daemon::socket_path();
@@ -160,14 +166,8 @@ pub(crate) fn send_with(
         let msg: Value = serde_json::from_slice(&line)?;
         if reconnects && let Some(resend) = msg.get("resend").and_then(Value::as_object) {
             let since = Instant::now();
-            for (key, value) in resend {
-                *params.at_mut(key) = value.clone();
-            }
             let next = reconnect(&daemon::socket_path(), Duration::from_secs(30))?;
-            if let Some(ms) = resend.get("timeout_ms").and_then(Value::as_u64) {
-                let gone = u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX);
-                *params.at_mut("timeout_ms") = ms.saturating_sub(gone).into();
-            }
+            change(&sent, &mut params, resend, since.elapsed());
             let back = Instant::now();
             ask_within(&next, &sent, &params, gives_up, patience, back).map_err(|err| {
                 if err.is::<io::Error>() {
@@ -195,6 +195,17 @@ pub(crate) fn send_with(
         return Ok(Some(msg));
     };
     Ok(iter::from_fn(move || answered().transpose()))
+}
+
+fn change(method: &str, params: &mut Value, resend: &Map<String, Value>, moved: Duration) {
+    for (key, value) in resend {
+        *params.at_mut(key) = value.clone();
+    }
+    let waits = method == "wait" || (method == "lease.acquire" && *params.at("wait") == true);
+    if let Some(ms) = params.at("timeout_ms").as_u64().filter(|_| waits) {
+        let gone = u64::try_from(moved.as_millis()).unwrap_or(u64::MAX);
+        *params.at_mut("timeout_ms") = ms.saturating_sub(gone).into();
+    }
 }
 
 fn connect(sock: &Path, patience: Patience, since: Instant) -> Result<UnixStream> {
@@ -451,6 +462,21 @@ mod tests {
         let asked = hanging.join().unwrap();
         assert_eq!(asked.len(), 1, "the request itself was not sent: {asked:?}");
         assert!(asked[0].contains("\"status\""), "{asked:?}");
+    }
+
+    #[test]
+    fn a_move_takes_its_time_off_a_limit_on_waiting_only() {
+        for (method, asked, resend, left) in [
+            ("wait", json!({"timeout_ms": 9000_u64}), json!({}), 7000_u64),
+            ("wait", json!({"timeout_ms": 9000_u64}), json!({"timeout_ms": 5000_u64}), 3000),
+            ("lease.acquire", json!({"wait": true, "timeout_ms": 9000_u64}), json!({}), 7000),
+            ("lease.acquire", json!({"wait": false, "timeout_ms": 9000_u64}), json!({}), 9000),
+            ("exec", json!({"timeout_ms": 9000_u64}), json!({}), 9000),
+        ] {
+            let mut params = asked.clone();
+            change(method, &mut params, resend.as_object().unwrap(), Duration::from_secs(2));
+            assert_eq!(params["timeout_ms"], left, "{method} {asked} {resend}");
+        }
     }
 
     fn asks(quiet: u64, limit: u64) -> Patience {

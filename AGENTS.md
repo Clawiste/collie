@@ -332,7 +332,12 @@ the same change.
 - A request refused because the daemon moves to another build gets `resend` beside its `error`: the
   params to change before sending it again, `{}` for none. A `timeout_ms` in it is what is left of
   a waiting limit, less the time until it is sent again. Only `resend` permits sending a request
-  again; after a connection that just ended, the request may have run. `subscribe` gets none.
+  again; after a connection that just ended, the request may have run. A `subscribe` that was read
+  gets none.
+- When an update closes the daemon, each connection from which it has read no request yet gets that
+  refusal with `id: null` and `resend: {}`, and nothing is read from it any more (`conn` in
+  `daemon/methods.rs`). `send_with` looks for it also when sending fails, and subtracts the time of
+  the move from a waiting limit itself.
 - An update waits until an answer is sent, but not while its client takes nothing of it for 5 s
   (`tell` in `daemon/methods.rs`). What the socket can't keep is then lost, so a last line without
   its `\n` was cut: `send_with` reports that and never uses the line.
