@@ -1,7 +1,7 @@
 use crate::daemon::{At as _, Coded, state_dir, worktree};
 use crate::eco::{Level, Source, Target};
 use crate::logs::Record;
-use crate::{RAN_OUT, request_with, send_with};
+use crate::{request_with, send_with};
 use anyhow::Result;
 use ratatui_core::layout::Rect;
 use ratatui_core::terminal::Terminal;
@@ -16,7 +16,7 @@ use ratatui_crossterm::crossterm::terminal::{
 };
 use serde_json::{Value, json};
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs;
 use std::io;
@@ -33,6 +33,9 @@ mod draw;
 mod fmt;
 mod help;
 mod input;
+mod loads;
+#[cfg(test)]
+mod loads_tests;
 mod log_view;
 mod picker;
 mod problems;
@@ -46,6 +49,8 @@ mod screens;
 mod sidebar;
 mod state;
 mod test_tree;
+#[cfg(test)]
+mod testkit;
 
 use fmt::{text, utc_offset};
 
@@ -58,6 +63,10 @@ const VIEW_CAP: usize = 5000;
 const MSG_FOR: Duration = Duration::from_secs(4);
 /// How often an unchanged pane redraws anyway: its ages (`ago`) count seconds, and `msg` clears.
 const IDLE_REDRAW: Duration = Duration::from_secs(1);
+/// How long a load may take before the pane says so instead of what it showed until then.
+const LOADING_AFTER: Duration = Duration::from_millis(300);
+/// How long a `status` that a run left waits for the history: until then the run looks live.
+const STATUS_WAITS: Duration = Duration::from_secs(2);
 /// Below this width the running list stands under the container instead of in a column on the left.
 const WIDE: u16 = 100;
 /// Below this width the filter chips get their own line and buttons drop their words.
@@ -208,10 +217,102 @@ enum OnFailure {
     StayOnLogs,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+/// Why a load failed: with `again`, the next status asks again, else it is final.
+struct Failure {
+    why: String,
+    again: bool,
+}
+
+struct Log {
+    id: String,
+    /// The person jumped to it, so its lines stay in view and its results don't open over it, until
+    /// `G`.
+    jumped: bool,
+    load: LogLoad,
+}
+
+enum LogLoad {
+    Loading {
+        /// The number of the request whose answer is waited for: the answer to an earlier one for
+        /// the same run lacks what came after it.
+        ask: u64,
+        since: Instant,
+        land: Land,
+        /// The records streamed meanwhile, with the offset just past each.
+        held: VecDeque<(u64, Record)>,
+        /// Records were missed meanwhile. The answer is used and followed by one more request:
+        /// asking anew each time would never show an answer while records keep being missed.
+        again: bool,
+    },
+    Loaded {
+        /// The offset the answer read up to: a record up to there may still be streamed after it.
+        end: u64,
+        silent: bool,
+    },
+    /// The records from a jump on fill the view, or newer ones were missed: those stay out until
+    /// the person goes to the end.
+    Cut,
+    Failed {
+        land: Land,
+        failure: Failure,
+    },
+}
+
+/// Where a log's answer puts the view.
+#[derive(Clone)]
+enum Land {
+    /// On the last records, following new ones.
+    Bottom,
+    /// Where the person is by then: the lines on show are this log's, loaded up to this offset.
+    Stay(u64),
+    /// On the record at this log cursor, at the top.
+    Record(String),
+}
+
+/// `former`: an older run's results, on show until newer ones are there.
+enum Results {
+    Loading {
+        since: Instant,
+        former: Option<Rc<Value>>,
+        /// Why the last request for the same run's results failed, if one did.
+        why: Option<String>,
+    },
+    /// Null for none.
+    Loaded(Rc<Value>),
+    Failed {
+        failure: Failure,
+        former: Option<Rc<Value>>,
+    },
+}
+
+impl Results {
+    const fn shown(&self) -> Option<&Rc<Value>> {
+        match self {
+            Self::Loaded(results) => Some(results),
+            Self::Loading { former, .. } | Self::Failed { former, .. } => former.as_ref(),
+        }
+    }
+
+    const fn why(&self) -> Option<&String> {
+        match self {
+            Self::Loaded(_) => None,
+            Self::Loading { why, .. } => why.as_ref(),
+            Self::Failed { failure, .. } => Some(&failure.why),
+        }
+    }
+}
+
 enum HistoryLoad {
     Done,
-    Due,
+    Loading {
+        since: Instant,
+        /// The answer may lack a run that ended after the request: ask once more.
+        again: bool,
+        /// The newest `status` event since a run left the status, and since when one waits: it
+        /// applies with the history that has that run, or after `STATUS_WAITS`.
+        status: Option<(Instant, Value)>,
+    },
+    Failed(Failure),
 }
 
 /// A row of the tests tab, by its `TreeRow::key`. A failed test is listed above the tree and again
@@ -379,8 +480,12 @@ struct TestRows {
 }
 
 struct App {
-    /// Feeds `on_event` from background requests (`sims`, `run`); a `redraw` after an editor ran.
+    /// Feeds `on_event` from background requests (`sims`, `run`, `history`); a `redraw` after an
+    /// editor ran.
     tx: mpsc::Sender<Value>,
+    /// Asks `load_logs` for a log: the request's number and its params.
+    loader: mpsc::Sender<(u64, Value)>,
+    asked_logs: u64,
     /// This worktree: the git root of the pane's cwd, else the cwd; resolved.
     root: PathBuf,
     local: Vec<Target>,
@@ -403,6 +508,8 @@ struct App {
     /// moment while a manifest is rewritten.
     test_targets: Vec<Item>,
     status: Value,
+    /// The last `status` before the daemon went, for the runs that ended meanwhile.
+    before_gone: Value,
     /// The chosen target, kept while `items` lacks it; None until `rebuild_items` sets the default.
     sel: Option<Item>,
     /// `None` is a mark rule.
@@ -413,7 +520,7 @@ struct App {
     /// view is replaced rather than appended to, so it is built again.
     rows_built: Option<(RowsKey, usize)>,
     expanded: Expanded,
-    proc_id: Option<String>,
+    log: Option<Log>,
     filter: String,
     search: String,
     input: Option<Input>,
@@ -466,9 +573,9 @@ struct App {
     /// The id of the process picked in the running block; its log shows instead of the selected
     /// target's latest.
     run: Option<String>,
-    /// Each local test target's results (`tests`' target form, null for none), by name, with the
-    /// newest ended run they were fetched after.
-    results: HashMap<String, (String, Rc<Value>)>,
+    /// Each local test target's results (`tests`' target form), by name, with the newest ended run
+    /// they were asked for after.
+    results: HashMap<String, (String, Results)>,
     /// The tests tab's unfolded rows, by `TreeRow::key`.
     open: HashSet<String>,
     tests_built: RefCell<Option<TestRows>>,
@@ -480,8 +587,8 @@ struct App {
     /// run with failures (`sync_picked`).
     container: ContainerTab,
     on_failure: OnFailure,
-    /// The shown process's results (`tests`' process form, null for none), by its id.
-    report_data: Option<(String, Rc<Value>)>,
+    /// The shown process's results (`tests`' process form), by its id.
+    report_data: Option<(String, Results)>,
     /// `problems`' last answer for this worktree (null before the first), and whether a request is
     /// out.
     problems: Value,
@@ -625,24 +732,26 @@ pub(crate) fn run() -> Result<()> {
             let redraw = frames.iter().any(|frame| frame.at("event") == "redraw");
             dirty |= frames.iter().any(|frame| {
                 frame.at("event") != "log"
-                    || app.proc_id.as_deref() == Some(text(frame.at("data").at("process")))
+                    || app.log_id() == Some(text(frame.at("data").at("process")))
             });
-            RAN_OUT.set(false);
             on_frames(&mut app, frames);
+            dirty |= app.settle_loads(drawn);
             if redraw {
                 term.clear()?;
             }
             if dirty || drawn.elapsed() >= IDLE_REDRAW {
                 let (msg_before_draw, open_before_draw) = (app.msg.clone(), app.input.is_some());
+                // Before the draw, so a load that turns `LOADING_AFTER` old during it draws again.
+                drawn = Instant::now();
                 _ = term.draw(|frame| app.draw(frame))?;
                 dirty = app.msg != msg_before_draw || app.input.is_some() != open_before_draw;
-                drawn = Instant::now();
             }
-            if !event::poll(Duration::from_millis(100))? {
+            // A quick answer shows at once instead of up to 100 ms late.
+            let quick = app.loads().any(|since| since.elapsed() < LOADING_AFTER);
+            if !event::poll(Duration::from_millis(if quick { 10 } else { 100 }))? {
                 continue;
             }
             let said = mem::take(&mut app.msg);
-            RAN_OUT.set(false);
             dirty |= match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press && !app.key(key.code) => {
                     return Ok(());
@@ -760,8 +869,13 @@ impl App {
     }
 
     fn new(tx: mpsc::Sender<Value>, root: PathBuf) -> Self {
+        let (loader, asked) = mpsc::channel();
+        let answers = tx.clone();
+        drop(thread::spawn(move || loads::load_logs(&asked, &answers)));
         Self {
             tx,
+            loader,
+            asked_logs: 0,
             root,
             local: vec![],
             pins: vec![],
@@ -773,12 +887,13 @@ impl App {
             items: vec![],
             test_targets: vec![],
             status: json!({}),
+            before_gone: Value::Null,
             sel: None,
             view: vec![],
             rows_cache: vec![],
             rows_built: None,
             expanded: Expanded::Rows(HashSet::new()),
-            proc_id: None,
+            log: None,
             filter: String::new(),
             search: String::new(),
             input: None,

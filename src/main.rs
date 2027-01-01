@@ -17,9 +17,7 @@ use cli::{
 };
 #[cfg(test)]
 pub(crate) use client::no_daemon_in_tests;
-pub(crate) use client::{
-    NO_ANSWER, RAN_OUT, STALE, holder, request, request_with, send, send_with,
-};
+pub(crate) use client::{NO_ANSWER, STALE, holder, request, request_with, send, send_with};
 use daemon::{At as _, Coded, coded};
 #[cfg(test)]
 use pty_process as _;

@@ -1,7 +1,10 @@
 use super::fmt::{SEP, ago, secs, text, text_form};
-use super::{Act, App, ContainerTab, Focus, OnFailure, TestRow, TestRows, TreeRow};
-use crate::daemon::{At as _, Coded, now_ms};
-use crate::request_with;
+use super::loads::failure_of;
+use super::{
+    Act, App, ContainerTab, Focus, LOADING_AFTER, LogLoad, OnFailure, Results, TestRow, TestRows,
+    TreeRow,
+};
+use crate::daemon::{At as _, now_ms};
 use ratatui_core::layout::Rect;
 use ratatui_core::style::Stylize as _;
 use ratatui_core::terminal::Frame;
@@ -11,6 +14,7 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
+use std::time::Instant;
 
 impl App {
     /// Whether the container has a tests tab: the target or the run on show has tests.
@@ -33,14 +37,62 @@ impl App {
 
     /// `test_results` as they are stored; None for none.
     fn found_results(&self) -> (Option<&Rc<Value>>, bool) {
-        if let Some((id, results)) = &self.report_data
-            && self.proc_id.as_ref() == Some(id)
+        if let Some(results) = self.shown_report().and_then(Results::shown)
             && !results["tests"].is_null()
         {
             return (Some(results), true);
         }
-        let newest = self.current().filter(|it| it.local).and_then(|it| self.results.get(&it.name));
-        (newest.map(|(_, results)| results), false)
+        (self.newest_results().and_then(Results::shown), false)
+    }
+
+    fn shown_report(&self) -> Option<&Results> {
+        let (id, results) = self.report_data.as_ref()?;
+        (self.log_id() == Some(id)).then_some(results)
+    }
+
+    fn newest_results(&self) -> Option<&Results> {
+        let it = self.current().filter(|it| it.local)?;
+        self.results.get(&it.name).map(|(_, results)| results)
+    }
+
+    /// What the tests tab says about results that aren't there yet or didn't load; `blank`: it has
+    /// none to show meanwhile.
+    fn results_missing(&self, blank: bool) -> Option<String> {
+        let loading = |since: Instant| {
+            let said = if since.elapsed() < LOADING_AFTER {
+                ""
+            } else {
+                "loading\u{2026}"
+            };
+            blank.then(|| said.to_owned())
+        };
+        let missing = |results: &Results| match (results.why(), results) {
+            (Some(why), _) => Some(format!("results not loaded: {why}")),
+            (None, Results::Loading { since, .. }) => loading(*since),
+            (None, Results::Loaded(_) | Results::Failed { .. }) => None,
+        };
+        let report = self.shown_report();
+        let own = match self.log.as_ref().map(|log| &log.load) {
+            // `load_report` asks once the log is there.
+            Some(LogLoad::Loading { since, .. }) if report.is_none() && self.ended_test() => {
+                loading(*since)
+            }
+            Some(
+                LogLoad::Loading { .. }
+                | LogLoad::Loaded { .. }
+                | LogLoad::Cut
+                | LogLoad::Failed { .. },
+            )
+            | None => report.and_then(missing),
+        };
+        let own_shown = self.found_results().1;
+        own.or_else(|| self.newest_results().filter(|_| !own_shown).and_then(missing))
+    }
+
+    fn ended_test(&self) -> bool {
+        self.shown().is_some_and(|proc| {
+            (proc["kind"] == "test" || !proc["tests"].is_null()) && !proc["ended_at"].is_null()
+        })
     }
 
     /// The tests tab's rows a selection moves through: the failed tests, then the tree. The last
@@ -170,31 +222,57 @@ impl App {
             })
     }
 
-    /// Fetches the shown process's results once it is an ended test run; its failures replace its
-    /// logs on show, unless the person chose the logs.
+    /// Asks for the shown process's results once it is an ended test run and its log was answered,
+    /// so that moving through runs asks for few. Its failures then replace its logs on show, unless
+    /// the person chose the logs or jumped to this one.
     pub(super) fn load_report(&mut self) {
-        let Some(id) = self.proc_id.clone() else {
+        let Some(log) = self.log.as_ref().filter(|_| self.ended_test()) else {
             return;
         };
-        let ended_test = self.shown().is_some_and(|proc| {
-            (proc["kind"] == "test" || !proc["tests"].is_null()) && !proc["ended_at"].is_null()
-        });
-        if !ended_test || self.report_data.as_ref().is_some_and(|(shown_id, _)| *shown_id == id) {
+        let settled = match self.shown_report() {
+            Some(Results::Failed { failure, .. }) => !failure.again,
+            Some(Results::Loading { .. } | Results::Loaded(_)) => true,
+            None => false,
+        };
+        if settled || matches!(log.load, LogLoad::Loading { .. }) {
             return;
         }
-        let results = match request_with("tests", json!({"process": id}), false, false) {
-            Ok(reply) => reply,
-            Err(err)
-                if err.downcast_ref::<Coded>().is_some_and(|coded| coded.0 != "unavailable") =>
-            {
-                Value::Null
-            }
-            // The daemon is gone or moving to another build: asked again once it's back.
-            Err(_) => return,
+        let id = log.id.clone();
+        let asked = Results::Loading {
+            since: Instant::now(),
+            former: None,
+            why: self.shown_report().and_then(Results::why).cloned(),
         };
-        self.report_data = Some((id, Rc::new(results)));
+        self.report_data = Some((id.clone(), asked));
+        self.ask("tests", json!({"process": id}), json!({"run": id}));
+    }
+
+    /// `on_event` for an answer to `load_report` or, naming a `target`, to `refresh_tests`.
+    pub(super) fn on_tests(&mut self, frame: &Value) {
+        let run = text(frame.at("run"));
+        let target = frame.at("target").as_str();
+        let waiting = match target {
+            Some(name) => self.results.get_mut(name),
+            None => self.report_data.as_mut(),
+        };
+        let Some((_, results @ Results::Loading { .. })) = waiting.filter(|(id, _)| id == run)
+        else {
+            return;
+        };
+        *results = match failure_of(frame) {
+            None => Results::Loaded(Rc::new(frame.at("data").clone())),
+            Some(_) if frame.at("code") == "not_found" => Results::Loaded(Rc::default()),
+            Some(failure) => Results::Failed {
+                failure,
+                former: results.shown().cloned(),
+            },
+        };
+        let loaded = matches!(results, Results::Loaded(_));
         let failed = self.shown().and_then(|proc| proc.at("tests").at("failed").as_u64());
-        if failed > Some(0)
+        if loaded
+            && target.is_none()
+            && self.log.as_ref().is_some_and(|log| log.id == run && !log.jumped)
+            && failed > Some(0)
             && self.container == ContainerTab::Logs
             && self.on_failure == OnFailure::OpenTests
         {
@@ -202,7 +280,7 @@ impl App {
         }
     }
 
-    /// Refetches a local test target's results once a newer run of it has ended.
+    /// Asks for a local test target's results again once a newer run of it has ended.
     pub(super) fn refresh_tests(&mut self) {
         for target in self.local.iter().filter(|target| target.kind == "test") {
             let dir = target.dir.to_string_lossy();
@@ -218,23 +296,25 @@ impl App {
             else {
                 continue;
             };
-            if self.results.get(&target.name).is_some_and(|(id, _)| *id == newest) {
+            let known = self.results.get(&target.name);
+            let settled = known.is_some_and(|(id, results)| {
+                *id == newest
+                    && !matches!(results, Results::Failed { failure, .. } if failure.again)
+            });
+            if settled {
                 continue;
             }
-            let params = json!({"target": target.name, "cwd": dir});
-            let results = match request_with("tests", params, false, false) {
-                Ok(reply) => reply,
-                Err(err)
-                    if err
-                        .downcast_ref::<Coded>()
-                        .is_some_and(|coded| coded.0 != "unavailable") =>
-                {
-                    Value::Null
-                }
-                // As in `load_report`.
-                Err(_) => return,
+            let asked = Results::Loading {
+                since: Instant::now(),
+                former: known.and_then(|(_, results)| results.shown()).cloned(),
+                why: known
+                    .filter(|(id, _)| *id == newest)
+                    .and_then(|(_, results)| results.why())
+                    .cloned(),
             };
-            drop(self.results.insert(target.name.clone(), (newest, Rc::new(results))));
+            let about = json!({"run": newest, "target": target.name});
+            drop(self.results.insert(target.name.clone(), (newest, asked)));
+            self.ask("tests", json!({"target": target.name, "cwd": dir}), about);
         }
     }
 
@@ -281,8 +361,13 @@ impl App {
         let (results, own) = self.test_results();
         let other = !own && !rows.is_empty() && self.shown().is_some();
         let sep = results["sep"].as_str().unwrap_or("/");
-        let note = if other { "from another run:" } else { "" };
-        let (counts, counts_act) = self.test_counts(selected.is_none());
+        let mut missing = self.results_missing(rows.is_empty());
+        let (counts, counts_act) = self.test_counts(selected.is_none(), &mut missing);
+        let note = match (other, missing) {
+            (true, Some(why)) => format!("from another run{SEP}{why}"),
+            (true, None) => "from another run:".into(),
+            (false, why) => why.unwrap_or_default(),
+        };
         let mut lines = vec![
             (counts, counts_act, None),
             (Line::from(note).dim(), None, None),
@@ -362,8 +447,13 @@ impl App {
 
     /// The tests tab's first line, and what a click on it does: the counts of the run on show, live
     /// while it runs, or why it has none; without a run, of the newest results. `unselected`: no
-    /// row is selected, so enter opens a failed build's errors.
-    fn test_counts(&self, unselected: bool) -> (Line<'static>, Option<Act>) {
+    /// row is selected, so enter opens a failed build's errors. Takes `missing` (`results_missing`)
+    /// to say that instead of that there are no results.
+    fn test_counts(
+        &self,
+        unselected: bool,
+        missing: &mut Option<String>,
+    ) -> (Line<'static>, Option<Act>) {
         let results = self.test_results().0;
         let (proc, now) = (self.shown().unwrap_or(&Value::Null), now_ms());
         let tests = &proc["tests"];
@@ -377,7 +467,8 @@ impl App {
         };
         let (failed, passed) = (count("failed"), count("passed"));
         if proc.is_null() && results["tests"].is_null() {
-            return (Line::from(format!("not run{SEP}r to run all")).dim(), None);
+            let line = missing.take().unwrap_or_else(|| format!("not run{SEP}r to run all"));
+            return (Line::from(line).dim(), None);
         }
         if !proc.is_null() && proc["ended_at"].is_null() {
             let line = format!(
@@ -396,7 +487,8 @@ impl App {
             return (Line::from(line).red(), Some(Act::Failure(text(&proc["id"]).into(), None)));
         }
         if !proc.is_null() && tests.is_null() {
-            return (Line::from("no test results: see the logs (t)").dim(), None);
+            let none = || "no test results: see the logs (t)".into();
+            return (Line::from(missing.take().unwrap_or_else(none)).dim(), None);
         }
         let failed_text = format!("\u{2717} {failed} failed  ");
         let line = Line::from(vec![
@@ -569,6 +661,7 @@ fn level(tree: &Tree<'_>, tests: &[&Value], at: usize, depth: usize, rows: &mut 
 
 #[cfg(test)]
 mod tests {
+    use super::super::testkit::loaded_results;
     use super::*;
     use crate::tui::Item;
     use ratatui_crossterm::crossterm::event::KeyCode;
@@ -627,7 +720,7 @@ mod tests {
         (app.container, app.focus) = (ContainerTab::Tests, Focus::Logs);
         app.open = HashSet::from(["t\tfoo".to_owned()]);
         let results = json!({"sep": "::", "tests": made});
-        drop(app.results.insert("t".into(), ("r1".into(), results.into())));
+        drop(app.results.insert("t".into(), ("r1".into(), loaded_results(results))));
         app
     }
 
@@ -685,7 +778,8 @@ mod tests {
         assert_eq!(count, 6, "two failures above the tree of four");
         for want in 0..count {
             _ = app.key(KeyCode::Down);
-            drop(app.results.insert("t".into(), ("r1".into(), results.clone().into())));
+            let newest = ("r1".into(), loaded_results(results.clone()));
+            drop(app.results.insert("t".into(), newest));
             assert_eq!(app.test_at(&app.test_rows()), Some(want), "down: the next row");
         }
         for want in (0..count.saturating_sub(1)).rev() {
@@ -702,7 +796,7 @@ mod tests {
                 "process": "r1", "failure": {"cursor": cursor}})
         };
         let results = json!({"sep": "::", "tests": [failure("c1"), failure("c2")]});
-        drop(app.results.insert("t".into(), ("r1".into(), results.into())));
+        drop(app.results.insert("t".into(), ("r1".into(), loaded_results(results))));
         let mut cursors = vec![];
         for _ in 0_i32..4_i32 {
             _ = app.key(KeyCode::Down);

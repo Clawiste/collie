@@ -1,6 +1,7 @@
 use super::fmt::text;
 use super::{
-    Act, App, Col, ContainerTab, Expanded, Focus, Input, Prompt, RunRow, RunSel, TOO_SHORT, TestRow,
+    Act, App, Col, ContainerTab, Expanded, Focus, Input, Land, Log, LogLoad, Prompt, RunRow,
+    RunSel, TOO_SHORT, TestRow,
 };
 use crate::daemon::At as _;
 use ratatui_core::layout::Position;
@@ -595,7 +596,19 @@ impl App {
                 self.jump(false, |app, (_, i)| app.view.get(*i).is_some_and(Option::is_none));
             }
             KeyCode::Char('g') | KeyCode::Home => self.scroll = usize::MAX,
-            KeyCode::Char('G') | KeyCode::End => self.scroll = 0,
+            KeyCode::Char('G') | KeyCode::End => {
+                (self.scroll, self.cursor) = (0, 0);
+                if let Some(log) = &mut self.log {
+                    log.jumped = false;
+                    if let LogLoad::Cut
+                    | LogLoad::Loading { land: Land::Record(_), .. }
+                    | LogLoad::Failed { land: Land::Record(_), .. } = log.load
+                    {
+                        let id = log.id.clone();
+                        self.load_log(id, Land::Bottom);
+                    }
+                }
+            }
             KeyCode::PageUp => self.scroll = self.scroll.saturating_add(self.page),
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(self.page),
             KeyCode::Char('e') => {
@@ -609,6 +622,9 @@ impl App {
                 self.rows_built = None;
                 self.expanded.fold_rows();
                 self.scroll = 0;
+                if let Some(Log { load: load @ LogLoad::Cut, .. }) = &mut self.log {
+                    *load = LogLoad::Loaded { end: 0, silent: false };
+                }
             }
             KeyCode::Backspace
             | KeyCode::Enter

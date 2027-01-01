@@ -131,7 +131,9 @@ quoted. The next command starts a new daemon, which stops every process the old 
 killed unless you run that command yourself. If the daemon wakes up by itself after all, it still
 carries out the stop: it stops every process and ends.
 
-`collie tui` waits at most 2 s after a key, says "no answer from the daemon yet" when you asked for
-something, and shows "daemon gone" after 30 s. It goes on by itself once the daemon answers. Quit it
-before a run you asked for could be sent, and it waits up to 6 s, then says on the terminal that the
-run was not sent: start it again.
+`collie tui` loads logs, test results and recent runs in the background: you can go on moving,
+scrolling and quitting, and it says "loading…" until they are there. The keys that stop a run,
+release or renew a dib, pin, or choose a simulator wait at most 2 s, then say "no answer from the
+daemon yet". After 30 s the pane shows "daemon gone". It goes on by itself once the daemon answers.
+Quit it before a run you asked for could be sent, and it waits up to 6 s, then says on the terminal
+that the run was not sent: start it again.

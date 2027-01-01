@@ -241,7 +241,8 @@ impl App {
             .into_iter()
             .chain(self.history.iter().filter(|run| !ids.contains(text(&run["id"]))).cloned())
             .collect();
-        runs.sort_by_key(|run| Reverse(run["ended_at"].as_u64().unwrap_or_default()));
+        // `apply_alone` doesn't know when a run ended, only that it just left the status.
+        runs.sort_by_key(|run| Reverse(run["ended_at"].as_u64().unwrap_or(u64::MAX)));
         self.runs = runs;
     }
 

@@ -1,11 +1,10 @@
 use super::fmt::{SEP, text};
 use super::sidebar::no_targets;
-use super::{App, ContainerTab, Focus, HistoryLoad, Input, Item, RunRow, RunSel, VIEW_CAP};
+use super::{App, ContainerTab, HistoryLoad, Input, Item, Land, Log, LogLoad, RunRow, RunSel};
 use crate::daemon::At as _;
 use crate::daemon::Coded;
 use crate::daemon::pick;
 use crate::eco::Target;
-use crate::logs::Record;
 use crate::request_with;
 use anyhow::Result;
 use ratatui_crossterm::crossterm::event::{DisableMouseCapture, EnableMouseCapture};
@@ -15,11 +14,13 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io;
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 use std::thread;
+use std::time::Instant;
 
 /// Whether `dir` is in the worktree `root` (resolved).
 pub(super) fn inside(root: &Path, dir: &Path) -> bool {
@@ -192,7 +193,7 @@ impl App {
         }
         self.rebuild_runs();
         self.rebuild_running();
-        if self.picked().is_none() {
+        if self.picked().is_none() && !self.status.is_null() {
             self.run = None;
         }
         if self.sel.is_none() && self.status.at("processes").is_array() {
@@ -251,35 +252,32 @@ impl App {
     }
 
     /// Picks process `id` and, given a `cursor`, loads its log from there, that record on top: the
-    /// view holds only the last records. Err when the log is gone (pruned); without a daemon, which
-    /// the bottom line says, the log on show stays.
-    pub(super) fn show_record(&mut self, id: String, cursor: Option<&str>) -> Result<()> {
-        let answer =
-            cursor.map(|since| request_with("logs", json!({"since": since}), false, false));
-        if let Some(Err(err)) = &answer
-            && !err.is::<Coded>()
-            && !err.is::<io::Error>()
-        {
-            self.msg = format!("{err:#}");
-            return Ok(());
+    /// view holds only the last records. What is on show stays when the pane doesn't have that
+    /// process.
+    pub(super) fn show_record(&mut self, id: String, cursor: Option<&str>) {
+        let before = self.run.replace(id.clone());
+        if self.picked().is_none() {
+            self.run = before;
+            self.msg = match &self.history_load {
+                HistoryLoad::Failed(failure) => format!("recent runs not loaded: {}", failure.why),
+                HistoryLoad::Done if !self.status.is_null() => "log no longer kept".into(),
+                HistoryLoad::Done | HistoryLoad::Loading { .. } => "still loading".into(),
+            };
+            return;
         }
         (self.recent_from, self.run_sel) = (None, RunSel::Shown);
-        if self.proc_id.as_ref() != Some(&id) {
-            self.run = Some(id);
-            self.sync();
+        if self.log_id() != Some(&id) {
+            self.pid = None;
+        } else if !self.status.is_null() {
+            self.run = before;
         }
-        let reply = match answer {
-            None => return Ok(()),
-            Some(Err(err)) if err.is::<io::Error>() => return Ok(()),
-            Some(reply) => reply?,
-        };
-        let recs =
-            serde_json::from_value::<Vec<Record>>(reply.at("records").clone()).unwrap_or_default();
-        self.view = recs.into_iter().take(VIEW_CAP).map(Some).collect();
-        self.rows_built = None;
-        self.expanded.fold_rows();
-        (self.scroll, self.cursor) = (usize::MAX, usize::MAX);
-        Ok(())
+        if let Some(record) = cursor {
+            self.load_log(id, Land::Record(record.into()));
+        }
+        self.sync();
+        if let Some(log) = &mut self.log {
+            log.jumped = true;
+        }
     }
 
     /// Opens a problem's file at its line in `$EDITOR`: in a herdr split to the right when in
@@ -367,8 +365,13 @@ impl App {
         request_with(method, params, true, false)
     }
 
-    /// Reloads the stream when the shown process changed, and its results once it is an ended test
-    /// run; leaves the tests tab when what is on show has none.
+    pub(super) fn log_id(&self) -> Option<&str> {
+        self.log.as_ref().map(|log| &*log.id)
+    }
+
+    /// Reloads the stream when the shown process changed or its log is to be asked for again, and
+    /// its results once it is an ended test run; leaves the tests tab when what is on show has
+    /// none.
     pub(super) fn sync(&mut self) {
         let current = self.shown();
         let (id, pid) = (
@@ -378,39 +381,26 @@ impl App {
         if self.container == ContainerTab::Tests && !self.has_tests() {
             self.container = ContainerTab::Logs;
         }
-        if id == self.proc_id {
+        if id.as_deref() == self.log_id() {
             self.pid = pid.or(self.pid);
+            if let Some(Log {
+                id: failed,
+                load: LogLoad::Failed { land, failure },
+                ..
+            }) = &self.log
+                && failure.again
+            {
+                self.load_log(failed.clone(), land.clone());
+            }
             return self.load_report();
         }
-        self.proc_id = id;
         self.pid = pid;
-        self.view.clear();
-        self.rows_built = None;
-        self.expanded.fold_rows();
-        self.scroll = 0;
-        self.cursor = 0;
-        let Some(shown_id) = self.proc_id.clone() else {
-            return;
-        };
-        match request_with("logs", json!({"process": shown_id}), false, false) {
-            Ok(reply) => {
-                self.view = serde_json::from_value::<Vec<Record>>(reply.at("records").clone())
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(Some)
-                    .collect();
-            }
-            Err(err) => {
-                // Any other error is a daemon that is gone, which the bottom line says.
-                if err.is::<Coded>() {
-                    self.msg = format!("{err:#}");
-                }
-                // Unloaded, so the next status retries instead of waiting on the process's next
-                // line.
-                self.proc_id = None;
-            }
+        if let Some(shown) = id {
+            self.load_log(shown, Land::Bottom);
+        } else {
+            self.log = None;
+            self.clear_lines();
         }
-        self.load_report();
     }
 
     /// Asks the daemon for the simulator runtimes and the devices, in the background.
@@ -475,9 +465,23 @@ impl App {
                 if reload {
                     self.fetch_problems(false);
                 }
-                self.sync();
+                // On (re)connect the first status, which has the live runs, comes next.
+                if !self.status.is_null() {
+                    self.sync();
+                }
             }
-            Some("gone") => (self.status, self.run_sel) = (Value::Null, RunSel::Shown),
+            Some("gone") => {
+                self.run_sel = RunSel::Shown;
+                if !self.status.is_null() {
+                    self.before_gone = mem::take(&mut self.status);
+                }
+                if let HistoryLoad::Loading { status, .. } = &mut self.history_load {
+                    *status = None;
+                }
+            }
+            Some("history") => self.on_history(frame),
+            Some("logs") => self.on_logs(frame),
+            Some("tests") => self.on_tests(frame),
             Some("ran") => self.on_ran(frame),
             Some("problems") => {
                 self.fetching = false;
@@ -497,59 +501,16 @@ impl App {
                 self.physical =
                     frame.at("data").at("physical").as_array().cloned().unwrap_or_default();
             }
-            Some("log")
-                if self
-                    .proc_id
-                    .as_deref()
-                    .is_some_and(|id| text(frame.at("data").at("process")) == id) =>
-            {
-                if let Ok(record) = serde_json::from_value::<Record>(frame.at("data").clone()) {
-                    // `scroll` and `cursor` count rows from the bottom, so while scrolled up, or
-                    // with the cursor off the last line, they grow by the rows this record adds to
-                    // `rows()` (0 when filtered out, one fewer when it takes over the metadata row
-                    // of the record above) to keep the visible lines and the cursor's line still.
-                    let width = self.logs_width();
-                    let still = self.scroll > 0 || self.focus == Focus::Logs && self.cursor > 0;
-                    let rows_before = still.then(|| self.rows(width).len());
-                    self.view.push(Some(record));
-                    if let Some(before) = rows_before {
-                        let added = self.rows(width).len().saturating_sub(before);
-                        self.scroll = self.scroll.saturating_add(added);
-                        self.cursor = self.cursor.saturating_add(added);
-                    }
-                    let excess = self.view.len().saturating_sub(VIEW_CAP);
-                    if excess > 0 {
-                        drop(self.view.drain(..excess));
-                        self.expanded.fold_rows();
-                        if let Some((_, covered)) = &mut self.rows_built {
-                            let gone = self.rows_cache.partition_point(|(_, i)| *i < excess);
-                            drop(self.rows_cache.drain(..gone));
-                            for (_, i) in &mut self.rows_cache {
-                                *i = i.saturating_sub(excess);
-                            }
-                            *covered = covered.saturating_sub(excess);
-                        }
-                    }
-                }
+            Some("log") if self.log_id() == Some(text(frame.at("data").at("process"))) => {
+                self.on_log(frame.at("data"));
             }
             _ => {}
         }
     }
 
-    fn load_history(&mut self) {
-        self.history_load = match request_with("history", json!({}), false, false) {
-            Ok(reply) => {
-                self.history = reply.at("runs").as_array().cloned().unwrap_or_default();
-                HistoryLoad::Done
-            }
-            Err(err) if err.is::<Coded>() => HistoryLoad::Done,
-            Err(_) => HistoryLoad::Due,
-        };
-    }
-
-    /// `on_event` for a `status` frame: the new status, and the history when a process left it.
+    /// `on_event` for a `status` frame. One that a run left waits for the history with that run:
+    /// else the run would be in neither for a moment, and be unpicked.
     fn on_status(&mut self, frame: &Value) {
-        let before = self.selected().cloned();
         let ids = |status: &Value| {
             status["processes"]
                 .as_array()
@@ -560,12 +521,44 @@ impl App {
         };
         // A stop or a rerun drops processes from `status`, ended ones too; the daemon has recorded
         // them by then.
-        let dropped =
-            frame["dropped"] == true || !ids(&self.status).is_subset(&ids(&frame["data"]));
-        self.status = frame["data"].clone();
-        if dropped || self.history_load == HistoryLoad::Due {
+        let known =
+            if let HistoryLoad::Loading { status: Some((_, waiting)), .. } = &self.history_load {
+                ids(waiting.at("data"))
+            } else if self.status.is_null() {
+                // The run on show before a reconnect may have ended meanwhile.
+                let shown =
+                    self.log_id().filter(|id| !self.history.iter().any(|run| run["id"] == **id));
+                shown.map(String::from).into_iter().collect()
+            } else {
+                ids(&self.status)
+            };
+        let dropped = frame["dropped"] == true || !known.is_subset(&ids(&frame["data"]));
+        if dropped || matches!(&self.history_load, HistoryLoad::Failed(failure) if failure.again) {
             self.load_history();
         }
+        if let HistoryLoad::Loading { status, .. } = &mut self.history_load
+            && (dropped || status.is_some())
+        {
+            let mut newest = frame.clone();
+            let mut since = Instant::now();
+            if let Some((waits, waiting)) = status {
+                since = *waits;
+                if waiting["lagged"] == true {
+                    *newest.at_mut("lagged") = true.into();
+                }
+            }
+            *status = Some((since, newest));
+            return;
+        }
+        self.apply_status(frame);
+    }
+
+    pub(super) fn apply_status(&mut self, frame: &Value) {
+        let before = self.selected().cloned();
+        // Until a reconnect's first status, and where `subscribe` skipped log events to catch up,
+        // records may be missing: reload the tail, keeping the place unless following.
+        let missed = frame["lagged"] == true || self.status.is_null();
+        self.status = frame["data"].clone();
         self.rebuild_items();
         self.refresh_tests();
         self.refresh_problems();
@@ -574,15 +567,8 @@ impl App {
         {
             self.input = None;
         }
-        // `subscribe` skipped log events to catch up: reload the tail, keeping the place unless
-        // following.
-        if frame["lagged"] == true {
-            let kept = (self.scroll, self.cursor);
-            self.proc_id = None;
-            self.sync();
-            if kept.0 > 0 {
-                (self.scroll, self.cursor) = kept;
-            }
+        if missed && self.shown().map(|proc| text(&proc["id"])) == self.log_id() {
+            self.reload_log();
         }
         self.sync();
     }
@@ -590,10 +576,11 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use super::super::VIEW_CAP;
+    use super::super::testkit::loaded_log;
     use super::*;
     use ratatui_core::text::Line;
     use ratatui_crossterm::crossterm::event::KeyCode;
-    use std::mem;
     use std::sync::mpsc;
 
     #[test]
@@ -605,7 +592,7 @@ mod tests {
     #[test]
     fn a_record_past_the_cap_shifts_the_cached_log_rows() {
         let mut app = App::new(mpsc::channel().0, "/w".into());
-        app.proc_id = Some("p".into());
+        app.log = Some(loaded_log("p"));
         let log = |n: usize| {
             json!({"event": "log", "data": {
                 "process": "p", "ts": 0_i32, "source": "stdout", "level": "info",
@@ -629,7 +616,7 @@ mod tests {
     #[test]
     fn a_record_joining_a_metadata_run_keeps_the_scrolled_view_still() {
         let mut app = App::new(mpsc::channel().0, "/w".into());
-        app.proc_id = Some("p".into());
+        app.log = Some(loaded_log("p"));
         let log = |n: usize| {
             json!({"event": "log", "data": {
                 "process": "p", "ts": 0_i32, "source": "stdout", "level": "info",

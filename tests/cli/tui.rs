@@ -10,6 +10,7 @@ use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::net::Shutdown;
 use std::num::NonZero;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -78,6 +79,74 @@ impl Pane {
             .unwrap();
         self.press(&format!("\u{1b}[<0;{};{row}M", column.checked_add(1).unwrap()));
     }
+}
+
+/// Stands between the pane and its daemon, and holds each request for one method back.
+struct HeldBack {
+    sock: PathBuf,
+    behind: PathBuf,
+    requests: Arc<Mutex<Vec<(String, UnixStream)>>>,
+}
+
+impl HeldBack {
+    fn new(daemon: &Daemon, method: &'static str) -> Self {
+        let (sock, behind) = (daemon.0.join("collie.sock"), daemon.0.join("behind.sock"));
+        fs::rename(&sock, &behind).unwrap();
+        let listener = UnixListener::bind(&sock).unwrap();
+        let requests = Arc::new(Mutex::new(vec![]));
+        let (held, real) = (Arc::clone(&requests), behind.clone());
+        drop(thread::spawn(move || {
+            while let Ok((client, _)) = listener.accept() {
+                let mut line = String::new();
+                _ = BufReader::new(&client).read_line(&mut line).unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                if request["method"] == method {
+                    held.lock().unwrap().push((line, client));
+                } else if !pass_on(&line, client, &real) {
+                    return;
+                }
+            }
+        }));
+        Self { sock, behind, requests }
+    }
+
+    fn count(&self) -> usize {
+        self.requests.lock().unwrap().len()
+    }
+
+    /// Lets the daemon answer what was held back and take new requests itself.
+    fn release(self) {
+        fs::rename(&self.behind, &self.sock).unwrap();
+        for (line, client) in self.requests.lock().unwrap().drain(..) {
+            assert!(pass_on(&line, client, &self.sock), "the daemon listens");
+        }
+    }
+}
+
+fn pass_on(line: &str, client: UnixStream, daemon: &Path) -> bool {
+    let Ok(server) = UnixStream::connect(daemon) else {
+        return false;
+    };
+    write!(&server, "{line}").unwrap();
+    drop(thread::spawn(move || io::copy(&mut &server, &mut &client)));
+    true
+}
+
+/// A pane with `lint` ended in the open recent runs, and `dev` running and on show.
+fn pane_with_lint_and_dev(daemon: &Daemon) -> Pane {
+    let pane = Pane::open(daemon);
+    pane.shows("\u{25be} not running");
+    pane.press("1lint\r");
+    pane.shows("\u{2606} lint \u{25be} not running");
+    pane.press("r");
+    pane.shows("\u{25b8} recent  lint \u{2713} ");
+    pane.press("1dev\r");
+    pane.shows("\u{2606} dev \u{25be} not running");
+    pane.press("r");
+    pane.shows("listening on ");
+    pane.press("3");
+    pane.shows("\u{25be} recent");
+    pane
 }
 
 /// `api`, which `t:p2` holds, is asked for in the pane, and `leave` picks another run before the
@@ -260,28 +329,20 @@ fn a_daemon_stopped_while_the_pane_is_open_stays_stopped() {
 #[test]
 fn keys_work_while_the_daemon_hangs_and_the_pane_recovers_after() {
     let daemon = Daemon::new("pane-hung");
-    let pane = Pane::open(&daemon);
-    pane.shows("\u{25be} not running");
-    pane.press("1lint\r");
-    pane.shows("\u{2606} lint \u{25be} not running");
-    pane.press("r");
-    pane.shows("\u{25b8} recent  lint \u{2713} ");
-    pane.press("1dev\r");
-    pane.shows("\u{2606} dev \u{25be} not running");
-    pane.press("r");
-    pane.shows("listening on ");
+    let pane = pane_with_lint_and_dev(&daemon);
     let frozen = Frozen::new(&daemon);
     pane.press("P?");
     pane.shows("? or esc closes");
-    pane.press("?");
+    pane.press("?j");
+    pane.shows("loading\u{2026}");
     pane.shows_within("daemon gone", Duration::from_secs(60));
     drop(frozen);
     until("the pane reconnects", || {
         !pane.terminal.lock().unwrap().screen().contents().contains("daemon gone")
     });
-    pane.shows("\u{25b8} recent  lint \u{2713} ");
-    pane.press("1lint\r");
+    pane.shows("lint ok");
     pane.shows("\u{2606} lint \u{25be}");
+    pane.shows("\u{25be} recent");
     pane.press("1dev\r");
     pane.shows("listening on ");
     drop(pane);
@@ -289,65 +350,68 @@ fn keys_work_while_the_daemon_hangs_and_the_pane_recovers_after() {
 }
 
 #[test]
-fn one_event_waits_once_and_what_it_skipped_is_asked_again() {
-    let daemon = Daemon::new("pane-history");
-    let pane = Pane::open(&daemon);
-    pane.shows("\u{25be} not running");
-    pane.press("1lint\r");
-    pane.shows("\u{2606} lint \u{25be} not running");
-    pane.press("r");
-    pane.shows("\u{25b8} recent  lint \u{2713} ");
-    pane.press("1dev\r");
-    pane.shows("\u{2606} dev \u{25be} not running");
-    pane.press("r");
-    pane.shows("listening on ");
-    pane.press("3");
-    pane.shows("\u{25be} recent");
+fn moving_through_runs_goes_on_while_a_log_loads() {
+    let daemon = Daemon::new("pane-silent-logs");
+    let pane = pane_with_lint_and_dev(&daemon);
+    let held = HeldBack::new(&daemon, "logs");
     pane.press("j");
     pane.shows("\u{2606} lint \u{25be}");
-    let (sock, behind) = (daemon.0.join("collie.sock"), daemon.0.join("behind.sock"));
-    fs::rename(&sock, &behind).unwrap();
-    let listener = UnixListener::bind(&sock).unwrap();
-    let asked = Arc::new(Mutex::new(vec![]));
-    let (seen, real) = (Arc::clone(&asked), behind.clone());
-    drop(thread::spawn(move || {
-        let mut silent = None;
-        while let Ok((client, _)) = listener.accept() {
-            let mut line = String::new();
-            _ = BufReader::new(&client).read_line(&mut line).unwrap();
-            let request: Value = serde_json::from_str(&line).unwrap();
-            let method = request["method"].as_str().unwrap().to_owned();
-            if matches!(method.as_str(), "history" | "logs") {
-                seen.lock().unwrap().push(method.clone());
-            }
-            if method == "history" && silent.is_none() {
-                silent = Some(client);
-                continue;
-            }
-            let Ok(server) = UnixStream::connect(&real) else {
-                return;
-            };
-            write!(&server, "{line}").unwrap();
-            drop(thread::spawn(move || io::copy(&mut &server, &mut &client)));
-        }
-    }));
+    pane.shows("loading\u{2026}");
+    pane.press("?");
+    pane.shows("? or esc closes");
+    pane.press("?");
+    pane.press(&"kj".repeat(20));
+    pane.press("k");
+    pane.shows("\u{2606} dev \u{25be}");
+    pane.shows("loading\u{2026}");
+    assert_eq!(held.count(), 1, "one log request is out, however many runs were passed");
+    held.release();
+    pane.shows("listening on ");
+    let shown = pane.terminal.lock().unwrap().screen().contents();
+    assert!(!shown.contains("lint ok"), "the late log of lint is not shown: {shown}");
+    drop(daemon);
+}
+
+#[test]
+fn quitting_waits_for_no_log() {
+    let daemon = Daemon::new("pane-quit-loading");
+    let mut pane = pane_with_lint_and_dev(&daemon);
+    let held = HeldBack::new(&daemon, "logs");
+    pane.press("j");
+    pane.shows("loading\u{2026}");
+    pane.press("q");
+    until("the pane quit", || pane.child.try_wait().unwrap().is_some());
+    assert_eq!(held.count(), 1, "its log was still on its way");
+    held.release();
+    drop(daemon);
+}
+
+#[test]
+fn a_stopped_run_stays_on_show_while_the_history_loads() {
+    let daemon = Daemon::new("pane-history");
+    let pane = pane_with_lint_and_dev(&daemon);
+    pane.press("j");
+    pane.shows("\u{2606} lint \u{25be}");
+    pane.shows("lint ok");
+    let held = HeldBack::new(&daemon, "history");
     let (stopped, reply) = daemon.collie_in(&daemon.0.join("work/shop"), &["stop", "lint"]);
     assert!(stopped, "{reply}");
-    until("the pane asks for the ended runs", || !asked.lock().unwrap().is_empty());
+    until("the pane asks for the ended runs", || held.count() > 0);
     let (ok, lease) = daemon.collie("t:p2", &["dibs", "acquire", "port"]);
     assert!(ok, "{lease}");
-    pane.shows("\u{2606} dev \u{25be} [running :");
-    pane.shows("listening on ");
-    pane.press("3");
-    pane.shows("\u{25b8} recent  lint \u{2713} ");
-    let order = asked.lock().unwrap().clone();
-    assert_eq!(
-        order[..2],
-        ["history", "history"],
-        "the log waits for the next event: {order:?}"
-    );
-    assert!(order.contains(&"logs".to_owned()), "and is asked for then: {order:?}");
-    fs::rename(&behind, &sock).unwrap();
+    pane.press("?");
+    pane.shows("? or esc closes");
+    pane.press("?");
+    let still_shown = || {
+        pane.shows("lint ok");
+        let shown = pane.terminal.lock().unwrap().screen().contents();
+        assert!(shown.contains("\u{2606} lint \u{25be}"), "lint stays picked: {shown}");
+    };
+    still_shown();
+    assert_eq!(held.count(), 1, "a further status asks for no second history");
+    held.release();
+    pane.shows(&format!("port {}", lease["port"]));
+    still_shown();
     drop(daemon);
 }
 
@@ -406,7 +470,7 @@ fn a_daemon_that_ends_before_it_lists_the_targets_leaves_them_on_show() {
 }
 
 #[test]
-fn opening_a_failure_says_so_when_the_daemon_does_not_answer() {
+fn opening_a_failure_goes_to_the_logs_at_once_and_shows_it_when_the_daemon_answers() {
     let daemon = Daemon::new("pane-failure");
     let pane = Pane::open(&daemon);
     pane.shows("\u{25be} not running");
@@ -416,11 +480,9 @@ fn opening_a_failure_says_so_when_the_daemon_does_not_answer() {
     pane.shows("all tests");
     let frozen = Frozen::new(&daemon);
     pane.press("2\r");
-    pane.shows_within(
-        "no answer from the daemon yet; it may still do this",
-        Duration::from_secs(10),
-    );
+    pane.shows("loading\u{2026}");
     drop(frozen);
+    pane.shows("sum.test.js");
     drop(pane);
     drop(daemon);
 }
@@ -683,14 +745,14 @@ fn tests_end_while_refused(daemon: &Daemon, param: &'static str) -> Pane {
 fn a_run_whose_results_an_update_refused_shows_them_after_it() {
     let daemon = Daemon::new("pane-refused-run");
     let pane = tests_end_while_refused(&daemon, "process");
-    pane.shows("from another run:");
+    pane.shows("from another run \u{b7} results not loaded: ");
     fs::rename(daemon.0.join("behind.sock"), daemon.0.join("collie.sock")).unwrap();
     let (ok, moved) = update(&daemon, &build(&daemon, "second", 60));
     assert!(ok, "{moved}");
     until("the run's own results show", || {
         let shown = pane.terminal.lock().unwrap().screen().contents();
         shown.contains("all tests")
-            && !shown.contains("from another run:")
+            && !shown.contains("from another run")
             && !shown.contains("daemon gone")
     });
     drop(daemon);
@@ -703,7 +765,7 @@ fn a_target_whose_results_a_failed_update_refused_shows_them_after_it() {
     pane.shows("all tests");
     let (ok, stopped) = daemon.collie_in(&daemon.0.join("work/shop"), &["stop", "test"]);
     assert!(ok, "{stopped}");
-    pane.shows("r to run all");
+    pane.shows("results not loaded: ");
     fs::rename(daemon.0.join("behind.sock"), daemon.0.join("collie.sock")).unwrap();
     let fails_later = "if [ -e checked ]; then exit 1; fi; touch checked";
     let frames = ask(&daemon, &fake(&daemon, "second", fails_later));
