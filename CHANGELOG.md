@@ -11,9 +11,10 @@ together: move the daemon to the new build after an upgrade, with `collie daemon
   then start on the new build, and an open `wait`, `run/exec --wait`, `logs --follow`, `events` or
   queued dib carries on by itself, and so does a command sent just as the update goes ahead. An open
   `collie tui` also shows the results of tests that ended just as the update went ahead. A command
-  that has stopped reading a long answer doesn't hold the update up. See
-  [Updating](docs/usage.md#updating). A 0.2.0 or older daemon doesn't know the command: run
-  `collie daemon stop` once, which stops every process it runs.
+  that has stopped reading a long answer doesn't hold the update up, and neither does a program that
+  keeps its connection to the daemon open after its answer. A held run whose command you stopped
+  meanwhile never starts. See [Updating](docs/usage.md#updating). A 0.2.0 or older daemon doesn't
+  know the command: run `collie daemon stop` once, which stops every process it runs.
 - Every build, server, task and command collie runs has its run's id in `COLLIE_RUN`, and a
   `[prepare]` that runs before there is a run has an id of its own. A `collie` command run from a
   job passes it on, so an update that waits for the job doesn't hold what the job starts. An update

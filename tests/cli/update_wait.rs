@@ -7,6 +7,7 @@ use std::env;
 use std::fs;
 use std::fs::File;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::Shutdown;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
@@ -187,6 +188,30 @@ fn an_update_goes_on_without_clients_that_read_nothing_of_their_answer() {
 }
 
 #[test]
+fn an_update_goes_on_though_a_client_keeps_its_connection_open_after_its_answer() {
+    let daemon = Daemon::new("update-idle");
+    assert!(daemon.collie("t:p1", &["daemon"]).0, "a daemon starts");
+    let mut client = UnixStream::connect(daemon.0.join("collie.sock")).unwrap();
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
+    writeln!(client, "{}", json!({"id": 1_i32, "method": "status", "params": {}})).unwrap();
+    let mut answers = BufReader::new(client);
+    assert_eq!(next_answer(&mut answers)["id"], 1_i32, "it has its answer");
+    let binary = build(&daemon, "second", 60);
+    let (done, updated) = mpsc::channel();
+    let (ok, moved) = thread::scope(|scope| {
+        drop(scope.spawn(|| done.send(update(&daemon, &binary))));
+        let over = updated.recv_timeout(PATIENCE);
+        if over.is_err() {
+            drop(answers);
+        }
+        over.expect("the update doesn't wait until the client closes its connection")
+    });
+    assert!(ok, "{moved}");
+    assert_eq!(moved["updated"], true, "{moved}");
+    drop(daemon);
+}
+
+#[test]
 fn an_update_waits_for_a_client_that_reads_its_answer_slowly() {
     let daemon = Daemon::new("update-slow");
     let id = flooded(&daemon);
@@ -352,6 +377,33 @@ fn a_cancelled_update_starts_the_runs_it_held_once() {
     let said = fs::read_to_string(daemon.0.join("said")).unwrap();
     let told = format!("waiting for {id} (t:p1); new runs are held, Ctrl-C cancels");
     assert!(said.lines().any(|told_line| told_line == told), "{said}");
+    drop(daemon);
+}
+
+#[test]
+fn a_cancelled_update_starts_no_run_whose_client_left() {
+    let daemon = Daemon::new("update-left");
+    let repo = app(&daemon, &[]);
+    drop(start(&daemon, &repo, &["exec", "--name", "hold", "--", "sleep", "600"]));
+    let mut updating = waiting_update(&daemon, &build(&daemon, "second", 60), &[]);
+    let mut kept_out = held(&daemon, "exec", &sleeps("kept", &repo));
+    let mut listening = held(&daemon, "exec", &sleeps("listening", &repo));
+    listening.get_ref().shutdown(Shutdown::Write).unwrap();
+    let told = next_answer(&mut listening);
+    assert_eq!(told["error"]["code"], "timeout", "it closed only its sending side: {told}");
+    for turn in 0_i32..150_i32 {
+        let mut client = held(&daemon, "exec", &sleeps(&format!("left-{turn}"), &repo));
+        if turn % 2_i32 == 0_i32 {
+            writeln!(client.get_mut(), "{}", json!({"id": 2_i32, "method": "status"})).unwrap();
+        }
+    }
+
+    kill("-INT", &updating.id().to_string());
+    assert!(!updating.wait().unwrap().success());
+    let started = next_answer(&mut kept_out);
+    assert!(started["result"]["id"].is_string(), "the held run starts: {started}");
+    drop(start(&daemon, &repo, &["exec", "--name", "later", "--", "sleep", "600"]));
+    assert_eq!(targets(&daemon), ["hold", "kept", "later"], "none whose client left");
     drop(daemon);
 }
 

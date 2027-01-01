@@ -17,6 +17,7 @@ use super::{
 };
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
+use std::future::poll_fn;
 use std::io;
 use std::io::Write as _;
 use std::os::fd::{AsFd as _, AsRawFd as _};
@@ -24,6 +25,7 @@ use std::os::unix::net::UnixStream as StdStream;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Interest, Lines};
 use tokio::net::UnixStream;
@@ -243,11 +245,17 @@ pub(super) fn answer(daemon: &Daemon, id: &Value, res: Result<Value>) -> Value {
 }
 
 /// Ends once the client closed its side, also behind another request it sent, which waits its turn.
+/// Every poll looks anew, so what a `select!` polls after it never goes on without the client.
 async fn left(lines: &mut Lines<BufReader<OwnedReadHalf>>) {
     let socket = lines.get_ref().get_ref();
     while socket.ready(Interest::READABLE).await.is_ok_and(|now| !now.is_read_closed()) {
-        // The other request, unread, keeps it ready.
-        time::sleep(Duration::from_secs(1)).await;
+        // It stays ready with a request unread, and at times after all was read (tokio 1.54.1).
+        let mut again = pin!(time::sleep(Duration::from_secs(1)));
+        poll_fn(|cx| match pin!(socket.ready(Interest::READABLE)).poll(cx) {
+            Poll::Ready(Ok(now)) if !now.is_read_closed() => again.as_mut().poll(cx),
+            Poll::Ready(_) | Poll::Pending => Poll::Ready(()),
+        })
+        .await;
     }
 }
 
@@ -322,6 +330,7 @@ pub(super) async fn conn(daemon: Shared, stream: UnixStream, end: mpsc::Sender<O
         if sent.is_err() {
             return;
         }
+        drop(answered);
         next = lines.next_line().await.ok().flatten();
     }
 }
