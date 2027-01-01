@@ -141,7 +141,7 @@ pub(super) async fn hand_over(daemon: &Shared, mut update: Update, listener: Raw
                 && st.swap.runs.values().all(|run| run.frozen.is_some());
             let answered =
                 st.swap.requests.is_empty() || answering.elapsed() > Duration::from_secs(2);
-            if answered && st.swap.draining == 0 && frozen {
+            if answered && st.swap.draining == 0 && st.swap.unread == 0 && frozen {
                 break;
             }
         }

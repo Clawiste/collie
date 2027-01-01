@@ -66,6 +66,7 @@ pub(super) struct Swap {
     pub(super) runs: HashMap<String, Run>,
     forgotten: BTreeMap<String, Instant>,
     pub(super) draining: usize,
+    pub(super) unread: usize,
     pub(super) drained: Vec<RawFd>,
     /// Those that ran or held something when an update closed the daemon.
     pub(super) panes: Vec<Pane>,

@@ -9,10 +9,11 @@ together: move the daemon to the new build after an upgrade, with `collie daemon
   apps, with their pid, port, dibs and logs. It waits for builds, tests and other short work, and
   holds new runs meanwhile; `Ctrl-C` cancels, and `collie status` shows what it waits for. Held runs
   then start on the new build, and an open `wait`, `run/exec --wait`, `logs --follow`, `events` or
-  queued dib carries on by itself. An open `collie tui` also shows the results of tests that ended
-  just as the update went ahead. A command that has stopped reading a long answer doesn't hold the
-  update up. See [Updating](docs/usage.md#updating). A 0.2.0 or older daemon doesn't know the
-  command: run `collie daemon stop` once, which stops every process it runs.
+  queued dib carries on by itself, and so does a command sent just as the update goes ahead. An open
+  `collie tui` also shows the results of tests that ended just as the update went ahead. A command
+  that has stopped reading a long answer doesn't hold the update up. See
+  [Updating](docs/usage.md#updating). A 0.2.0 or older daemon doesn't know the command: run
+  `collie daemon stop` once, which stops every process it runs.
 - Every build, server, task and command collie runs has its run's id in `COLLIE_RUN`, and a
   `[prepare]` that runs before there is a run has an id of its own. A `collie` command run from a
   job passes it on, so an update that waits for the job doesn't hold what the job starts. An update
@@ -52,6 +53,8 @@ together: move the daemon to the new build after an upgrade, with `collie daemon
   ignored that way. Now they aren't copied, and such folders there are left alone (not yet inside
   submodules or a separate clone in the checkout). Files an earlier version already copied stay
   there until you delete them.
+- When the answer of the other Mac's daemon is cut off, collie says so instead of printing a JSON
+  error.
 - A daemon first started from a git hook asked git about the hook's repo for every project. It could
   copy files ignored only through `.git/info/exclude` to the other Mac, and mix up the repos that
   pins and simulator choices belong to.
