@@ -1,3 +1,4 @@
+use super::testkit::{loaded_log, loaded_results};
 use super::{Act, App, ContainerTab, Focus, Item, RECENT_STEP, Recent, RunSel};
 use crate::daemon::At as _;
 use ratatui_core::backend::TestBackend;
@@ -50,8 +51,8 @@ fn crowded() -> App {
 
 /// `id`'s logs and results as loaded, so that showing it asks no daemon for them.
 fn loaded(app: &mut App, id: &str) {
-    app.proc_id = Some(id.into());
-    app.report_data = Some((id.into(), json!({}).into()));
+    app.log = Some(loaded_log(id));
+    app.report_data = Some((id.into(), loaded_results(json!({}))));
 }
 
 fn goes_to(app: &mut App, code: KeyCode, id: &str, why: &str) {
@@ -293,7 +294,7 @@ fn a_click_on_the_line_of_recent_opens_and_folds_it() {
 fn starting(shown: &str) -> App {
     let mut app = pane_showing(shown);
     let results = json!({"tests": [{"id": "a", "name": "a", "status": "failed"}]});
-    app.report_data = Some((shown.into(), results.into()));
+    app.report_data = Some((shown.into(), loaded_results(results)));
     let it = app.current().unwrap();
     app.starting.push((it, vec![]));
     app

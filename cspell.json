@@ -22,6 +22,7 @@
     "codegen",
     "crossterm",
     "debuginfo",
+    "deque",
     "devicectl",
     "driverkit",
     "elog",

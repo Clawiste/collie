@@ -1,5 +1,6 @@
 use super::recent_tests::{click, drawn, shows};
 use super::screens::{HEIGHT, check, empty, run, shop, shop_with, status, with, with_logs};
+use super::testkit::{loaded_log, loaded_results};
 use super::{Act, App, Focus, RECENT_STEP, Recent, RunSel};
 use crate::daemon::At as _;
 use ratatui_crossterm::crossterm::event::KeyCode;
@@ -76,8 +77,8 @@ fn a_waiting_run_of_another_worktree_says_its_folder_and_what_it_waits_for() {
             }
             let mut last = vec![String::new(); at[2]];
             last.push(rows[at[2]].clone());
-            app.report_data = Some(("other1".into(), json!({}).into()));
-            app.proc_id = Some("other1".into());
+            app.report_data = Some(("other1".into(), loaded_results(json!({}))));
+            app.log = Some(loaded_log("other1"));
             click(&mut app, &last, &name);
             assert_eq!(
                 app.run.as_deref(),
@@ -184,7 +185,7 @@ fn without_dib(app: &mut App, id: u64) {
 fn four_goes_through_every_dib_and_keeps_what_s_stops() {
     let mut app = shop("api1");
     app.sidebar = false;
-    let on_show = |pane: &App| (pane.run.clone(), pane.proc_id.clone(), pane.current());
+    let on_show = |pane: &App| (pane.run.clone(), pane.log_id().map(String::from), pane.current());
     let before = on_show(&app);
     for id in [11, 7, 8, 12, 9, 10, 11] {
         _ = app.key(KeyCode::Char('4'));
@@ -362,8 +363,8 @@ fn moving_and_esc_leave_the_dibs_out() {
     _ = app.key(KeyCode::Esc);
     assert_eq!(app.run_sel, RunSel::Shown, "esc goes back to the run on show");
     app.act(Act::Lease(8));
-    app.report_data = Some(("web1".into(), json!({}).into()));
-    app.proc_id = Some("web1".into());
+    app.report_data = Some(("web1".into(), loaded_results(json!({}))));
+    app.log = Some(loaded_log("web1"));
     _ = app.key(KeyCode::Down);
     assert_eq!(app.run.as_deref(), Some("web1"), "down from a dib: the next run");
     assert_eq!(app.run_sel, RunSel::Shown, "which is selected instead of the dib");

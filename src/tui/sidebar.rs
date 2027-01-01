@@ -414,23 +414,16 @@ pub(super) fn about(section: &str, proc: &Value, wide: bool) -> Vec<String> {
 /// `ROOMY`. The name is cut to fit.
 fn folded_line(run: &Value, label: &str, width: usize, now: u64) -> Line<'static> {
     let (last, dot) = if width < ROOMY { ("", " ") } else { ("last: ", SEP) };
-    let (how, age) = (result(run), ended_ago(run, now));
+    let (how, mut age) = (result(run), ended_ago(run, now));
+    if !age.is_empty() {
+        age.insert_str(0, dot);
+    }
     let lead = format!("\u{25b8} recent  {last}");
-    let taken = [
-        lead.chars().count(),
-        1,
-        how.width(),
-        dot.chars().count(),
-        age.len(),
-    ];
+    let taken = [lead.chars().count(), 1, how.width(), age.chars().count()];
     let room = width.saturating_sub(taken.iter().sum());
     let name = cut(label, room);
     let partial = only(run, room.saturating_sub(name.chars().count()));
-    Line::from(vec![
-        format!("{lead}{name}{partial} ").dim(),
-        how,
-        format!("{dot}{age}").dim(),
-    ])
+    Line::from(vec![format!("{lead}{name}{partial} ").dim(), how, age.dim()])
 }
 
 /// A finished run's row; `columns` are the widths of the results and the ages, which line up on
@@ -478,8 +471,10 @@ fn cut(label: &str, max: usize) -> String {
     elide(label, max).chars().take(max).collect()
 }
 
+/// Empty when the pane doesn't know when `run` ended.
 fn ended_ago(run: &Value, now: u64) -> String {
-    ago(now.saturating_sub(run["ended_at"].as_u64().unwrap_or(now)))
+    let ended = run["ended_at"].as_u64();
+    ended.map_or(String::new(), |at| ago(now.saturating_sub(at)))
 }
 
 /// `outcome` in words where there are any: `✗ 2 failed`, `✓ built`, `■ stopped`.
@@ -516,14 +511,17 @@ pub(super) fn last_run(last: &Value, builds: bool, now: u64) -> Span<'static> {
     }
     let failed = last.at("tests").at("failed").as_u64().unwrap_or_default();
     let state = text(&last["state"]);
-    let (what, since) = match last["ended_at"].as_u64() {
+    let (what, since) = match Some(&last["ended_at"]).filter(|at| !at.is_null()) {
         None => (state.to_owned().dim(), &last["since"]),
         Some(_) if failed > 0 => (format!("\u{2717} {failed} failed").red(), &last["ended_at"]),
         Some(_) if state == "exited" && builds => ("\u{2713} built".dim(), &last["ended_at"]),
         Some(_) if state == "exited" => ("\u{2713}".dim(), &last["ended_at"]),
         Some(_) => (outcome(last), &last["ended_at"]),
     };
-    let age = ago(now.saturating_sub(since.as_u64().unwrap_or(now)));
+    let Some(at) = since.as_u64() else {
+        return what;
+    };
+    let age = ago(now.saturating_sub(at));
     Span::styled(format!("{}{SEP}{age}", what.content), what.style)
 }
 
@@ -727,6 +725,12 @@ mod tests {
         );
         assert_eq!(shown(ended("exited", None), false), ("\u{2713} \u{b7} 4m".into(), false));
         assert_eq!(shown(ended("exited", None), true), ("\u{2713} built \u{b7} 4m".into(), false));
+    }
+
+    #[test]
+    fn a_last_run_whose_end_is_unknown_has_no_age() {
+        let run = json!({"state": "stopped", "since": 0_i32, "ended_at": "unknown"});
+        assert_eq!(last_run(&run, false, 600_000).content, "\u{25a0}");
     }
 
     #[test]
