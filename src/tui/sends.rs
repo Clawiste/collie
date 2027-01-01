@@ -292,8 +292,7 @@ impl App {
         let action = self.actions.remove(at);
         if let Some(err) = frame.at("error").as_str() {
             let why = if frame.at("code") == "unknown_method" && action.method == "pin.set" {
-                // The bottom line cuts it at its end, after its warning of an older daemon.
-                "restart it to pin: stops every process it runs (`collie daemon stop`)".into()
+                "restart the daemon to pin: stops every process (`collie daemon stop`)".into()
             } else {
                 format!("{}: {err}", action.doing)
             };

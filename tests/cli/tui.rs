@@ -1,4 +1,4 @@
-use crate::harness::{Daemon, until, work_repo};
+use crate::harness::{Daemon, PATIENCE, until, work_repo};
 use crate::hung::Frozen;
 use crate::update::{ask, build, fake, kill, update};
 use crate::update_wait::waiting_update;
@@ -66,17 +66,13 @@ impl Pane {
     }
 
     pub(crate) fn shows(&self, text: &str) {
-        self.shows_within(text, Duration::from_secs(20));
-    }
-
-    pub(crate) fn shows_within(&self, text: &str, limit: Duration) {
         let t0 = Instant::now();
         loop {
             let shown = self.terminal.lock().unwrap().screen().contents();
             if shown.contains(text) {
                 return;
             }
-            assert!(t0.elapsed() < limit, "no {text:?} in the pane:\n{shown}");
+            assert!(t0.elapsed() < PATIENCE, "no {text:?} in the pane:\n{shown}");
             thread::sleep(Duration::from_millis(50));
         }
     }
@@ -374,7 +370,7 @@ fn keys_work_while_the_daemon_hangs_and_the_pane_recovers_after() {
     pane.shows("? or esc closes");
     pane.press("?j");
     pane.shows("loading\u{2026}");
-    pane.shows_within("daemon gone", Duration::from_secs(60));
+    pane.shows("daemon gone");
     drop(frozen);
     until("the pane reconnects", || {
         !pane.terminal.lock().unwrap().screen().contents().contains("daemon gone")
@@ -602,7 +598,7 @@ fn recent_shows_a_run_as_it_ends_and_stays_open_in_the_next_pane() {
 #[test]
 fn the_pane_goes_on_while_its_run_waits_for_an_update() {
     let daemon = Daemon::new("pane-update");
-    let hold = ["exec", "--name", "hold", "--", "sleep", "60"];
+    let hold = ["exec", "--name", "hold", "--", "sleep", "600"];
     assert!(daemon.collie("t:p2", &hold).0, "it runs");
     let mut updating = waiting_update(&daemon, &build(&daemon, "second", 60), &[]);
     let pane = Pane::open(&daemon);

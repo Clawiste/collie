@@ -2,9 +2,6 @@ use crate::harness::{Daemon, until};
 use serde_json::Value;
 use std::fs;
 use std::process::{Child, Command, Stdio};
-use std::thread;
-use std::time::Duration;
-use std::time::Instant;
 
 #[test]
 fn builds_beyond_the_cap_queue_for_a_slot_in_arrival_order() {
@@ -72,7 +69,7 @@ fn a_busy_machine_holds_the_second_build_and_says_so() {
             .as_str()
             .is_some_and(|what| what.starts_with("CPU"))
     });
-    let (ok, first) = daemon.collie("t:p1", &["exec", "--name", "a", "--", "sleep", "60"]);
+    let (ok, first) = daemon.collie("t:p1", &["exec", "--name", "a", "--", "sleep", "600"]);
     assert!(ok, "{first}");
     until("the first build starts anyway", || {
         status()["builds"]["running"] == serde_json::json!([first["id"]])
@@ -99,7 +96,7 @@ fn a_ci_build_dib_holds_a_slot_goes_first_and_ends_with_its_pid() {
     let daemon = Daemon::new("build-dibs");
     fs::write(daemon.0.join("config.toml"), "[builds]\nmax = 1\n").unwrap();
     // Stand-ins for CI job workers; reaped once killed, as a zombie still shows in `ps`.
-    let job = || Command::new("sleep").arg("60").spawn().unwrap();
+    let job = || Command::new("sleep").arg("600").spawn().unwrap();
     let (mut job_a, mut job_b, mut job_c) = (job(), job(), job());
     let pid = |child: &Child| child.id().to_string();
     let status = || daemon.collie("t:p1", &["status"]).1;
@@ -145,12 +142,9 @@ fn a_ci_build_dib_holds_a_slot_goes_first_and_ends_with_its_pid() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let t0 = Instant::now();
-    while status()["builds"]["queued"].as_array().map_or(0, Vec::len) < 2
-        && t0.elapsed() < Duration::from_secs(10)
-    {
-        thread::sleep(Duration::from_millis(50));
-    }
+    until("B queues too", || {
+        status()["builds"]["queued"].as_array().map_or(0, Vec::len) >= 2
+    });
     let queued_snap = status();
     assert!(
         queued_snap["builds"]["queued"][0]

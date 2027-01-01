@@ -1,4 +1,4 @@
-use crate::harness::{Daemon, until};
+use crate::harness::{Daemon, PATIENCE, until};
 use crate::update::{build, kill, row};
 use crate::update_wait::{now_ms, waiting_update};
 use serde_json::{Value, json};
@@ -7,7 +7,6 @@ use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt as _;
 use std::process::Command;
-use std::time::Duration;
 
 /// A window's connection to the daemon's local port.
 struct Window(BufReader<TcpStream>);
@@ -18,7 +17,7 @@ impl Window {
         let address = address(daemon);
         let port = u16::try_from(address["port"].as_u64().unwrap()).unwrap();
         let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        stream.set_read_timeout(Some(PATIENCE)).unwrap();
         let mut full = json!({"protocol": address["protocol"], "token": address["token"]});
         for (key, value) in hello.as_object().unwrap() {
             full[key] = value.clone();
@@ -81,7 +80,7 @@ fn events_go_on_from_a_cursor_and_start_over_with_a_new_daemon() {
 
     let (ok, first) = daemon.collie("t:p1", &["events"]);
     assert!(ok && first["reset"] == true && first["protocol"] == 1_i32, "{first}");
-    let run = exec(&daemon, "say", "echo '\u{17e}lu\u{165}'; sleep 60");
+    let run = exec(&daemon, "say", "echo '\u{17e}lu\u{165}'; sleep 600");
     let mut cursor = first["cursor"].as_str().unwrap().to_owned();
     let (mut seen, mut lines) = (false, vec![]);
     until("the run and its line come", || {
@@ -170,7 +169,7 @@ fn a_window_sees_changes_and_logs_and_gets_its_requests_answered() {
     let daemon = listening("events-window");
     let mut window = Window::open(&daemon, &json!({}));
     assert_eq!(window.next().unwrap()["reset"], true);
-    let run = exec(&daemon, "count", "seq 5000; sleep 60");
+    let run = exec(&daemon, "count", "seq 5000; sleep 600");
     drop(window.wait(|message| message["processes"][0]["id"] == *run));
 
     window.say(&json!({"id": 1_i32, "method": "follow", "params": {"logs": [run]}}));
@@ -219,10 +218,10 @@ fn a_window_sees_changes_and_logs_and_gets_its_requests_answered() {
 #[test]
 fn a_run_asked_for_over_the_port_waits_for_an_update_too() {
     let daemon = listening("events-update");
-    drop(exec(&daemon, "hold", "sleep 60"));
+    drop(exec(&daemon, "hold", "sleep 600"));
     let mut updating = waiting_update(&daemon, &build(&daemon, "second", 60), &[]);
     let mut window = Window::open(&daemon, &json!({}));
-    let late = json!({"name": "late", "args": ["sleep", "60"], "holder": "t:p1", "cwd": "/"});
+    let late = json!({"name": "late", "args": ["sleep", "600"], "holder": "t:p1", "cwd": "/"});
     window.say(&json!({"id": 1_i32, "method": "exec", "params": late}));
     window.say(&json!({"id": 2_i32, "method": "status", "params": {}}));
     let first = window.wait(|message| message["id"].is_i64());

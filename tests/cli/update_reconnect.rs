@@ -1,4 +1,4 @@
-use crate::harness::{Daemon, until};
+use crate::harness::{Daemon, PATIENCE, until};
 use crate::update::{COUNT, app, ask, build, built, fake, frame_of, pid_of, start};
 use crate::update_wait::waiting_update;
 use serde_json::{Value, json};
@@ -193,7 +193,7 @@ fn a_held_exec_runs_once_after_the_update() {
     let daemon = Daemon::new("reconnect-held");
     fs::write(daemon.0.join("config.toml"), "[builds]\nmachine_cpu = 100\n").unwrap();
     let repo = app(&daemon, &[]);
-    drop(start(&daemon, &repo, &["exec", "--name", "hold", "--", "sleep", "60"]));
+    drop(start(&daemon, &repo, &["exec", "--name", "hold", "--", "sleep", "600"]));
     let updating = waiting_update(&daemon, &build(&daemon, "second", 60), &["--json"]);
     let script = "echo ran >> ran";
     let args = ["exec", "--name", "late", "--wait", "--", "sh", "-c", script];
@@ -216,7 +216,7 @@ fn a_held_exec_runs_once_after_the_update() {
 #[test]
 fn the_time_limit_of_a_wait_counts_through_an_update() {
     let daemon = Daemon::new("reconnect-limit");
-    let repo = app(&daemon, &[("quiet", "sleep 60")]);
+    let repo = app(&daemon, &[("quiet", "sleep 600")]);
     drop(start(&daemon, &repo, &["run", "quiet"]));
     drop(pid_of(&daemon, "quiet"));
     let asked = relay(&daemon);
@@ -273,7 +273,7 @@ fn events_start_over_after_an_update() {
     assert!(ok, "{first}");
     let cursor = first["cursor"].as_str().unwrap();
     let asked = relay(&daemon);
-    let mut events = open(&daemon, &repo, &["events", "--since", cursor, "--timeout", "60s"]);
+    let mut events = open(&daemon, &repo, &["events", "--since", cursor, "--timeout", "600s"]);
     until("it has asked", || asked("events") == 1);
     assert!(events.try_wait().unwrap().is_none(), "nothing changed yet");
     drop(swap(&daemon, "exec \"$REAL\" \"$@\"", || {}));
@@ -286,10 +286,10 @@ fn events_start_over_after_an_update() {
 #[test]
 fn a_new_build_that_dies_ends_every_waiting_command_and_no_daemon_starts() {
     let daemon = Daemon::new("reconnect-dies");
-    let repo = app(&daemon, &[("quiet", "sleep 120")]);
+    let repo = app(&daemon, &[("quiet", "sleep 600")]);
     drop(start(&daemon, &repo, &["run", "quiet"]));
     drop(pid_of(&daemon, "quiet"));
-    drop(start(&daemon, &repo, &["exec", "--name", "hold", "--", "sleep", "60"]));
+    drop(start(&daemon, &repo, &["exec", "--name", "hold", "--", "sleep", "600"]));
     let script = "case \"$*\" in *--resume*) exit 1;; esac
         exec \"$REAL\" \"$@\"";
     let binary = fake(&daemon, "new", script);
@@ -327,7 +327,7 @@ fn a_new_build_that_dies_ends_every_waiting_command_and_no_daemon_starts() {
 #[test]
 fn a_stopped_daemon_ends_a_wait_and_a_follow_and_stays_stopped() {
     let daemon = Daemon::new("reconnect-stop");
-    let repo = app(&daemon, &[("quiet", "sleep 120")]);
+    let repo = app(&daemon, &[("quiet", "sleep 600")]);
     drop(start(&daemon, &repo, &["run", "quiet"]));
     drop(pid_of(&daemon, "quiet"));
     let asked = relay(&daemon);
@@ -565,7 +565,7 @@ fn a_silent_connection_is_told_to_send_again_by_an_update_but_not_by_a_stop() {
     assert!(daemon.collie("t:p1", &["status"]).0, "it runs");
     let silent = || {
         let stream = UnixStream::connect(daemon.0.join("collie.sock")).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        stream.set_read_timeout(Some(PATIENCE)).unwrap();
         stream
     };
     let told = |stream: UnixStream| {

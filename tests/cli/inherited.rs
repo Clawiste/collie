@@ -1,4 +1,4 @@
-use crate::harness::{Daemon, until, work_repo};
+use crate::harness::{Daemon, PATIENCE, until, work_repo};
 use crate::update::{alive, daemon_pid, kill, pid_of};
 use std::env;
 use std::fs;
@@ -10,7 +10,6 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
 
 /// Starts `daemon` with `extra` open as a descriptor that children inherit, as one of its own is
 /// for a moment while macOS opens it. It looks for tools in its own `bin` first.
@@ -57,7 +56,7 @@ fn a_connection_of_a_killed_daemon_ends_though_its_runs_go_on() {
     let (mut near, far) = io::pipe().unwrap();
     start_with(&daemon, far.into());
     let (ok, run) =
-        daemon.collie("t:p1", &["exec", "--local", "--name", "on", "--", "sleep", "60"]);
+        daemon.collie("t:p1", &["exec", "--local", "--name", "on", "--", "sleep", "600"]);
     assert!(ok, "{run}");
     let pid = pid_of(&daemon, "on");
     let (ended, end) = mpsc::channel();
@@ -66,7 +65,7 @@ fn a_connection_of_a_killed_daemon_ends_though_its_runs_go_on() {
         ended.send(()).unwrap();
     });
     kill("-KILL", &daemon_pid(&daemon));
-    let heard = end.recv_timeout(Duration::from_secs(20));
+    let heard = end.recv_timeout(PATIENCE);
     let runs = alive(&pid);
     kill("-KILL", &pid);
     reading.join().unwrap();

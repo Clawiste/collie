@@ -83,7 +83,7 @@ fn a_run_without_a_slot_here_runs_on_the_remote_and_reports_back() {
     let (laptop, mini) = pair("offload");
     let repo = work_repo(&laptop, "proj", None);
     let run = |args: &[&str]| laptop.collie_in(&repo, args);
-    let (ok, reply) = run(&["exec", "--name", "hold", "--", "sleep", "60"]);
+    let (ok, reply) = run(&["exec", "--name", "hold", "--", "sleep", "600"]);
     assert!(ok, "{reply}");
     // The remote's own state dir: the forwarded env drops this machine's.
     let (offloaded_ok, offloaded) = run(&[
@@ -127,7 +127,7 @@ fn a_run_without_a_slot_here_runs_on_the_remote_and_reports_back() {
     assert_eq!(history["runs"][0]["repo"], common.to_str().unwrap(), "A's repo, not B's copy");
 
     // Live: A shows B's slot taken; a stop here stops it there.
-    let (live_ok, live) = run(&["exec", "--name", "test-z", "--", "sleep", "60"]);
+    let (live_ok, live) = run(&["exec", "--name", "test-z", "--", "sleep", "600"]);
     assert!(live_ok && live["remote"]["id"].is_string(), "{live}");
     until("B runs test-z", || proc_of(&status(&mini), "test-z")["state"] == "running");
     until("A sees B's slot taken", || {
@@ -192,10 +192,10 @@ fn a_queued_process_moves_to_the_remote_once_it_frees_up() {
     let (laptop, mini) = pair("reroute");
     let repo = work_repo(&laptop, "proj", None);
     let run = |args: &[&str]| laptop.collie_in(&repo, args);
-    let (ok, reply) = mini.collie_in(&mini.0, &["exec", "--name", "busy", "--", "sleep", "60"]);
+    let (ok, reply) = mini.collie_in(&mini.0, &["exec", "--name", "busy", "--", "sleep", "600"]);
     assert!(ok, "{reply}");
     until("A sees B busy", || status(&laptop)["builds"]["remote"]["running"] == 1_i32);
-    assert!(run(&["exec", "--name", "hold", "--", "sleep", "60"]).0);
+    assert!(run(&["exec", "--name", "hold", "--", "sleep", "600"]).0);
     let (test_y_ok, test_y) = run(&[
         "exec",
         "--name",
@@ -584,13 +584,13 @@ fn an_update_waits_for_a_run_stopped_while_it_moves_to_the_remote() {
     let repo = work_repo(&laptop, "proj", None);
     let run = |args: &[&str]| laptop.collie_in(&repo, args);
     let newer = build(&laptop, "second", 60);
-    assert!(run(&["exec", "--local", "--name", "hold", "--", "sleep", "60"]).0);
-    assert!(mini.collie_in(&repo, &["exec", "--name", "busy", "--", "sleep", "60"]).0);
+    assert!(run(&["exec", "--local", "--name", "hold", "--", "sleep", "600"]).0);
+    assert!(mini.collie_in(&repo, &["exec", "--name", "busy", "--", "sleep", "600"]).0);
     let busy = pid_of(&mini, "busy");
     until("A sees B's slot taken", || {
         status(&laptop)["builds"]["remote"]["running"] == 1_i32
     });
-    let (ok, reply) = run(&["exec", "--name", "late", "--", "sleep", "60"]);
+    let (ok, reply) = run(&["exec", "--name", "late", "--", "sleep", "600"]);
     assert!(ok && reply["remote"].is_null(), "it waits here at first: {reply}");
     // B looks up the branch after it took the request, before it answers.
     stall(&mini, "git", "*\"branch --show-current\"");
@@ -613,7 +613,7 @@ fn a_remote_that_begins_to_hold_runs_during_the_sync_gets_none() {
     let (laptop, mini) = pair("hold-late");
     let repo = work_repo(&laptop, "proj", None);
     let newer = build(&mini, "second", 60);
-    let hold = ["exec", "--local", "--name", "hold", "--", "sleep", "60"];
+    let hold = ["exec", "--local", "--name", "hold", "--", "sleep", "600"];
     assert!(laptop.collie_in(&repo, &hold).0);
     stall(&laptop, "rsync", "*");
     let send = |name: &str, args: &[&str]| {
@@ -631,7 +631,7 @@ fn a_remote_that_begins_to_hold_runs_during_the_sync_gets_none() {
     };
     let mut free = send("free", &["exec", "--name", "free", "--", "true"]);
     let mut bound = send("bound", &["exec", "--remote", "--name", "bound", "--", "true"]);
-    assert!(mini.collie_in(&repo, &["exec", "--name", "busy", "--", "sleep", "60"]).0);
+    assert!(mini.collie_in(&repo, &["exec", "--name", "busy", "--", "sleep", "600"]).0);
     let updating = waiting_update(&mini, &newer, &[]);
     fs::remove_file(laptop.0.join("stall")).unwrap();
     until("both are answered while B still holds runs", || {
@@ -692,7 +692,7 @@ fn a_build_held_for_a_busy_machine_goes_to_the_remote() {
         builds["cap"] == 2_i32
             && builds["short_of"].as_str().is_some_and(|what| what.starts_with("CPU"))
     });
-    assert!(run(&["exec", "--name", "hold", "--", "sleep", "60"]).0);
+    assert!(run(&["exec", "--name", "hold", "--", "sleep", "600"]).0);
     until("hold runs here", || {
         status(&laptop)["builds"]["running"].as_array().map_or(0, Vec::len) == 1
     });
@@ -717,7 +717,7 @@ fn without_the_remote_runs_stay_here_and_say_why() {
             .as_str()
             .is_some_and(|err| err.starts_with("unreachable"))
     });
-    assert!(run(&["exec", "--name", "hold", "--", "sleep", "60"]).0);
+    assert!(run(&["exec", "--name", "hold", "--", "sleep", "600"]).0);
     let (ok, reply) = run(&["exec", "--name", "test-f", "--", "true"]);
     assert!(ok && reply["remote"].is_null(), "{reply}");
     until("test-f queues here", || {
@@ -745,7 +745,7 @@ fn a_run_the_remote_refuses_runs_here_with_the_reason() {
     let theirs = mini.0.join("mirror/proj");
     fs::create_dir_all(&theirs).unwrap();
     fs::write(theirs.join("notes.txt"), "mine").unwrap();
-    assert!(run(&["exec", "--name", "hold", "--", "sleep", "60"]).0);
+    assert!(run(&["exec", "--name", "hold", "--", "sleep", "600"]).0);
     let (ok, reply) = run(&["exec", "--name", "test-r", "--", "true"]);
     assert!(ok && reply["remote"].is_null(), "{reply}");
     let out = lines(&laptop, reply["id"].as_str().unwrap());
@@ -890,7 +890,7 @@ fn a_worktree_removed_here_is_deleted_on_the_remote_unless_something_runs_there(
         laptop.collie_in(&gone, &["wait", "--until", "exited", "--timeout", "20000", "test-a"]);
     assert!(waited_ok, "{waited}");
     let (test_b_ok, test_b) =
-        laptop.collie_in(&busy, &["exec", "--remote", "--name", "test-b", "--", "sleep", "60"]);
+        laptop.collie_in(&busy, &["exec", "--remote", "--name", "test-b", "--", "sleep", "600"]);
     assert!(test_b_ok && test_b["remote"]["id"].is_string(), "{test_b}");
     let ledger = || fs::read_to_string(laptop.0.join("remote.json")).unwrap_or_default();
     assert!(

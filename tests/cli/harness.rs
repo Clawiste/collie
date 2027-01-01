@@ -97,11 +97,14 @@ pub(crate) fn lines(daemon: &Daemon, target: &str) -> Vec<String> {
     recs.filter_map(|record| record["line"].as_str().map(String::from)).collect()
 }
 
-/// Polls `done` for up to 20 s: the remote is read every 5 s.
+/// How long a test waits for what should come: on a busy Mac, one `ps` of the daemon can take half
+/// a minute.
+pub(crate) const PATIENCE: Duration = Duration::from_mins(2);
+
 pub(crate) fn until(what: &str, mut done: impl FnMut() -> bool) {
     let t0 = Instant::now();
     while !done() {
-        assert!(t0.elapsed() < Duration::from_secs(20), "timed out waiting until {what}");
+        assert!(t0.elapsed() < PATIENCE, "timed out waiting until {what}");
         thread::sleep(Duration::from_millis(200));
     }
 }

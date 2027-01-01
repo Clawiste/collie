@@ -29,6 +29,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod act;
+#[cfg(test)]
+mod bottom_screens;
 mod draw;
 mod fmt;
 mod help;

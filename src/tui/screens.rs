@@ -1,7 +1,6 @@
 use super::sidebar::no_targets;
 use super::testkit::{action, loaded_log, loaded_results};
 use super::{Act, App, ContainerTab, Expanded, Focus, Input, Item, Meta, Prompt, Results, TestRow};
-use crate::STALE;
 use crate::daemon::{At as _, now_ms};
 use crate::eco::Level;
 use insta::assert_snapshot;
@@ -11,10 +10,8 @@ use ratatui_core::terminal::Terminal;
 use ratatui_crossterm::crossterm::event::KeyCode;
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::env;
 use std::mem;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::rc::Rc;
 use std::sync::{LazyLock, mpsc};
 use std::time::Duration;
@@ -948,38 +945,6 @@ fn a_daemon_that_is_gone() {
     let mut app = with_logs();
     app.on_event(&json!({"event": "gone"}));
     check("daemon_gone", &mut app, HEIGHT);
-}
-
-#[test]
-fn a_daemon_of_an_older_build() {
-    let in_its_own_process = "COLLIE_TEST_STALE_SCREEN";
-    if env::var_os(in_its_own_process).is_none() {
-        let output = Command::new(env::current_exe().unwrap())
-            .args(["--exact", "tui::screens::a_daemon_of_an_older_build"])
-            .env(in_its_own_process, "1")
-            .output()
-            .unwrap();
-        let said = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success() && said.contains("1 passed"), "{said}");
-        return;
-    }
-    *STALE.lock().unwrap() = Some((String::new(), 0));
-    let mut app = shop("api1");
-    check("daemon_older_build", &mut app, HEIGHT);
-    app.actions = vec![action(
-        0,
-        "pin.set",
-        json!({"target": "api"}),
-        Duration::ZERO,
-    )];
-    app.on_event(&json!({"event": "acted", "ask": 0_i32, "code": "unknown_method",
-        "error": "unknown method pin.set"}));
-    let whole = "restart it to pin: stops every process it runs (`collie daemon stop`)";
-    for (width, said) in [(60, "restart it to pin"), (120, whole)] {
-        let mut terminal = Terminal::new(TestBackend::new(width, HEIGHT)).unwrap();
-        _ = terminal.draw(|frame| app.draw(frame)).unwrap();
-        assert!(terminal.backend().to_string().contains(said), "{width} columns: {said}");
-    }
 }
 
 #[test]

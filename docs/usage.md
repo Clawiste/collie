@@ -80,7 +80,8 @@ waiting for APP-7, queued for iPhone (held by w1:p2); new runs start as normal, 
 
 - Held runs (`run`, `exec`, and dibs on a simulator or a database) start when the update is
   cancelled, and once on the new build if it goes ahead. The time limit of `run/exec --wait` counts
-  while a run is held; one whose limit runs out while the update waits never starts.
+  while a run is held; one whose limit runs out while the update waits never starts, and neither
+  does one whose command you stopped.
 - A command that waits when the update goes ahead carries on by itself: `wait`, `run/exec --wait`,
   `logs --follow`, `events` and a queued dib. The follow misses and repeats no line, a time limit
   goes on counting, and a queued dib may lose its place in the queue. When the new build dies or
@@ -102,7 +103,8 @@ waiting for APP-7, queued for iPhone (held by w1:p2); new runs start as normal, 
 - A command that is still reading its answer, such as a long `logs --all`, gets all of it first. One
   that reads nothing for 5 s, because it is suspended for example, no longer holds the update up. If
   its answer was too long to leave behind for it, it prints none of it and fails with "the daemon's
-  answer was cut off"; run it again.
+  answer was cut off"; run it again. A program that has its answer and only keeps its connection open
+  doesn't hold the update up either.
 - The new build is tried out first. When it fails, or can't be run, the update ends with
   `unavailable` and says why; everything runs on under the old build, and you can update again.
   macOS refuses to run a downloaded build that it has quarantined: approve it in macOS first.

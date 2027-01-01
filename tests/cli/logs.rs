@@ -1,4 +1,4 @@
-use crate::harness::{Daemon, lines, until};
+use crate::harness::{Daemon, PATIENCE, lines, until};
 use serde_json::Value;
 use std::fs;
 use std::io::{BufRead as _, BufReader};
@@ -6,8 +6,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
-use std::time::Instant;
 
 #[test]
 fn logs_all_reads_a_whole_run_and_a_cursor_from_an_old_run_warns() {
@@ -161,7 +159,7 @@ fn logs_search_the_run_and_read_a_stopped_targets_last_run() {
             "--",
             "sh",
             "-c",
-            "echo hi; sleep 30",
+            "echo hi; sleep 600",
         ],
     );
     assert!(nap_ok, "{nap}");
@@ -200,14 +198,11 @@ fn a_python_child_output_arrives_before_it_ends() {
             "--",
             "python3",
             "-c",
-            "import time; print('a'); time.sleep(20); print('b')",
+            "import time; print('a'); time.sleep(600); print('b')",
         ],
     );
     assert!(ok, "{started}");
-    let t0 = Instant::now();
-    while lines(&daemon, "py").is_empty() && t0.elapsed() < Duration::from_secs(15) {
-        thread::sleep(Duration::from_millis(100));
-    }
+    until("python's first line comes", || !lines(&daemon, "py").is_empty());
     let got = lines(&daemon, "py");
     drop(daemon);
     assert_eq!(got, ["a"], "'a' while python still sleeps");
@@ -233,7 +228,7 @@ fn follow_since_a_position_past_the_end_waits_for_the_log_to_reach_it() {
     let (tx, rx) = mpsc::channel();
     let out = follow.stdout.take().unwrap();
     drop(thread::spawn(move || tx.send(BufReader::new(out).lines().next())));
-    let shown = rx.recv_timeout(Duration::from_secs(20));
+    let shown = rx.recv_timeout(PATIENCE);
     drop(follow.kill());
     drop(follow.wait());
     drop(daemon);
@@ -263,7 +258,7 @@ fn follow_moves_on_to_the_restarted_process() {
         }
     }));
     let seen = |want: &str| loop {
-        match rx.recv_timeout(Duration::from_secs(15)) {
+        match rx.recv_timeout(PATIENCE) {
             Ok(line) if line.contains(want) => return true,
             Ok(line) => assert!(!line.contains("listening on"), "{want} was skipped: {line}"),
             Err(_) => return false,

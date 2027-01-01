@@ -11,9 +11,10 @@ together: move the daemon to the new build after an upgrade, with `collie daemon
   then start on the new build, and an open `wait`, `run/exec --wait`, `logs --follow`, `events` or
   queued dib carries on by itself, and so does a command sent just as the update goes ahead. An open
   `collie tui` also shows the results of tests that ended just as the update went ahead. A command
-  that has stopped reading a long answer doesn't hold the update up. See
-  [Updating](docs/usage.md#updating). A 0.2.0 or older daemon doesn't know the command: run
-  `collie daemon stop` once, which stops every process it runs.
+  that has stopped reading a long answer doesn't hold the update up, and neither does a program that
+  keeps its connection to the daemon open after its answer. A held run whose command you stopped
+  meanwhile never starts. See [Updating](docs/usage.md#updating). A 0.2.0 or older daemon doesn't
+  know the command: run `collie daemon stop` once, which stops every process it runs.
 - Every build, server, task and command collie runs has its run's id in `COLLIE_RUN`, and a
   `[prepare]` that runs before there is a run has an id of its own. A `collie` command run from a
   job passes it on, so an update that waits for the job doesn't hold what the job starts. An update
@@ -33,6 +34,8 @@ together: move the daemon to the new build after an upgrade, with `collie daemon
 - No key in `collie tui` starts a daemon any more, `r` included: after `collie daemon stop` it says
   that it wasn't sent. Open the pane again, or run any other `collie` command, such as
   `collie status`, to start a daemon; a pane that is still open then goes on with it.
+- In the bottom line of `collie tui`, what became of a key comes before "daemon gone" and "the
+  daemon is an older build", which pushed the reason off the edge of an 80-column pane.
 - `collie tui` loads logs, test results and recent runs in the background, so you can move, scroll
   and quit while a slow daemon answers. It says "loading…" when that takes a while, and why when it
   fails, with the older test results still on show; a log without a line in it says "no output".
