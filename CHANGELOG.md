@@ -141,6 +141,18 @@ together: move the daemon to the new build after an upgrade, with `collie daemon
   would not restart the live run, such as with a finished run on show. So did the `r` button and the
   bottom line for a live build-only run, though `r` starts a full run beside it. They now say
   "restart" only when `r` does that.
+- The number of a released dib isn't given to another one any more after `collie daemon stop`, so a
+  late `collie dibs release 3` or `renew 3` can't end or renew a dib that someone else got since.
+- `collie dibs release 3` and `renew 3` refuse a dib that someone else holds, with code `held`, and
+  name it and its holder. Add `--take` to do it anyway. Outside herdr and Claude Code, a dib you got
+  in another terminal counts as someone else's, and so can one that a script got with
+  `id=$(collie dibs acquire …)`: such a script can't release its own dib any more until it sets
+  `COLLIE_HOLDER`, as in `export COLLIE_HOLDER=my-script`. `collie tui` still releases and renews any
+  dib you select; one still open from an older build must be reopened to do so for a dib that someone
+  else holds. The Collie panel of the Herdr desktop app does it too, once it is updated: update it
+  before collie. An older panel shows "… is held by …; pass --take to release it anyway" for a dib
+  that an agent holds, and leaves the dib as it is. Until you update the panel, use the command with
+  `--take`.
 
 ## 0.2.0 — 2026-12-26
 

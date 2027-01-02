@@ -1,7 +1,7 @@
 use crate::harness::{Daemon, until};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::fs;
-use std::process::{Child, Command, Stdio};
+use std::process::{self, Child, Command, Stdio};
 
 #[test]
 fn builds_beyond_the_cap_queue_for_a_slot_in_arrival_order() {
@@ -191,6 +191,77 @@ fn a_ci_build_dib_holds_a_slot_goes_first_and_ends_with_its_pid() {
         drop(child.kill());
         drop(child.wait());
     }
+}
+
+#[test]
+fn a_late_release_or_renew_after_a_stop_reaches_no_dib_of_someone_else() {
+    let daemon = Daemon::new("dib-numbers");
+    let (ok, first) = daemon.collie("t:p2", &["dibs", "acquire", "port"]);
+    assert!(ok, "{first}");
+    let number = first["id"].to_string();
+    assert!(daemon.collie("t:p2", &["dibs", "release", &number]).0);
+    assert!(daemon.collie("t:p2", &["daemon", "stop"]).0, "the daemon stops");
+    until("the daemon is gone", || !daemon.0.join("collie.sock").exists());
+    let (ok_again, other) = daemon.collie("t:p3", &["dibs", "acquire", "port"]);
+    assert!(ok_again, "{other}");
+    let late = ["renew", "release"].map(|verb| daemon.collie("t:p2", &["dibs", verb, &number]));
+    let (_, status) = daemon.collie("t:p3", &["status"]);
+    drop(daemon);
+    for (done, answer) in late {
+        assert_eq!((done, &answer["error"]["code"]), (false, &"not_found".into()), "{answer}");
+    }
+    assert_eq!(status["leases"], serde_json::json!([other]), "p3 still holds its dib");
+}
+
+#[test]
+fn a_dib_of_another_holder_is_neither_renewed_nor_released_unless_take() {
+    let daemon = Daemon::new("held-dibs");
+    let (ok, lease) = daemon.collie("t:p2", &["dibs", "acquire", "port"]);
+    assert!(ok, "{lease}");
+    let (number, port) = (lease["id"].to_string(), &lease["port"]);
+    for verb in ["renew", "release"] {
+        let out = daemon.cmd("t:p3", &["dibs", verb, &number]).output().unwrap();
+        let answer: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(1_i32), "{answer}");
+        let message =
+            format!("dibs {number} (port {port}) is held by t:p2; pass --take to {verb} it anyway");
+        assert_eq!(answer, json!({"error": {"code": "held", "message": message}}));
+    }
+    assert_eq!(
+        daemon.collie("t:p3", &["status"]).1["leases"],
+        json!([lease]),
+        "nothing changed"
+    );
+    for (holder, args) in [("t:p2", &[][..]), ("t:p3", &["--take"])] {
+        let (renewed, answer) =
+            daemon.collie(holder, &[&["dibs", "renew", &number], args].concat());
+        assert!(renewed, "{holder}: {answer}");
+        assert_eq!(answer["holder"], "t:p2", "a renewed dib stays its holder's");
+        assert!(answer["expires_at"].as_u64() > lease["expires_at"].as_u64(), "{answer}");
+    }
+    let (taken, released) = daemon.collie("t:p3", &["dibs", "release", &number, "--take"]);
+    assert!(taken, "{released}");
+    let (own, second) = daemon.collie("t:p2", &["dibs", "acquire", "port"]);
+    assert!(own, "{second}");
+    let (own_released, answer) =
+        daemon.collie("t:p2", &["dibs", "release", &second["id"].to_string()]);
+    assert!(own_released, "one's own needs no --take: {answer}");
+    assert_eq!(daemon.collie("t:p3", &["status"]).1["leases"], json!([]), "both are released");
+    drop(daemon);
+}
+
+#[test]
+fn a_process_s_build_dib_is_released_by_anyone_and_take_is_refused_there() {
+    let daemon = Daemon::new("build-dib-pid");
+    let pid = process::id().to_string();
+    let (ok, lease) = daemon.collie("t:ci", &["dibs", "acquire", "build", "--pid", &pid]);
+    assert!(ok, "{lease}");
+    let args = ["dibs", "release", "--pid", &pid];
+    let both = daemon.cmd("t:p3", &[&args[..], &["--take"]].concat()).output().unwrap();
+    let (released, answer) = daemon.collie("t:p3", &args);
+    drop(daemon);
+    assert_eq!(both.status.code(), Some(2_i32), "clap refuses --take with --pid");
+    assert!(released, "{answer}");
 }
 
 #[test]

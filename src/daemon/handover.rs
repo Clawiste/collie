@@ -195,6 +195,7 @@ impl Handover {
             snapshot: Some(dir.join("leases.json")),
             ..Default::default()
         };
+        leases.save();
         for udid in leases.to_retire() {
             drop(retire.send(udid.clone()));
         }
@@ -343,6 +344,8 @@ mod tests {
             (dibs.next, &dibs.devices, &dibs.groups),
             (9, &st.leases.devices, &st.leases.groups)
         );
+        let saved = fs::read_to_string(dir.join("next-dib.json")).unwrap();
+        assert_eq!(saved, "9", "the next number is saved by the new build");
         assert_eq!(retired.try_recv().unwrap(), "left-over");
         assert!(retired.try_recv().is_err(), "the app's own simulator stays");
         let [app] = read.procs().try_into().ok().expect("one process");

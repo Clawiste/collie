@@ -431,14 +431,17 @@ fn a_key_pressed_before_the_pane_hears_that_the_daemon_stopped_starts_none() {
     assert!(!started, "no daemon was started");
 }
 
-/// Releases the only dib, stops the daemon and has `t:p3` acquire a port from a new one: it gets
-/// the same number.
+/// Releases the only dib, stops the daemon and has `t:p3` acquire a port from a new one: without
+/// the saved next number, it gets the same number.
 fn reuse_the_dib(daemon: &Daemon) {
     let lease = daemon.collie("t:p2", &["status"]).1["leases"][0]["id"].to_string();
     let (released, answer) = daemon.collie("t:p2", &["dibs", "release", &lease]);
     assert!(released, "{answer}");
     assert!(daemon.collie("t:p2", &["daemon", "stop"]).0, "the daemon stops");
-    until("the daemon is gone", || !daemon.0.join("collie.sock").exists());
+    let lock = fs::File::open(daemon.0.join("daemon.lock")).unwrap();
+    until("the daemon ended", || lock.try_lock().is_ok());
+    drop(lock);
+    fs::remove_file(daemon.0.join("next-dib.json")).unwrap();
     let (ok, other) = daemon.collie("t:p3", &["dibs", "acquire", "port"]);
     assert!(ok, "{other}");
     assert_eq!(other["id"].to_string(), lease, "the number is used again");

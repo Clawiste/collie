@@ -1,4 +1,4 @@
-use super::dibs::{acquire, release};
+use super::dibs::{acquire, release, renew};
 use super::feed::events;
 use super::history::{follow, history, read_logs};
 use super::pins::set_pin;
@@ -13,7 +13,7 @@ use super::update::{Doing, Working, closed, moving, ready, working};
 use super::update_swap::Update;
 use super::wait::wait;
 use super::{
-    At as _, Coded, Daemon, Moving, Shared, VERSION, coded, home, newest, now_ms, select, toplevel,
+    At as _, Coded, Daemon, Moving, Shared, VERSION, coded, home, newest, select, toplevel,
 };
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
@@ -127,7 +127,6 @@ pub(super) async fn call(daemon: &Shared, method: &str, params: &Value) -> Resul
     let holder = params["holder"].as_str().unwrap_or_default();
     let cwd = PathBuf::from(params["cwd"].as_str().unwrap_or_default());
     let target = params["target"].as_str();
-    let id = || params["id"].as_u64().context("missing dibs id");
     let scoped = matches!((method, target), ("stop" | "wait" | "logs" | "tests", Some(_)))
         || method == "history" && params["here"] == true;
     let here = if scoped {
@@ -192,17 +191,8 @@ pub(super) async fn call(daemon: &Shared, method: &str, params: &Value) -> Resul
             .await
         }
         "lease.acquire" => acquire(daemon, params, holder).await,
-        "lease.release" => release(daemon, params).await,
-        "lease.renew" => {
-            let lease_id = id()?;
-            let lease = daemon
-                .lock()
-                .leases
-                .renew(lease_id, now_ms())
-                .ok_or_else(|| coded("not_found", format!("no dibs {lease_id}")))?;
-            daemon.changed();
-            Ok(json!(lease))
-        }
+        "lease.release" => release(daemon, params, holder).await,
+        "lease.renew" => renew(daemon, params, holder),
         "lease.list" => {
             let snapshot = daemon.snapshot();
             Ok(json!({"leases": snapshot.at("leases"), "queue": snapshot.at("queue")}))

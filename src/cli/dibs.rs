@@ -22,8 +22,10 @@ pub(crate) fn cmd_lease(cmd: &LeaseCmd) -> Result<Value> {
                 "image": image, "preferred": preferred, "wait": wait, "timeout_ms": timeout,
                 "device": device, "runtime": runtime}),
         )?,
-        LeaseCmd::Release { id, pid } => request("lease.release", json!({"id": id, "pid": pid}))?,
-        LeaseCmd::Renew { id } => request("lease.renew", json!({"id": id}))?,
+        LeaseCmd::Release { id, pid, take } => {
+            request("lease.release", json!({"id": id, "pid": pid, "take": take}))?
+        }
+        LeaseCmd::Renew { id, take } => request("lease.renew", json!({"id": id, "take": take}))?,
         LeaseCmd::List => request("lease.list", json!({}))?,
     })
 }

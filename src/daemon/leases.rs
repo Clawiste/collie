@@ -101,6 +101,7 @@ pub(super) struct Waiter {
 pub(super) struct Leases {
     pub(super) held: Vec<Lease>,
     pub(super) queue: Vec<Waiter>,
+    /// The number of the next dib (`next-dib.json`): a daemon started later gives none out again.
     pub(super) next: u64,
     pub(super) snapshot: Option<PathBuf>,
     /// Receives the UDID of every simulator lease removed, to shut its device down and delete it.
@@ -153,7 +154,11 @@ impl Leases {
         let groups: Vec<(u32, String)> = read("groups.json")
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        let next = all.iter().map(|lease| lease.id).max().unwrap_or(0).saturating_add(1);
+        let saved_next: u32 = read("next-dib.json")
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        let after_held = all.iter().map(|lease| lease.id).max().unwrap_or(0).saturating_add(1);
+        let next = after_held.max(saved_next.into());
         let leases: Vec<Lease> =
             all.into_iter().filter(|lease| !lease.run && lease.process.is_none()).collect();
         for udid in devices.iter().filter(|udid| {
@@ -194,6 +199,7 @@ impl Leases {
         write(&path.with_file_name("devices.json"), serde_json::to_vec_pretty(&self.devices));
         write(&path.with_file_name("pending.json"), serde_json::to_vec_pretty(&self.pending));
         write(&path.with_file_name("groups.json"), serde_json::to_vec_pretty(&self.groups));
+        write(&path.with_file_name("next-dib.json"), serde_json::to_vec_pretty(&self.next));
     }
 
     pub(super) fn to_retire(&self) -> impl Iterator<Item = &String> {
@@ -582,6 +588,35 @@ mod tests {
         let saved: Vec<Lease> =
             serde_json::from_slice(&fs::read(dir.join("leases.json")).unwrap()).unwrap();
         assert_eq!(saved.len(), 2);
+    }
+
+    #[test]
+    fn a_later_daemon_gives_no_dib_number_out_again() {
+        let dir = scratch();
+        let load = || Leases::load(&dir, mpsc::unbounded_channel().0);
+        let ask = || Ask { holder: "w1:p1", ..Default::default() };
+        let mut first = load();
+        let one = first.acquire(ask(), false, 0).unwrap();
+        let two = first.acquire(ask(), false, 0).unwrap();
+        drop(first.release(two.id, 0));
+        let three = load().acquire(ask(), false, 0).unwrap();
+        assert_eq!((one.id, two.id, three.id), (1, 2, 3), "2 was released, and isn't used again");
+    }
+
+    #[test]
+    fn a_lost_damaged_or_old_next_number_gives_out_none_in_use() {
+        let dir = scratch();
+        let file = dir.join("next-dib.json");
+        let held = [ci_dib(7, 10, "A", 0)];
+        fs::write(dir.join("leases.json"), serde_json::to_vec(&held).unwrap()).unwrap();
+        for content in ["", "{\"next\"", "-4", "3", "7", "18446744073709551615"] {
+            fs::write(&file, content).unwrap();
+            let next = Leases::load(&dir, mpsc::unbounded_channel().0).next;
+            assert_eq!(next, 8, "after a file with {content:?}");
+        }
+        fs::remove_file(&file).unwrap();
+        assert_eq!(Leases::load(&dir, mpsc::unbounded_channel().0).next, 8, "without the file");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "8", "the file is there again");
     }
 
     #[test]

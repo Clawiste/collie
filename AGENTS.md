@@ -353,10 +353,10 @@ the same change.
   for 30 s, or is sent when that is a run (`in_turn` in `tui/sends.rs`), and never asked again. None
   of it starts a daemon; only opening the pane does. What is pressed while the daemon is gone acts
   on what the last status showed (`last_status` in `tui/state.rs`). A daemon started after a real
-  stop gives out the numbers of dibs again, an update doesn't and keeps the pid: a release or renew
-  that waited, or was pressed while the daemon is gone, is sent only to a daemon with the pid of the
-  last status, and a selected dib stays selected only then. Those that an update refuses are sent
-  again in the same order.
+  stop gives out the numbers of dibs again only when `next-dib.json` is lost or damaged, and an
+  update keeps the pid: a release or renew that waited, or was pressed while the daemon is gone, is
+  sent only to a daemon with the pid of the last status, and a selected dib stays selected only
+  then. Those that an update refuses are sent again in the same order.
   Quitting waits at most 6 s for what isn't sent yet, or has to be sent again after a `resend`
   (`on_sent` of `send_with`), and then says so (`lost_by_quitting`); what just went out gets 1 s for
   that `resend`. A refused connection counts as silence while `daemon.lock` is held: macOS refuses
@@ -383,9 +383,9 @@ the same change.
   with any change to its shape, except an added `Option` that both builds can do without: that keeps
   it, with a test that a handover without it still loads. It gets no aliases, defaults or readers for
   older formats either.
-- Saved state lives in the state dir: `leases.json`, `devices.json`, `sims.json`, `pins.json`,
-  `history.jsonl`, `prepared.json`, `stale-warned.json`, `desktop.json`, the pane's `tui.json`,
-  and on a remote `copies/`, a private git index per copy.
+- Saved state lives in the state dir: `leases.json`, `next-dib.json`, `devices.json`, `sims.json`,
+  `pins.json`, `history.jsonl`, `prepared.json`, `stale-warned.json`, `desktop.json`, the pane's
+  `tui.json`, and on a remote `copies/`, a private git index per copy.
   Change a shape there and in its readers in the same commit.
 - Two such reads predate this rule: `Sim.slim` and `Sim.platform` in `eco/platform.rs`.
   `platform`'s default also serves its current `skip_serializing_if = "is_ios"`, so it isn't purely
