@@ -1,5 +1,6 @@
 use super::classify::{crash_line, failed_banner, plain, round_u64, test_failed, waits_for_lock};
 use super::{Level, Progress, Targets};
+use crate::daemon::At as _;
 use crate::logs::Record;
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -101,8 +102,11 @@ pub(super) fn xcode_progress<'line>(
 /// The test cases in `xcresulttool get test-results tests` output. A case's runnable id is its
 /// nearest test bundle's name plus its `nodeIdentifier` (`SumTests/Outer/adds()`), never built from
 /// depth: test plans with several configurations or repetitions may add levels (unverified).
-pub(super) fn xcresult_tests(results: &Value, recs: &[(String, Record)]) -> Vec<Value> {
-    fn walk(n: &Value, bundle: &str, recs: &[(String, Record)], out: &mut Vec<Value>) {
+pub(super) fn xcresult_tests(
+    results: &Value,
+    recs: impl Iterator<Item = (String, Record)>,
+) -> Vec<Value> {
+    fn walk(n: &Value, bundle: &str, out: &mut Vec<Value>) {
         let bundle_name =
             if n["nodeType"] == "Unit test bundle" || n["nodeType"] == "UI test bundle" {
                 n["name"].as_str().unwrap_or(bundle)
@@ -111,7 +115,7 @@ pub(super) fn xcresult_tests(results: &Value, recs: &[(String, Record)]) -> Vec<
             };
         let mut kids = n["children"].as_array().into_iter().flatten();
         if n["nodeType"] != "Test Case" {
-            return kids.for_each(|child| walk(child, bundle_name, recs, out));
+            return kids.for_each(|child| walk(child, bundle_name, out));
         }
         let name = n["name"].as_str().unwrap_or_default();
         let status = match n["result"].as_str() {
@@ -120,20 +124,12 @@ pub(super) fn xcresult_tests(results: &Value, recs: &[(String, Record)]) -> Vec<
             _ => "failed",
         };
         let failure = kids.find(|child| child["nodeType"] == "Failure Message").map(|node| {
-            // ponytail: the first error record naming the case (`-[SumTests.SumXCTests testFails]`,
-            // `Test failsHere() recorded an issue`); a display-named test or a shared name can miss
-            // or hit another's.
-            let needle = name.trim_end_matches("()");
-            let at = recs
-                .iter()
-                .find(|(_, record)| record.level == Level::Error && record.line.contains(needle))
-                .map(|(cursor, _)| cursor);
             let loc = &node["sourceLocation"];
             json!({
                 "message": node["name"],
                 "file": loc["filePath"],
                 "line": loc["lineNumber"],
-                "cursor": at
+                "cursor": null
             })
         });
         out.push(json!({
@@ -147,7 +143,25 @@ pub(super) fn xcresult_tests(results: &Value, recs: &[(String, Record)]) -> Vec<
     }
     let mut out = vec![];
     for n in results["testNodes"].as_array().into_iter().flatten() {
-        walk(n, "", recs, &mut out);
+        walk(n, "", &mut out);
+    }
+    // ponytail: the first error record naming the case (`-[SumTests.SumXCTests testFails]`, `Test
+    // failsHere() recorded an issue`); a display-named test or a shared name can miss or hit
+    // another's.
+    let mut failed: Vec<&mut Value> =
+        out.iter_mut().filter(|test| !test.at("failure").is_null()).collect();
+    let mut errors = recs.filter(|(_, record)| record.level == Level::Error);
+    while !failed.is_empty()
+        && let Some((cursor, record)) = errors.next()
+    {
+        failed.retain_mut(|test| {
+            let name = test.at("name").as_str().unwrap_or_default();
+            let named = record.line.contains(name.trim_end_matches("()"));
+            if named {
+                *test.at_mut("failure").at_mut("cursor") = cursor.as_str().into();
+            }
+            !named
+        });
     }
     out
 }
@@ -185,7 +199,7 @@ mod tests {
                 ),
             ),
         ];
-        let tests = xcresult_tests(&results, &recs);
+        let tests = xcresult_tests(&results, recs.into_iter());
         let ids: Vec<&str> = tests.iter().map(|test| test["id"].as_str().unwrap()).collect();
         for want in [
             "SumTests/Outer/adds()",

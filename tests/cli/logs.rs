@@ -239,6 +239,37 @@ fn follow_since_a_position_past_the_end_waits_for_the_log_to_reach_it() {
 }
 
 #[test]
+fn follow_streams_a_long_tail_in_order_and_whole() {
+    let daemon = Daemon::new("follow-long");
+    let print = "seq 80000; sleep 600";
+    let (ok, started) = daemon.collie("t:p1", &["exec", "--name", "many", "--", "sh", "-c", print]);
+    assert!(ok, "{started}");
+    until("it printed all", || {
+        lines(&daemon, "many").last().is_some_and(|last| last == "80000")
+    });
+    let mut follow = daemon
+        .cmd("t:p1", &["logs", "--follow", "--tail", "75000", "many"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = mpsc::channel();
+    let out = follow.stdout.take().unwrap();
+    drop(thread::spawn(move || {
+        let shown = BufReader::new(out).lines().map_while(Result::ok).take(75_000);
+        tx.send(shown.collect::<Vec<_>>())
+    }));
+    let shown = rx.recv_timeout(PATIENCE);
+    drop(follow.kill());
+    drop(follow.wait());
+    drop(daemon);
+    let numbers = shown.expect("all 75000 lines come").into_iter().map(|line| {
+        let record: Value = serde_json::from_str(&line).unwrap();
+        record["line"].as_str().unwrap().parse::<u32>().unwrap()
+    });
+    assert!(numbers.eq(5001..=80_000), "each of the last 75000 lines once, in order");
+}
+
+#[test]
 fn follow_moves_on_to_the_restarted_process() {
     let daemon = Daemon::new("follow");
     let (ok, first) = daemon.collie("t:p1", &["run", "dev"]);

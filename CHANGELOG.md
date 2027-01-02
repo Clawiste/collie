@@ -45,6 +45,11 @@ together: move the daemon to the new build after an upgrade, with `collie daemon
 - In `collie tui`, the log of a run that prints faster than the pane can follow stays on show and
   goes on; it could go empty and stay so. A run that ended while the recent runs couldn't be loaded
   shows as stopped, without a time, until they load.
+- The last lines of a log come as fast from a log of hundreds of MB as from a short one, and reading
+  a big log, also with `--all`, a filter or `collie events`, no longer keeps other `collie` commands
+  and the pane waiting. For the last lines, a filter with few matches, or the problems and test
+  results of a run that ended, the daemon needs little memory, however big the log is. It
+  doesn't read the log of a server or app again when it is restarted.
 - A `collie daemon stop` that was cancelled or gave up before the daemon answered stopped every
   process but left the daemon up, refusing every run. The daemon now ends too, and the next command
   starts a new one.

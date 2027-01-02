@@ -386,7 +386,7 @@ mod tests {
         let root = fs::canonicalize(scratch()).unwrap();
         // Relative, as if in this worktree: an absolute path outside it is dropped.
         let relative = recs[0].replace("/Users/dev/Projects/demo/demo-ios/", "");
-        let found = build_problems(&[rec(&relative), rec(&relative)], &root, &root, true, false);
+        let found = build_problems([rec(&relative), rec(&relative)], &root, &root, true, false);
         assert_eq!(found.len(), 1, "{found:#?}");
         let i = &found[0];
         assert_eq!(

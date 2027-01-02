@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io;
 use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
+use std::iter;
 use std::path::Path;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -101,22 +102,29 @@ impl Filter {
     }
 }
 
-/// Complete records from `offset` on, and the offset after the last complete one.
-pub(crate) fn read(path: &Path, offset: u64) -> Result<(Vec<Record>, u64)> {
+/// The complete records from `offset` on that `filter` keeps, and the offset after the last
+/// complete one.
+pub(crate) fn read(path: &Path, offset: u64, filter: &Filter) -> Result<(Vec<Record>, u64)> {
     let mut file = File::open(path)?;
-    let end = file.metadata()?.len();
+    let len = file.metadata()?.len();
     _ = file.seek(SeekFrom::Start(offset))?;
-    let mut buf = vec![];
     // What the file held when opened: a concurrent appender can't keep the read going.
-    _ = file.take(end.saturating_sub(offset)).read_to_end(&mut buf)?;
-    // A record being appended concurrently may be half-written; stop at the last newline.
-    let complete = buf.iter().rposition(|&byte| byte == b'\n').map_or(0, |i| i.saturating_add(1));
-    buf.truncate(complete);
-    let recs = buf
-        .split(|&byte| byte == b'\n')
-        .filter_map(|line| serde_json::from_slice(line).ok())
-        .collect();
-    Ok((recs, offset.saturating_add(u64::try_from(complete).unwrap_or(u64::MAX))))
+    let mut reader = BufReader::new(file.take(len.saturating_sub(offset)));
+    let (mut recs, mut end, mut line) = (vec![], offset, vec![]);
+    loop {
+        line.clear();
+        let read = reader.read_until(b'\n', &mut line)?;
+        // The end, or a record still being written.
+        if line.last() != Some(&b'\n') {
+            return Ok((recs, end));
+        }
+        end = end.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+        if let Ok(record) = serde_json::from_slice(&line)
+            && filter.keep(&record)
+        {
+            recs.push(record);
+        }
+    }
 }
 
 /// Records of a log read one piece at a time, each with the offset after it.
@@ -195,11 +203,98 @@ pub(crate) fn last(path: &Path, n: usize) -> Result<u64> {
     Ok(0)
 }
 
-// ponytail: reads the whole file to take the tail; seek backwards if logs grow past a few MB
+/// Hands `take` the complete records of a log, each with the offset it starts at, from the newest
+/// back until it returns false. The offset after the last complete one.
+fn back(path: &Path, mut take: impl FnMut(Record, u64) -> bool) -> Result<u64> {
+    const BLOCK: u64 = 64 * 1024;
+    let mut file = File::open(path)?;
+    let mut start = file.metadata()?.len();
+    let mut end = None;
+    let mut block = vec![];
+    // The line that goes on before `start`, its last piece first: a long one spans many blocks.
+    let mut pieces: Vec<Vec<u8>> = vec![];
+    while start > 0 {
+        let len = start.min(BLOCK);
+        start = start.saturating_sub(len);
+        _ = file.seek(SeekFrom::Start(start))?;
+        block.clear();
+        _ = (&mut file).take(len).read_to_end(&mut block)?;
+        let mut rest = block.as_slice();
+        while let Some(newline) = rest.iter().rposition(|&byte| byte == b'\n') {
+            let (before, line) = rest.split_at(newline);
+            let after = u64::try_from(newline).unwrap_or(u64::MAX).saturating_add(1);
+            let at = start.saturating_add(after);
+            rest = before;
+            // What follows the last newline is a record still being written.
+            let Some(whole) = end else {
+                end = Some(at);
+                continue;
+            };
+            pieces.push(line.to_vec());
+            pieces.reverse();
+            let record = serde_json::from_slice(&pieces.concat());
+            pieces.clear();
+            if record.is_ok_and(|found| !take(found, at)) {
+                return Ok(whole);
+            }
+        }
+        if end.is_some() {
+            pieces.push(rest.to_vec());
+        }
+    }
+    pieces.reverse();
+    if let Ok(record) = serde_json::from_slice(&pieces.concat()) {
+        _ = take(record, 0);
+    }
+    Ok(end.unwrap_or(0))
+}
+
+/// The last `n` records that `filter` keeps, and the offset after the last complete record.
 pub(crate) fn tail(path: &Path, n: usize, filter: &Filter) -> Result<(Vec<Record>, u64)> {
-    let (mut recs, end) = read(path, 0)?;
-    recs.retain(|record| filter.keep(record));
-    Ok((recs.split_off(recs.len().saturating_sub(n)), end))
+    let mut recs = vec![];
+    let end = back(path, |record, _| {
+        if recs.len() < n && filter.keep(&record) {
+            recs.push(record);
+        }
+        recs.len() < n
+    })?;
+    recs.reverse();
+    Ok((recs, end))
+}
+
+/// Where the last `n` records that `filter` keeps start; the end of the log when it keeps none.
+pub(crate) fn tail_start(path: &Path, n: usize, filter: &Filter) -> Result<u64> {
+    let (mut left, mut start) = (n, None);
+    let end = back(path, |record, at| {
+        if left > 0 && filter.keep(&record) {
+            left = left.saturating_sub(1);
+            start = Some(at);
+        }
+        left > 0
+    })?;
+    Ok(start.unwrap_or(end))
+}
+
+/// The records of `log`, each with its cursor, read one at a time; the last one also when no
+/// newline ends it. None when there is no log.
+pub(crate) fn records(log: &Path) -> impl Iterator<Item = (String, Record)> + use<> {
+    let id = log.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let mut reader = File::open(log).ok().map(BufReader::new);
+    let (mut line, mut next) = (vec![], 0_u64);
+    iter::from_fn(move || {
+        loop {
+            line.clear();
+            let read = reader.as_mut()?.read_until(b'\n', &mut line).ok()?;
+            if read == 0 {
+                return None;
+            }
+            let start = next;
+            next = next.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+            if let Ok(record) = serde_json::from_slice(&line) {
+                return Some((cursor(&id, start), record));
+            }
+        }
+    })
 }
 
 #[cfg(test)]
@@ -207,6 +302,10 @@ mod tests {
     use super::*;
     use crate::daemon::Coded;
     use std::fs;
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn since_mark_returns_only_new_records() {
@@ -230,13 +329,14 @@ mod tests {
         _ = log.append(&rec(Level::Error, "new 2"));
 
         let (_, off) = parse_cursor(&mark).unwrap();
-        let (recs, end) = read(&path, off).unwrap();
+        let all = Filter::default();
+        let (recs, end) = read(&path, off, &all).unwrap();
         assert_eq!(
             recs.iter().map(|record| record.line.as_str()).collect::<Vec<_>>(),
             ["new 0", "new 1", "new 2"]
         );
         assert_eq!(end, log.len);
-        assert_eq!(read(&path, end).unwrap().0.len(), 0);
+        assert_eq!(read(&path, end, &all).unwrap().0.len(), 0);
 
         let warn = Filter {
             level: Some(Level::Warn),
@@ -251,6 +351,157 @@ mod tests {
         assert_eq!(tail(&path, 1, &grep).unwrap().0[0].line, "new 2", "the tail of the matches");
         let later = Filter { after: Some(1), ..Filter::default() };
         assert!(tail(&path, 200, &later).unwrap().0.is_empty(), "every record is from ts 0");
+    }
+
+    #[test]
+    fn a_log_read_from_its_end_gives_what_reading_all_of_it_gives() {
+        let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/target/tmp/logs-back-test"));
+        fs::create_dir_all(dir).unwrap();
+        let path = dir.join("p.log");
+        let line = |level, text: &str| {
+            let record = Record {
+                ts: 0,
+                source: Source::Stdout,
+                level,
+                line: text.into(),
+            };
+            format!("{}\n", serde_json::to_string(&record).unwrap()).into_bytes()
+        };
+        let short: Vec<u8> = (0_i32..3_000_i32)
+            .flat_map(|n| line(Level::Info, &format!("line {n}")))
+            .collect();
+        // Longer than three of the pieces it is read in.
+        let long = line(Level::Error, &"\u{e9}x".repeat(70_000));
+        let broken = b"{\"ts\":0,\"source\":\"stdout\",\"level\":\"error\",\"line\":\"\xff\"}\n";
+        let warned = line(Level::Warn, "warned");
+        let half = long.strip_suffix(b"\n").unwrap();
+        let logs = [
+            vec![],
+            b"\n".to_vec(),
+            half.to_vec(),
+            long.clone(),
+            short.clone(),
+            [
+                &warned,
+                short.as_slice(),
+                &long,
+                broken,
+                b"\n\nno record\n",
+                &warned,
+            ]
+            .concat(),
+            [&long, &long, short.as_slice(), &warned, half].concat(),
+            [&warned, broken.as_slice(), b"{\"ts\":0"].concat(),
+        ];
+        let filters = [
+            Filter::default(),
+            Filter {
+                level: Some(Level::Warn),
+                ..Filter::default()
+            },
+            Filter {
+                grep: Some(regex::Regex::new("^line 1[0-9]*$").unwrap()),
+                ..Filter::default()
+            },
+            Filter { after: Some(1), ..Filter::default() },
+        ];
+        for (log, bytes) in logs.iter().enumerate() {
+            fs::write(&path, bytes).unwrap();
+            let complete = bytes.iter().rposition(|&byte| byte == b'\n').map_or(0, |at| at + 1);
+            let mut at = 0;
+            let mut with_cursors = vec![];
+            for row in bytes.split(|&byte| byte == b'\n') {
+                if let Ok(record) = serde_json::from_slice::<Record>(row) {
+                    with_cursors.push((format!("p@{at}"), record));
+                }
+                at += row.len() + 1;
+            }
+            assert!(records(&path).eq(with_cursors), "log {log}, each record with its cursor");
+            for (which, filter) in filters.iter().enumerate() {
+                let kept: Vec<Record> = bytes[..complete]
+                    .split(|&byte| byte == b'\n')
+                    .filter_map(|row| serde_json::from_slice(row).ok())
+                    .filter(|record| filter.keep(record))
+                    .collect();
+                let end = u64::try_from(complete).unwrap();
+                let about = format!("log {log}, filter {which}");
+                assert!(read(&path, 0, filter).unwrap() == (kept.clone(), end), "{about}");
+                for n in [0, 1, 2, 200, usize::MAX] {
+                    let last = &kept[kept.len().saturating_sub(n)..];
+                    let (recs, tail_end) = tail(&path, n, filter).unwrap();
+                    assert!(recs == last && tail_end == end, "the last {n} of {about}");
+                    let start = tail_start(&path, n, filter).unwrap();
+                    let (from, _) = read(&path, start, filter).unwrap();
+                    assert!(from == last, "read from where the last {n} start, {about}");
+                }
+            }
+        }
+        fs::remove_file(&path).unwrap();
+        for missing in [
+            read(&path, 0, &filters[0]).is_err(),
+            tail(&path, 1, &filters[0]).is_err(),
+            tail_start(&path, 1, &filters[0]).is_err(),
+        ] {
+            assert!(missing, "no log is an error");
+        }
+    }
+
+    #[test]
+    fn the_last_lines_of_a_big_log_are_read_without_the_rest_of_it() {
+        let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/target/tmp/logs-big-test"));
+        fs::create_dir_all(dir).unwrap();
+        let path = dir.join("p.log");
+        // Takes no room on the disk, but as long to read as if it did.
+        File::create(&path).unwrap().set_len(64 * 1024 * 1024).unwrap();
+        File::options().append(true).open(&path).unwrap().write_all(b"\n").unwrap();
+        let mut log = LogFile::open(&path).unwrap();
+        for text in ["one", "two"] {
+            _ = log.append(&Record {
+                ts: 0,
+                source: Source::Stdout,
+                level: Level::Info,
+                line: text.into(),
+            });
+        }
+        let filter = Filter::default();
+        // A busy machine can stall either read, so the best of several counts.
+        let fast = (0_i32..20_i32).any(|_| {
+            let all = Instant::now();
+            drop(read(&path, 0, &filter).unwrap());
+            let whole = all.elapsed();
+            let some = Instant::now();
+            let (recs, _) = tail(&path, 1, &filter).unwrap();
+            let start = tail_start(&path, 1, &filter).unwrap();
+            let (_, mark) = tail(&path, 0, &filter).unwrap();
+            let took = some.elapsed();
+            assert_eq!(recs[0].line, "two");
+            assert!(start < mark && mark == log.len, "{start} {mark}");
+            took * 10 < whole
+        });
+        fs::remove_file(&path).unwrap();
+        assert!(fast, "the last line takes as long as the whole log");
+    }
+
+    #[test]
+    fn a_logs_first_record_comes_before_the_rest_of_it_is_read() {
+        let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/target/tmp/logs-pipe-test"));
+        fs::create_dir_all(dir).unwrap();
+        let path = dir.join("p.log");
+        drop(fs::remove_file(&path));
+        let made = Command::new("mkfifo").arg(&path).status();
+        assert!(made.expect("this test needs mkfifo").success());
+        // Reading it ends only when nobody has it open to write.
+        let mut pipe = File::options().read(true).write(true).open(&path).unwrap();
+        pipe.write_all(b"{\"ts\":0,\"source\":\"stdout\",\"level\":\"info\",\"line\":\"one\"}\n")
+            .unwrap();
+        let (found, first) = mpsc::channel();
+        let reading = path.clone();
+        drop(thread::spawn(move || found.send(records(&reading).next())));
+        let one = first.recv_timeout(Duration::from_secs(20));
+        drop(pipe);
+        fs::remove_file(&path).unwrap();
+        let (at, record) = one.expect("the first record waits for the whole log").unwrap();
+        assert_eq!((at.as_str(), record.line.as_str()), ("p@0", "one"));
     }
 
     #[test]

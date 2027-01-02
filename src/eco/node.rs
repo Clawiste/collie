@@ -1,7 +1,6 @@
 use super::classify::heuristic;
 use super::{Ctx, Ecosystem, Level, Resource, Source, Target, Task, port_need};
 use crate::daemon::At as _;
-use crate::logs::Record;
 use anyhow::Result;
 use serde_json::Value;
 use std::fs;
@@ -92,8 +91,8 @@ impl Ecosystem for Node {
         Task.outcome(line)
     }
 
-    fn results(&self, target: &Target, ctx: &Ctx, recs: &[(String, Record)]) -> Option<Value> {
-        Task.results(target, ctx, recs)
+    fn results(&self, target: &Target, ctx: &Ctx) -> Option<Value> {
+        Task.results(target, ctx)
     }
 
     /// As `outcome`: a script can run anything, cargo included.

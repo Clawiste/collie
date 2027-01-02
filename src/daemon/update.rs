@@ -576,7 +576,7 @@ mod tests {
     use crate::daemon::Daemon;
     use crate::daemon::feed::Feed;
     use crate::daemon::leases::{Lease, Waiter};
-    use crate::daemon::methods::{answer, subscribe};
+    use crate::daemon::methods::{frame, subscribe};
     use crate::daemon::testkit::*;
     use std::pin::pin;
     use std::process;
@@ -785,7 +785,7 @@ mod tests {
             let work = subscribe(&own, &mut w);
             let (res, _guard) =
                 working(&own, "subscribe", &json!({}), future::pending(), work).await;
-            send(&mut w, &answer(&own, &json!(1_i32), res)).await.unwrap();
+            send(&mut w, &frame(&own, &json!(1_i32), res)).await.unwrap();
         }));
         let mut lines = BufReader::new(client).lines();
         drop(lines.next_line().await.unwrap());

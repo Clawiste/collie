@@ -5,7 +5,7 @@ use super::{
 };
 use crate::daemon::At as _;
 use crate::daemon::{coded, inherit_stdio_only};
-use crate::logs::Record;
+use crate::logs::{self, Record};
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -234,8 +234,8 @@ impl Ecosystem for Cargo {
         )
     }
 
-    fn results(&self, target: &Target, _: &Ctx, recs: &[(String, Record)]) -> Option<Value> {
-        let tests = cargo_tests(recs);
+    fn results(&self, target: &Target, ctx: &Ctx) -> Option<Value> {
+        let tests = cargo_tests(logs::records(&ctx.log));
         (target.kind == "test" && !tests.is_empty()).then(|| json!({"sep": "::", "tests": tests}))
     }
 
@@ -313,15 +313,14 @@ pub(crate) fn cargo_progress_env(
 /// libtest's `test <path> ... ok|FAILED|ignored` lines on stdout, each failure with the location
 /// and message its `---- <path> stdout ----` block's panic gives. Stable libtest prints no
 /// durations (its JSON output needs nightly).
-pub(super) fn cargo_tests(recs: &[(String, Record)]) -> Vec<Value> {
-    let lines: Vec<(&str, String)> = recs
-        .iter()
+pub(super) fn cargo_tests(recs: impl Iterator<Item = (String, Record)>) -> Vec<Value> {
+    let mut lines = recs
         .filter(|(_, record)| record.source == Source::Stdout)
-        .map(|(cursor, record)| (cursor.as_str(), plain(&record.line)))
-        .collect();
+        .map(|(cursor, record)| (cursor, plain(&record.line)))
+        .peekable();
     let mut tests: Vec<Value> = vec![];
-    let mut captured: Option<&str> = None;
-    for (index, (cursor, line)) in lines.iter().enumerate() {
+    let mut captured: Option<String> = None;
+    while let Some((cursor, line)) = lines.next() {
         let trimmed = line.trim_end();
         if let (Some(status), Some((path, _))) = (
             libtest_outcome(trimmed),
@@ -340,9 +339,9 @@ pub(super) fn cargo_tests(recs: &[(String, Record)]) -> Vec<Value> {
         } else if let Some(path) =
             trimmed.strip_prefix("---- ").and_then(|rest| rest.strip_suffix(" stdout ----"))
         {
-            captured = Some(path);
+            captured = Some(path.to_owned());
         } else if let (Some(path), Some((_, panic_at))) =
-            (captured, trimmed.split_once(" panicked at "))
+            (captured.as_deref(), trimmed.split_once(" panicked at "))
         {
             // `src/lib.rs:15:9:`, the message on the next line.
             let (at, joined_message) = panic_at
@@ -351,7 +350,7 @@ pub(super) fn cargo_tests(recs: &[(String, Record)]) -> Vec<Value> {
             let mut loc = at.trim_end_matches(':').rsplitn(3, ':').skip(1);
             let (line_no, file) = (loc.next().and_then(|n| n.parse::<u64>().ok()), loc.next());
             let message = joined_message
-                .or_else(|| lines.get(index.saturating_add(1)).map(|(_, next)| next.as_str()))
+                .or_else(|| lines.peek().map(|(_, next)| next.as_str()))
                 .map(str::trim);
             if let Some(test) = tests.iter_mut().find(|test| test.at("id") == path) {
                 *test.at_mut("failure") =
@@ -576,22 +575,16 @@ mod tests {
             .env("CARGO_TARGET_DIR", concat!(env!("CARGO_MANIFEST_DIR"), "/target/fixtures"))
             .output()
             .unwrap();
-        let recs: Vec<(String, Record)> = String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .enumerate()
-            .map(|(i, line)| {
-                (
-                    format!("p@{i}"),
-                    Record {
-                        ts: 0,
-                        source: Source::Stdout,
-                        level: Cargo.classify(Source::Stdout, line).0,
-                        line: line.into(),
-                    },
-                )
-            })
-            .collect();
-        let results = Cargo.results(&target, &Ctx::default(), &recs).unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let recs = text.lines().map(|line| Record {
+            ts: 0,
+            source: Source::Stdout,
+            level: Cargo.classify(Source::Stdout, line).0,
+            line: line.into(),
+        });
+        let log = log_of("cargo-test", recs);
+        let results =
+            Cargo.results(&target, &Ctx { log: log.clone(), ..Default::default() }).unwrap();
         assert_eq!(results["sep"], "::");
         let tests = results["tests"].as_array().unwrap();
         let by = |id: &str| {
@@ -614,12 +607,11 @@ mod tests {
             (&failure["file"], &failure["line"], &failure["message"]),
             (&"src/lib.rs".into(), &15_i32.into(), &"assertion `left == right` failed".into())
         );
-        let panic = recs
-            .iter()
+        let panic = logs::records(&log)
             .find(|(cursor, _)| failure["cursor"] == cursor.as_str())
-            .map(|(_, record)| record.line.as_str());
+            .map(|(_, record)| record.line);
         assert!(
-            panic.is_some_and(|line| line.contains("panicked at src/lib.rs:15:9:")),
+            panic.as_ref().is_some_and(|line| line.contains("panicked at src/lib.rs:15:9:")),
             "the cursor is the panic's record: {panic:?}"
         );
         assert_eq!(tests.len(), 3);

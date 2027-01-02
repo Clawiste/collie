@@ -1,8 +1,8 @@
 use super::exec::inherit_stdio_only;
-use super::history::{HISTORY, read_history, records};
+use super::history::{HISTORY, read_history};
 use super::{At as _, Shared, common_dir, git, now_ms, repo_of, unix_ms, worktree};
 use crate::eco::{self, Level, Source, Target};
-use crate::logs::Record;
+use crate::logs::{self, Record};
 use serde_json::{Value, json};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -72,16 +72,25 @@ fn resolve(
 /// error record that isn't xcodebuild's `** … FAILED **` banner (a signing error, a crashed
 /// compiler), else the banner, so a failed build never reads as clean.
 pub(super) fn build_problems(
-    recs: &[(String, Record)],
+    recs: impl IntoIterator<Item = (String, Record)>,
     dir: &Path,
     root: &Path,
     build_only: bool,
     failed: bool,
 ) -> Vec<Value> {
     let (mut tracked, mut seen, mut items) = (None, HashSet::new(), vec![]);
-    for (cursor, record) in recs.iter().filter(|(_, record)| {
+    let mut first: Option<(String, String)> = None;
+    for (cursor, record) in recs.into_iter().filter(|(_, record)| {
         record.level >= Level::Warn && (!build_only || record.source == Source::Build)
     }) {
+        if record.source == Source::Build
+            && record.level == Level::Error
+            && first.as_ref().is_none_or(|(_, line)| {
+                eco::failed_banner(line) && !eco::failed_banner(&record.line)
+            })
+        {
+            first = Some((cursor.clone(), record.line.clone()));
+        }
         let Some(mut i) = eco::diagnostic(&record.line) else {
             continue;
         };
@@ -98,21 +107,10 @@ pub(super) fn build_problems(
         }
     }
     if failed && !items.iter().any(|i| i.at("kind") == "error") {
-        let errors: Vec<&(String, Record)> = recs
-            .iter()
-            .filter(|(_, record)| record.source == Source::Build && record.level == Level::Error)
-            .collect();
-        let first = errors
-            .iter()
-            .find(|(_, record)| !eco::failed_banner(&record.line))
-            .or_else(|| errors.first());
         let (cursor, message) = first.map_or_else(
             || (Value::Null, "the build failed".to_owned()),
-            |(cursor, record)| {
-                (
-                    cursor.as_str().into(),
-                    record.line.lines().next().unwrap_or_default().trim().to_owned(),
-                )
+            |(cursor, line)| {
+                (cursor.into(), line.lines().next().unwrap_or_default().trim().to_owned())
             },
         );
         items.push(json!({
@@ -138,7 +136,8 @@ pub(super) async fn save_problems(
     if target.kind == "exec" {
         return;
     }
-    let (log, pid, dir) = (daemon.log_path(id), id.to_owned(), target.dir.clone());
+    let (log, dir) = (daemon.log_path(id), target.dir.clone());
+    let kept = daemon.lock().procs.iter().any(|proc| proc.id == id);
     let found = task::spawn_blocking(move || {
         let root = worktree(&dir);
         let real_root = fs::canonicalize(&root).unwrap_or(root);
@@ -146,9 +145,9 @@ pub(super) async fn save_problems(
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|(path, _)| *path != real_root);
-        build_problems(&records(&log, &pid), &dir, &real_root, build_only, failed)
+        kept.then(|| build_problems(logs::records(&log), &dir, &real_root, build_only, failed))
     });
-    let Ok(items) = found.await else { return };
+    let Ok(Some(items)) = found.await else { return };
     let mut counts = json!({"error": 0_i32, "warning": 0_i32, "lint": 0_i32});
     for i in &items {
         let kind = i["kind"].as_str().unwrap_or("warning");
@@ -637,10 +636,13 @@ mod tests {
     use crate::daemon::leases::{Lease, Leases};
     use crate::daemon::testkit::*;
     use crate::logs::LogFile;
+    use std::fs::File;
     use std::slice;
     use std::sync::Arc;
+    use std::time::Duration;
     use tokio::sync::Notify;
     use tokio::sync::broadcast;
+    use tokio::time;
 
     #[test]
     fn problems_stand_until_their_file_is_rebuilt_and_merge_across_targets() {
@@ -721,7 +723,7 @@ mod tests {
             rec(Source::Build, "/elsewhere/DerivedData/B.swift:1:1: warning: theirs"),
             rec(Source::Stdout, "Sources/C.swift:1:1: warning: the app's own output"),
         ];
-        let items = build_problems(&recs, &root, &root, true, false);
+        let items = build_problems(recs.clone(), &root, &root, true, false);
         let found = items
             .iter()
             .map(|i| (i["path"].clone(), i["resolved"].clone(), i["line"].clone()))
@@ -735,7 +737,7 @@ mod tests {
             "a repeat is one; the same message on another line isn't"
         );
         assert_eq!(
-            build_problems(&recs, &root, &root, false, false).len(),
+            build_problems(recs, &root, &root, false, false).len(),
             3,
             "a task without a build: all its output"
         );
@@ -762,7 +764,15 @@ mod tests {
             offload: None,
             profile: None,
         };
-        save_problems(&daemon, "gone", &target, true, false).await;
+        // Opening a pipe to read it never ends here, so this shows that nothing does.
+        let made = Command::new("mkfifo").arg(daemon.log_path("gone")).status();
+        assert!(made.expect("this test needs mkfifo").success());
+        let saving = save_problems(&daemon, "gone", &target, true, false);
+        let saved = time::timeout(Duration::from_secs(20), saving).await;
+        if saved.is_err() {
+            drop(File::options().read(true).write(true).open(daemon.log_path("gone")).unwrap());
+        }
+        assert!(saved.is_ok(), "the log of a run that is gone isn't read");
         assert!(!logs.join("gone.problems.json").exists());
     }
 
@@ -790,7 +800,7 @@ mod tests {
             ),
             rec("p@2", Level::Error, "** TEST BUILD FAILED **"),
         ];
-        let items = build_problems(&signing, &root, &root, true, true);
+        let items = build_problems(signing.clone(), &root, &root, true, true);
         let fileless: Vec<_> = items
             .iter()
             .filter(|i| i["path"] == "")
@@ -801,14 +811,20 @@ mod tests {
             [(json!("error"), Value::Null, json!("p@1"))],
             "the first error line, not the banner: {items:#?}"
         );
-        let banner = build_problems(&signing[2..], &root, &root, true, true);
+        let banner = build_problems([signing[2].clone()], &root, &root, true, true);
         assert_eq!(
             (banner.len(), &banner[0]["message"]),
             (1, &json!("** TEST BUILD FAILED **")),
             "the banner when it is all there is"
         );
+        let after = [signing[2].clone(), signing[1].clone()];
+        assert_eq!(
+            build_problems(after, &root, &root, true, true)[0]["cursor"],
+            "p@1",
+            "an error after the banner still says why"
+        );
         assert!(
-            build_problems(&signing, &root, &root, true, false)
+            build_problems(signing.clone(), &root, &root, true, false)
                 .iter()
                 .all(|i| i["path"] != ""),
             "a build that succeeded: a stray error line is no item"
@@ -818,7 +834,7 @@ mod tests {
             signing[2].clone(),
         ];
         assert_eq!(
-            build_problems(&placed, &root, &root, true, true).len(),
+            build_problems(placed, &root, &root, true, true).len(),
             1,
             "a filed error already says why"
         );

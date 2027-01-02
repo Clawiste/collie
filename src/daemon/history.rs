@@ -1,7 +1,7 @@
 use super::methods::tell;
 use super::update::{closed, moving};
 use super::{At as _, Proc, Shared, coded, newest, now_ms, toplevel};
-use crate::logs::{self, Filter, Record};
+use crate::logs::{self, Filter};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -10,6 +10,7 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 use std::thread;
@@ -19,6 +20,8 @@ use tokio::sync::broadcast;
 use tokio::task;
 
 const TAIL: usize = 200;
+/// How many bytes of a log `follow` reads at a time.
+const PIECE: usize = 256 * 1024;
 /// Run logs older than this go, then the oldest while they take more than `LOG_BYTES`; see `prune`.
 const LOG_AGE: Duration = Duration::from_hours(168);
 const LOG_BYTES: u64 = 500 * 1024 * 1024;
@@ -149,21 +152,6 @@ pub(super) fn record(dir: &Path, proc: &Proc) {
     }
 }
 
-/// Process `id`'s log records, each with its cursor.
-pub(super) fn records(log: &Path, id: &str) -> Vec<(String, Record)> {
-    let bytes = fs::read(log).unwrap_or_default();
-    let (mut recs, mut off) = (vec![], 0);
-    for line in bytes.split(|&byte| byte == b'\n') {
-        if let Ok(record) = serde_json::from_slice::<Record>(line) {
-            recs.push((logs::cursor(id, off), record));
-        }
-        off = off
-            .saturating_add(u64::try_from(line.len()).unwrap_or(u64::MAX))
-            .saturating_add(1);
-    }
-    recs
-}
-
 fn filter_of(params: &Value) -> Result<Filter> {
     let grep = params["grep"].as_str().map(|re| {
         regex::Regex::new(re)
@@ -212,8 +200,7 @@ pub(super) fn read_logs(
     }
     if let Some(cursor) = params["since"].as_str() {
         let (id, off) = logs::parse_cursor(cursor)?;
-        let (mut recs, end) = logs::read(&daemon.log_path(&id), off)?;
-        recs.retain(|record| filter.keep(record));
+        let (recs, end) = logs::read(&daemon.log_path(&id), off, &filter)?;
         let mut reply = json!({"records": recs, "cursor": logs::cursor(&id, end)});
         if let Some(latest) = newer_run(daemon, &id) {
             *reply.at_mut("stale") = json!({"process": id, "latest": latest});
@@ -248,14 +235,11 @@ pub(super) fn read_logs(
     };
     let path = daemon.log_path(&id);
     if params["mark"] == true {
-        return Ok(json!({"cursor": logs::cursor(&id, logs::read(&path, 0)?.1)}));
+        return Ok(json!({"cursor": logs::cursor(&id, logs::tail(&path, 0, &filter)?.1)}));
     }
     let whole_run = all || params["after"].is_u64() && params["tail"].is_null();
     let (recs, end) = if whole_run {
-        logs::read(&path, 0).map(|(mut recs, end)| {
-            recs.retain(|record| filter.keep(record));
-            (recs, end)
-        })?
+        logs::read(&path, 0, &filter)?
     } else {
         logs::tail(&path, tail_of(params), &filter)?
     };
@@ -307,7 +291,7 @@ pub(super) async fn follow(
 ) -> Result<Value> {
     let mut rx = daemon.tx.subscribe();
     let mut cut = pin!(closed(daemon));
-    let filter = filter_of(params)?;
+    let filter = Arc::new(filter_of(params)?);
     let here = if params["target"].is_string() {
         let dir = cwd.to_path_buf();
         task::spawn_blocking(move || toplevel(&dir)).await?
@@ -336,15 +320,14 @@ pub(super) async fn follow(
                 }
             },
         )?;
-        let page = logs::page(&daemon.log_path(&id), 0, usize::MAX)?;
-        let mut kept = page.records.iter().rev().filter(|(record, _)| filter.keep(record));
-        let start = kept.nth(tail_of(params)).map_or(0, |(_, after)| *after);
+        let (path, n, kept) = (daemon.log_path(&id), tail_of(params), Arc::clone(&filter));
+        let start = task::spawn_blocking(move || logs::tail_start(&path, n, &kept)).await??;
         (id, start)
     };
     loop {
         let path = daemon.log_path(&id);
-        if fs::metadata(&path)?.len() >= off {
-            let page = logs::page(&path, off, usize::MAX)?;
+        if fs::metadata(&path)?.len() > off {
+            let page = task::spawn_blocking(move || logs::page(&path, off, PIECE)).await??;
             for (record, after) in page.records.iter().filter(|(record, _)| filter.keep(record)) {
                 tell(daemon, w, &json!({"event": "log", "data": record}), None).await?;
                 if daemon.lock().swap.closed() {
@@ -352,6 +335,9 @@ pub(super) async fn follow(
                 }
             }
             off = page.end;
+            if page.more {
+                continue;
+            }
         }
         // Moves on to the newest process once the old one's output is drained and read to the end.
         if params["since"].is_null()
@@ -417,7 +403,6 @@ mod tests {
     use crate::daemon::leases::Leases;
     use crate::daemon::testkit::*;
     use crate::daemon::{Coded, Daemon};
-    use std::sync::Arc;
     use tokio::sync::Notify;
 
     #[test]

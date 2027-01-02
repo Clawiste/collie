@@ -1,5 +1,5 @@
 use super::feed::{MESSAGE, PROTOCOL, Reader, ascii};
-use super::methods::{answer, call};
+use super::methods::{aside, call, frame};
 use super::update::working;
 use super::{At as _, Daemon, Shared, coded};
 use crate::builds;
@@ -124,26 +124,29 @@ async fn line(reader: &mut (impl AsyncBufRead + Unpin)) -> io::Result<Option<Res
 
 /// Sends `message`; an answer longer than a message may be goes as `{"id", "part", "more"}`, whose
 /// parts joined are its JSON.
-async fn write(out: &mut (impl AsyncWrite + Unpin), message: &Value) -> Result<()> {
-    let text = ascii(message);
-    let mut wire = String::new();
-    if text.len() < MESSAGE {
-        wire = text;
-        wire.push('\n');
-    } else {
-        // A quote or backslash takes two bytes once more inside a string.
-        let parts: Vec<&[u8]> =
-            text.as_bytes().chunks(MESSAGE.div_euclid(2).saturating_sub(1024)).collect();
-        for (index, part) in parts.iter().enumerate() {
-            let more = index.saturating_add(1) < parts.len();
-            let row = json!({
-                "id": message.at("id"),
-                "part": String::from_utf8_lossy(part),
-                "more": more
-            });
-            _ = writeln!(wire, "{row}");
+async fn write(out: &mut (impl AsyncWrite + Unpin), message: Value) -> Result<()> {
+    let wire = aside(move || {
+        let text = ascii(&message);
+        let mut wire = String::new();
+        if text.len() < MESSAGE {
+            wire = text;
+            wire.push('\n');
+        } else {
+            // A quote or backslash takes two bytes once more inside a string.
+            let parts: Vec<&[u8]> =
+                text.as_bytes().chunks(MESSAGE.div_euclid(2).saturating_sub(1024)).collect();
+            for (index, part) in parts.iter().enumerate() {
+                let more = index.saturating_add(1) < parts.len();
+                let row = json!({
+                    "id": message.at("id"),
+                    "part": String::from_utf8_lossy(part),
+                    "more": more
+                });
+                _ = writeln!(wire, "{row}");
+            }
         }
-    }
+        wire
+    });
     time::timeout(PATIENCE, async {
         out.write_all(wire.as_bytes()).await?;
         out.flush().await
@@ -180,9 +183,9 @@ async fn connection(daemon: Shared, stream: TcpStream, expected: &str) -> Result
     let mut reader = match opened {
         Ok(reader) => reader,
         Err(err) => {
-            let mut refusal = answer(&daemon, &Value::Null, Err(err));
+            let mut refusal = frame(&daemon, &Value::Null, Err(err));
             *refusal.at_mut("protocol") = PROTOCOL.into();
-            return write(&mut out, &refusal).await;
+            return write(&mut out, refusal).await;
         }
     };
     let (answered, mut answers) = mpsc::channel(MOST);
@@ -202,10 +205,10 @@ async fn connection(daemon: Shared, stream: TcpStream, expected: &str) -> Result
             let message = tokio::select! {
                 message = reader.next(&daemon) => message,
                 Some(asking) = requests.recv(), if running < MOST => match asking {
-                    Err(err) => answer(&daemon, &Value::Null, Err(err)),
+                    Err(err) => frame(&daemon, &Value::Null, Err(err)),
                     Ok(request) if request.at("method") == "follow" => {
                         let done = reader.follow(&daemon, request.at("params").at("logs"));
-                        answer(&daemon, request.at("id"), done.map(|()| json!({})))
+                        frame(&daemon, request.at("id"), done.map(|()| json!({})))
                     }
                     Ok(request) => {
                         running = running.saturating_add(1);
@@ -225,7 +228,7 @@ async fn connection(daemon: Shared, stream: TcpStream, expected: &str) -> Result
                                     working(&owned, method, params, reply.closed(), work).await
                                 }
                             };
-                            drop(reply.send(answer(&owned, request.at("id"), result)).await);
+                            drop(reply.send(frame(&owned, request.at("id"), result)).await);
                         }));
                         continue;
                     }
@@ -236,7 +239,7 @@ async fn connection(daemon: Shared, stream: TcpStream, expected: &str) -> Result
                 }
                 _ = silence.tick() => reader.heartbeat(&daemon),
             };
-            write(&mut out, &message).await?;
+            write(&mut out, message).await?;
             silence.reset();
         }
     };
@@ -254,8 +257,11 @@ mod tests {
     use crate::daemon::testkit::*;
     use std::os::fd::AsFd as _;
     use std::sync::Mutex;
-    use tokio::io::split;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{sink, split};
+    use tokio::runtime::Builder;
     use tokio::sync::{Notify, broadcast};
+    use tokio::task;
     use tokio::time::Instant;
 
     fn quiet() -> Shared {
@@ -281,7 +287,7 @@ mod tests {
         let (read_half, mut out) = split(near);
         let mut input = BufReader::new(read_half).lines();
         let greeting = json!({"protocol": PROTOCOL, "token": "secret"});
-        write(&mut out, &greeting).await.unwrap();
+        write(&mut out, greeting).await.unwrap();
         let hello: Value =
             serde_json::from_str(&input.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(hello["reset"], true, "{hello}");
@@ -290,12 +296,41 @@ mod tests {
             time::sleep(*pause).await;
             let params = json!({"since": hello["cursor"], "timeout_ms": 600_000_i32});
             let slow = json!({"id": 1_i32, "method": "events", "params": params});
-            write(&mut out, &slow).await.unwrap();
+            write(&mut out, slow).await.unwrap();
         }
         let next: Value = serde_json::from_str(&input.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(next["cursor"], hello["cursor"], "nothing changed: {next}");
         assert!(next["id"].is_null(), "the requests still wait: {next}");
         started.elapsed()
+    }
+
+    #[test]
+    fn others_are_served_while_a_big_message_is_put_together() {
+        let rt = Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let (writing, seen) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (now, saw) = (Arc::clone(&writing), Arc::clone(&seen));
+        drop(rt.spawn(async move {
+            loop {
+                if now.load(Ordering::SeqCst) {
+                    saw.store(true, Ordering::SeqCst);
+                }
+                task::yield_now().await;
+            }
+        }));
+        let served = Arc::clone(&seen);
+        let sending = rt.spawn(async move {
+            let started = Instant::now();
+            while !served.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(20) {
+                let message = json!({"id": 1_i32, "result": vec![json!({"line": "x"}); 50_000]});
+                writing.store(true, Ordering::SeqCst);
+                write(&mut sink(), message).await.unwrap();
+                writing.store(false, Ordering::SeqCst);
+                task::yield_now().await;
+            }
+        });
+        rt.block_on(sending).unwrap();
+        rt.shutdown_background();
+        assert!(seen.load(Ordering::SeqCst), "the other task of the one worker never ran");
     }
 
     #[tokio::test]
@@ -318,7 +353,7 @@ mod tests {
         let daemon = quiet();
         let served = tokio::spawn(async move { drop(connection(daemon, far, "secret").await) });
         let greeting = json!({"protocol": PROTOCOL, "token": "secret"});
-        write(&mut near, &greeting).await.unwrap();
+        write(&mut near, greeting).await.unwrap();
         let mut input = BufReader::new(near).lines();
         assert!(input.next_line().await.unwrap().is_some(), "the hello is answered");
         served.abort();

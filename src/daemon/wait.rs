@@ -7,13 +7,17 @@ use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::pin::pin;
 use std::time::{Duration, Instant};
+use tokio::task;
 use tokio::time::sleep;
 
 /// `wait`'s error once its deadline passed: what `id` is still doing, and what it waits for when
 /// queued.
-fn timeout_error(daemon: &Shared, id: &str, proc: &Proc) -> anyhow::Error {
-    let last = logs::tail(&daemon.log_path(id), 1, &Filter::default())
+async fn timeout_error(daemon: &Shared, id: &str, proc: &Proc) -> anyhow::Error {
+    let path = daemon.log_path(id);
+    let last = task::spawn_blocking(move || logs::tail(&path, 1, &Filter::default()))
+        .await
         .ok()
+        .and_then(Result::ok)
         .and_then(|(records, _)| records.into_iter().next());
     let last_line = last.map_or_else(
         || "\u{2014}".to_owned(),
@@ -127,7 +131,7 @@ pub(super) async fn wait(
             bail!(coded("no_port", format!("{id} holds no dibs on a port")));
         }
         if deadline.is_some_and(|dl| Instant::now() >= dl) {
-            return Err(timeout_error(daemon, id, &proc));
+            return Err(timeout_error(daemon, id, &proc).await);
         }
         tokio::select! {
             () = sleep(Duration::from_millis(100)) => {}
