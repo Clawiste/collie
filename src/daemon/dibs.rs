@@ -226,6 +226,7 @@ mod tests {
     use crate::daemon::feed::Feed;
     use crate::daemon::testkit::*;
     use crate::daemon::{Coded, Daemon};
+    use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use std::thread;
     use tokio::sync::{Notify, broadcast};
@@ -245,22 +246,32 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_port_handed_over_as_the_wait_times_out_is_granted_not_leaked() {
         let daemon = daemon();
+        // Not one of `PORTS`: another program may take one of those before the waiter gets it.
+        let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
         let first = daemon
             .lock()
             .leases
-            .acquire(Ask { holder: "host:a", ..Default::default() }, false, 0)
+            .acquire(
+                Ask {
+                    holder: "host:a",
+                    preferred: Some(port),
+                    ..Default::default()
+                },
+                false,
+                0,
+            )
             .unwrap();
         let mut events = daemon.tx.subscribe();
         let waiting = tokio::spawn({
             let shared = Arc::clone(&daemon);
-            let params = json!({"preferred": first.port, "wait": true, "timeout_ms": 300_u64});
+            let params = json!({"preferred": first.port, "wait": true, "timeout_ms": 2_000_u64});
             async move { acquire(&shared, &params, "host:b").await }
         });
         drop(events.recv().await);
         let releasing = Arc::clone(&daemon);
         task::spawn_blocking(move || {
             let mut st = releasing.lock();
-            thread::sleep(Duration::from_secs(1));
+            thread::sleep(Duration::from_secs(3));
             drop(st.leases.release(first.id, now_ms()));
         })
         .await
