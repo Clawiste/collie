@@ -28,7 +28,8 @@ you do any of these, once per session:
 ## Rules
 
 - Check `collie status` before `run`; use a running process (logs, port) rather than start another.
-- Never pass `--take` unless the user asked: it stops another holder's process.
+- Never pass `--take` unless the user asked: it stops another holder's process, or releases or renews
+  their dib.
 - Build, run and test only through collie (`collie run <target>`, `collie exec`), not in your shell.
 - Always pass `--name` to `exec`, and always name the target on `stop`.
 - For a one-shot command, `run/exec --wait`; on exit 124 run the `continue:` line it prints.
@@ -305,6 +306,9 @@ nothing else changes: `wait`, `logs` (paths are this machine's), `tests`, `probl
 - Do not pass `--take` to stop another holder's process unless the user asked you to.
 - Need a port for something collie does not run? `collie dibs acquire port --json`, and
   `collie dibs release <id>` when done. Dibs expire after 2h unless you `collie dibs renew <id>`.
+  Both fail with code `held` on a dib that someone else holds: check the number. Outside herdr and
+  Claude Code, each new shell counts as someone else, even in one script: set the same
+  `COLLIE_HOLDER` for `acquire`, `renew` and `release`.
 
 ## Exec and tasks
 

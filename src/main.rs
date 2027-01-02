@@ -484,10 +484,16 @@ enum LeaseCmd {
         /// The build dibs this process holds, instead of an id.
         #[arg(long, conflicts_with = "id")]
         pid: Option<u32>,
+        /// Release it from another holder too, stopping their process that uses it.
+        #[arg(long, conflicts_with = "pid")]
+        take: bool,
     },
     /// Extend its TTL (2h) from now.
     Renew {
         id: u64,
+        /// Renew it for another holder too, who keeps it.
+        #[arg(long)]
+        take: bool,
     },
     List,
 }

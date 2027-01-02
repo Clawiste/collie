@@ -199,8 +199,52 @@ pub(super) async fn expire_leases(daemon: Shared) -> ! {
     }
 }
 
-/// `lease.release`: drops dibs `params["id"]`, or with `pid` the build dibs that process holds.
-pub(super) async fn release(daemon: &Shared, params: &Value) -> Result<Value> {
+/// Err while someone other than `holder` holds dibs `id`, unless `params["take"]`; `verb` is what
+/// was asked for.
+fn refuse(leases: &Leases, id: u64, params: &Value, holder: &str, verb: &str) -> Result<()> {
+    if let (Some(lease), false) = (
+        leases.held.iter().find(|lease| lease.id == id && lease.holder != holder),
+        params["take"] == true,
+    ) {
+        let what = match (&lease.simulator, &lease.device, lease.port) {
+            (Some(sim), ..) => format!("simulator {}", sim.device),
+            (None, Some(dev), _) => format!("device {}", dev.name),
+            (None, None, Some(port)) if lease.service.is_some() => {
+                format!("{} :{port}", lease.resource)
+            }
+            (None, None, Some(port)) => format!("port {port}"),
+            (None, None, None) => {
+                format!("build slot {}", lease.name.as_deref().unwrap_or_default())
+            }
+        };
+        bail!(coded(
+            "held",
+            format!(
+                "dibs {id} ({}) is held by {}; pass --take to {verb} it anyway",
+                what.trim_end(),
+                who(&lease.holder, lease.agent.as_deref())
+            )
+        ));
+    }
+    Ok(())
+}
+
+/// `lease.renew`: gives dibs `params["id"]` its whole TTL again.
+pub(super) fn renew(daemon: &Shared, params: &Value, holder: &str) -> Result<Value> {
+    let id = params["id"].as_u64().context("missing dibs id")?;
+    let lease = {
+        let mut st = daemon.lock();
+        refuse(&st.leases, id, params, holder, "renew")?;
+        st.leases.renew(id, now_ms())
+    }
+    .ok_or_else(|| coded("not_found", format!("no dibs {id}")))?;
+    daemon.changed();
+    Ok(json!(lease))
+}
+
+/// `lease.release`: drops dibs `params["id"]`, or with `pid` the build dibs that process holds,
+/// whoever asks.
+pub(super) async fn release(daemon: &Shared, params: &Value, holder: &str) -> Result<Value> {
     let gone = if let Some(pid) = params["pid"].as_u64() {
         let gone = drop_leases(daemon, |ls| {
             ls.remove(|lease| lease.pid.is_some_and(|x| u64::from(x) == pid), now_ms())
@@ -213,7 +257,17 @@ pub(super) async fn release(daemon: &Shared, params: &Value) -> Result<Value> {
         gone
     } else {
         let id = params["id"].as_u64().context("missing dibs id")?;
-        let gone = drop_leases(daemon, |ls| ls.release(id, now_ms())).await;
+        let mut refused = Ok(());
+        let gone = drop_leases(daemon, |ls| {
+            refused = refuse(ls, id, params, holder, "release");
+            if refused.is_ok() {
+                ls.release(id, now_ms())
+            } else {
+                vec![]
+            }
+        })
+        .await;
+        refused?;
         ensure!(!gone.is_empty(), coded("not_found", format!("no dibs {id}")));
         gone
     };
@@ -288,6 +342,41 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["host:b"]
         );
+    }
+
+    #[test]
+    fn a_refused_release_names_the_dib_and_its_holder() {
+        let sim = json!({"udid": "U1", "name": "collie web", "device": "iPhone 17",
+            "runtime": "iOS 26.5"});
+        let phone = json!({"udid": "U2", "name": "Jan's iPhone", "device": "iPhone 17 Pro",
+            "runtime": "iOS 26.5"});
+        let service = json!({"image": "postgres", "container": "c1", "url": "postgres://"});
+        for (extra, what) in [
+            (json!({"resource": "port", "port": 3001_i32}), "port 3001"),
+            (json!({"resource": "simulator", "simulator": sim}), "simulator iPhone 17"),
+            (json!({"resource": "device", "device": phone}), "device Jan's iPhone"),
+            (
+                json!({"resource": "postgres", "port": 54_320_i32, "service": service}),
+                "postgres :54320",
+            ),
+            (json!({"resource": "build", "name": "app#7"}), "build slot app#7"),
+            (json!({"resource": "build"}), "build slot"),
+        ] {
+            let mut lease = json!({"id": 3_i32, "holder": "w1:p2", "agent": "claude",
+                "acquired_at": 0_i32, "expires_at": 0_i32});
+            lease.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let leases = Leases {
+                held: vec![serde_json::from_value(lease).unwrap()],
+                ..Leases::default()
+            };
+            let err = refuse(&leases, 3, &json!({}), "w1:p9", "release").unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "dibs 3 ({what}) is held by w1:p2 (claude); pass --take to release it anyway"
+                )
+            );
+        }
     }
 
     #[tokio::test]

@@ -364,7 +364,7 @@ impl App {
                     let done = format!("renewed {label} for 2h");
                     ("lease.renew", format!("renewing {label}"), done)
                 };
-                self.send_action(method, json!({"id": id}), doing, done);
+                self.send_action(method, json!({"id": id, "take": true}), doing, done);
             }
             Act::Targets
             | Act::Pin(_)

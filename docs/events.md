@@ -90,6 +90,8 @@ Requests go over the same connection and are answered by `id`, between the messa
   that stream (`subscribe`, and `logs` with `follow`): the messages take their place.
 - `run`, `build` and `exec` take the terminal to show with the process as `"terminal":"…"` in their
   `params`. The CLI fills it in from `HC_TERMINAL_ID`; over the port you pass it yourself.
+- `lease.release` and `lease.renew` of a dib that another `holder` has are refused with code `held`,
+  unless their `params` have `"take":true`.
 - `run`, `build`, `exec` and dibs on a simulator or a database also take `"within":"…"`, the id of
   the run they are asked for from. The CLI fills it in from `COLLIE_RUN`, which collie sets in every
   command it runs. While an update waits for that run, the request isn't held.
