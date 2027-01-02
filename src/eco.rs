@@ -1,6 +1,5 @@
 use crate::daemon::Coded;
 use crate::daemon::coded;
-use crate::logs::Record;
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -164,10 +163,10 @@ pub(crate) trait Ecosystem: Sync {
     fn launched(&self, _src: Source, _line: &str) -> bool {
         false
     }
-    /// An ended test run's results, from its log `recs` (each with its cursor) or files beside
-    /// `ctx.log`: `{"sep": <id separator>, "tests": [{"id", "name", "status", "duration_ms",
-    /// "failure": {"message", "file", "line", "cursor"} | null}]}`. None when there are none.
-    fn results(&self, _t: &Target, _ctx: &Ctx, _recs: &[(String, Record)]) -> Option<Value> {
+    /// An ended test run's results, from its log `ctx.log` or files beside it: `{"sep": <id
+    /// separator>, "tests": [{"id", "name", "status", "duration_ms", "failure": {"message",
+    /// "file", "line", "cursor"} | null}]}`. None when there are none.
+    fn results(&self, _t: &Target, _ctx: &Ctx) -> Option<Value> {
         None
     }
     /// `args` that make `target` run only the tests `ids` (from `results`; a group's ends in its

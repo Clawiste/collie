@@ -22,7 +22,8 @@ collie run lint     # clippy, rustdoc, cargo-deny, typos, cspell, shellcheck, ac
 
 Without collie installed, `scripts/checks.sh fmt`, `format` and `lint` run the same checks.
 
-The tests also need `git`, `rsync`, `zsh`, `python3` and `lsof`, and fail without them.
+The tests also need `git`, `rsync`, `zsh`, `python3`, `lsof` and `mkfifo`, and fail without them.
+`$USER` must be set too; a container may not set it.
 
 Run your dev build against an isolated daemon so it doesn't disturb the one you're using:
 

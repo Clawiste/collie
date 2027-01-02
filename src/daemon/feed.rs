@@ -1,3 +1,4 @@
+use super::methods::aside;
 use super::{At as _, Daemon, coded, now_ms};
 use crate::logs;
 use anyhow::{Result, ensure};
@@ -222,7 +223,7 @@ impl Reader {
         for id in &wanted {
             ensure!(logs::names_log(id), coded("bad_request", format!("bad process id {id:?}")));
             if self.logs.iter().chain(&added).all(|tail| tail.id != *id) {
-                let offset = logs::last(&daemon.log_path(id), self.tail)?;
+                let offset = aside(|| logs::last(&daemon.log_path(id), self.tail))?;
                 added.push(Tail { id: (*id).to_owned(), offset });
             }
         }
@@ -473,7 +474,10 @@ mod tests {
     use crate::eco::{Level, Source};
     use crate::logs::{LogFile, Record};
     use std::collections::HashSet;
-    use std::sync::Arc;
+    use std::fs::File;
+    use std::process::Command;
+    use std::sync::{Arc, mpsc};
+    use tokio::runtime;
     use tokio::sync::{Notify, broadcast};
 
     fn daemon() -> Shared {
@@ -524,6 +528,28 @@ mod tests {
             .flatten()
             .map(|row| row["id"].as_str().unwrap_or_else(|| row.as_str().unwrap()))
             .collect()
+    }
+
+    #[test]
+    fn a_log_read_for_its_tail_keeps_nobody_else_waiting() {
+        let daemon = daemon();
+        // Opening a pipe to read it waits until someone opens it to write.
+        let path = daemon.log_path("p");
+        let made = Command::new("mkfifo").arg(&path).status();
+        assert!(made.expect("this test needs mkfifo").success());
+        let rt = runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap();
+        let (done, other) = mpsc::channel();
+        let (at, started) = mpsc::channel();
+        let opening = rt.spawn(async move {
+            at.send(()).unwrap();
+            Reader::open(&daemon, &json!({"logs": ["p"], "tail": 1_000_000_i32})).is_ok()
+        });
+        started.recv_timeout(Duration::from_secs(20)).unwrap();
+        drop(rt.spawn(async move { done.send(()) }));
+        let served = other.recv_timeout(Duration::from_secs(20));
+        drop(File::options().read(true).write(true).open(&path).unwrap());
+        assert!(served.is_ok(), "another client waits for the log to be read");
+        assert!(rt.block_on(opening).unwrap());
     }
 
     #[tokio::test]

@@ -7,7 +7,7 @@ use super::{
 };
 use crate::daemon::At as _;
 use crate::daemon::{coded, inherit_stdio_only};
-use crate::logs::Record;
+use crate::logs;
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -487,7 +487,7 @@ impl Ecosystem for Xcode {
 
     /// From the run's result bundle, which is deleted after (it reaches tens of MB: package schemes
     /// collect coverage).
-    fn results(&self, target: &Target, ctx: &Ctx, recs: &[(String, Record)]) -> Option<Value> {
+    fn results(&self, target: &Target, ctx: &Ctx) -> Option<Value> {
         let bundle = ctx.log.with_extension("xcresult");
         if target.kind != "test" || !bundle.exists() {
             return None;
@@ -511,7 +511,8 @@ impl Ecosystem for Xcode {
         let out = inherit_stdio_only(&mut cmd).output();
         drop(fs::remove_dir_all(&bundle));
         let ran = out.ok().filter(|output| output.status.success())?;
-        let tests = xcresult_tests(&serde_json::from_slice(&ran.stdout).ok()?, recs);
+        let found = serde_json::from_slice(&ran.stdout).ok()?;
+        let tests = xcresult_tests(&found, logs::records(&ctx.log));
         (!tests.is_empty()).then(|| json!({"sep": "/", "tests": tests}))
     }
 }

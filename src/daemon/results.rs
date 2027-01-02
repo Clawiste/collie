@@ -1,4 +1,4 @@
-use super::history::{HISTORY, of_worktree, read_history, records};
+use super::history::{HISTORY, of_worktree, read_history};
 use super::{At as _, Shared, coded};
 use crate::eco::{Ctx, Ecosystem, Target};
 use crate::logs;
@@ -68,11 +68,7 @@ pub(super) async fn save_results(
     ctx: Ctx,
     partial: bool,
 ) {
-    let pid = id.to_owned();
-    let read = task::spawn_blocking(move || {
-        let recs = records(&ctx.log, &pid);
-        eco.results(&target, &ctx, &recs)
-    });
+    let read = task::spawn_blocking(move || eco.results(&target, &ctx));
     let Ok(Some(mut results)) = read.await else {
         return;
     };

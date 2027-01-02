@@ -8,7 +8,8 @@ use super::xcode::{boot_first, failing};
 use super::{
     Cargo, Ctx, Ecosystem, Ios, Level, Platform, Resource, Source, Target, Xcode, port_need,
 };
-use crate::logs::Record;
+use crate::daemon::At as _;
+use crate::logs::{self, Record};
 use anyhow::{Context as _, Result};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -19,14 +20,14 @@ use std::process::Command;
 /// bundle (an exec's `xcodebuild test`, `tuist test`). An `XCTest` case's id is `Mod/Class/test()`,
 /// as the result bundle names it; a Swift Testing test's is its printed name, the console naming no
 /// suite. A failure is the first other error record naming the test.
-fn console_xctests(recs: &[(String, Record)]) -> Vec<Value> {
-    let lines: Vec<(&str, Level, String)> = recs
-        .iter()
-        .filter(|(_, record)| record.source != Source::Build)
-        .map(|(cursor, record)| (cursor.as_str(), record.level, plain(&record.line)))
-        .collect();
-    let mut tests = vec![];
-    for (_, _, line) in &lines {
+fn console_xctests(log: &Path) -> Vec<Value> {
+    let lines = || {
+        logs::records(log)
+            .filter(|(_, record)| record.source != Source::Build)
+            .map(|(cursor, record)| (cursor, record.level, plain(&record.line)))
+    };
+    let (mut tests, mut failed): (Vec<Value>, Vec<(usize, String)>) = (vec![], vec![]);
+    for (_, _, line) in lines() {
         let first = line.lines().next().unwrap_or_default().trim();
         let Some(status) = xctest_outcome(first) else {
             continue;
@@ -63,46 +64,54 @@ fn console_xctests(recs: &[(String, Record)]) -> Vec<Value> {
                 after.split(' ').next(),
             )
         };
-        let failure = lines
-            .iter()
-            .filter(|_| status == "failed")
-            .find(|(_, lv, text)| {
-                *lv == Level::Error
-                    && !text.trim_start().starts_with("Test Case '")
-                    && text.contains(&needle)
-            })
-            .map(|(cursor, _, text)| {
-                let head = text.lines().next().unwrap_or_default().trim();
-                let (file, line_no, message) = if let Some((file, at_line, _, message)) =
-                    head.split_once(" recorded an issue at ").and_then(|(_, at)| place(at))
-                {
-                    (file, Some(at_line), message)
-                } else {
-                    let (at, message) = head.split_once(": error: ").unwrap_or(("", head));
-                    let (file, at_line) = at
-                        .rsplit_once(':')
-                        .map_or((at, None), |(file, n)| (file, n.parse::<u64>().ok()));
-                    (
-                        file,
-                        at_line,
-                        message
-                            .strip_prefix(needle.as_str())
-                            .map_or(message, |msg| msg.trim_start().trim_start_matches(':')),
-                    )
-                };
-                json!({
+        let ms = secs
+            .and_then(|text| text.parse::<f64>().ok())
+            .and_then(|secs_f64| round_u64(secs_f64 * 1000.0));
+        if status == "failed" {
+            failed.push((tests.len(), needle));
+        }
+        tests.push(json!({
+            "id": id, "name": name, "status": status, "duration_ms": ms, "failure": null
+        }));
+    }
+    let mut errors = lines().filter(|(_, lv, text)| {
+        *lv == Level::Error && !text.trim_start().starts_with("Test Case '")
+    });
+    while !failed.is_empty()
+        && let Some((cursor, _, text)) = errors.next()
+    {
+        failed.retain(|(index, needle)| {
+            if !text.contains(needle) {
+                return true;
+            }
+            let head = text.lines().next().unwrap_or_default().trim();
+            let (file, line_no, message) = if let Some((file, at_line, _, message)) =
+                head.split_once(" recorded an issue at ").and_then(|(_, at)| place(at))
+            {
+                (file, Some(at_line), message)
+            } else {
+                let (at, message) = head.split_once(": error: ").unwrap_or(("", head));
+                let (file, at_line) = at
+                    .rsplit_once(':')
+                    .map_or((at, None), |(file, n)| (file, n.parse::<u64>().ok()));
+                (
+                    file,
+                    at_line,
+                    message
+                        .strip_prefix(needle.as_str())
+                        .map_or(message, |msg| msg.trim_start().trim_start_matches(':')),
+                )
+            };
+            if let Some(test) = tests.get_mut(*index) {
+                *test.at_mut("failure") = json!({
                     "message": message.trim(),
                     "file": (!file.is_empty()).then_some(file),
                     "line": line_no,
                     "cursor": cursor
-                })
-            });
-        let ms = secs
-            .and_then(|text| text.parse::<f64>().ok())
-            .and_then(|secs_f64| round_u64(secs_f64 * 1000.0));
-        tests.push(json!({
-            "id": id, "name": name, "status": status, "duration_ms": ms, "failure": failure
-        }));
+                });
+            }
+            false
+        });
     }
     tests
 }
@@ -110,20 +119,38 @@ fn console_xctests(recs: &[(String, Record)]) -> Vec<Value> {
 /// node:test's TAP lines (`tap_outcome`), each test with the `duration_ms` and failure of the YAML
 /// block under it; its id is its `# Subtest:` path, joined by ` > `. A suite's own line (`type:
 /// 'suite'` in its block) is left out.
-fn tap_tests(recs: &[(String, Record)]) -> Vec<Value> {
-    let lines: Vec<(&str, String)> = recs
-        .iter()
+fn tap_tests(recs: impl Iterator<Item = (String, Record)>) -> Vec<Value> {
+    let mut lines = recs
         .filter(|(_, record)| record.source == Source::Stdout)
         .flat_map(|(cursor, record)| {
             plain(&record.line)
                 .lines()
-                .map(|line| (cursor.as_str(), line.to_owned()))
+                .map(|line| (cursor.clone(), line.to_owned()))
                 .collect::<Vec<_>>()
         })
-        .collect();
-    let (mut path, mut tests): (Vec<(usize, String)>, Vec<Value>) = (vec![], vec![]);
-    for (index, (cursor, line)) in lines.iter().enumerate() {
+        .peekable();
+    let mut path: Vec<(usize, String)> = vec![];
+    let mut found: Vec<(Value, Vec<String>)> = vec![];
+    let mut open: Vec<usize> = vec![];
+    while let Some((cursor, line)) = lines.next() {
         let (indent, trimmed) = (line.len().saturating_sub(line.trim_start().len()), line.trim());
+        if trimmed == "..." {
+            open.clear();
+        }
+        for &index in &open {
+            let Some((_, rows)) = found.get_mut(index) else {
+                continue;
+            };
+            let error = rows.iter().position(|row| row.starts_with("error: "));
+            if error.is_some_and(|at| at.saturating_add(1) == rows.len())
+                || trimmed == "type: 'suite'"
+                || ["duration_ms: ", "location: ", "error: "].iter().any(|key| {
+                    trimmed.starts_with(key) && !rows.iter().any(|row| row.starts_with(key))
+                })
+            {
+                rows.push(trimmed.to_owned());
+            }
+        }
         if let Some(name) = trimmed.strip_prefix("# Subtest: ") {
             path.push((indent, name.into()));
             continue;
@@ -142,17 +169,21 @@ fn tap_tests(recs: &[(String, Record)]) -> Vec<Value> {
                 .unwrap_or_default()
                 .into()
         });
-        let opened =
-            lines.get(index.saturating_add(1)).is_some_and(|(_, next)| next.trim() == "---");
-        let block: Vec<&str> = lines
+        let id = path
             .iter()
-            .skip(index.saturating_add(1))
-            .map(|(_, below)| below.trim())
-            .take_while(|below| opened && *below != "...")
-            .collect();
-        if block.contains(&"type: 'suite'") {
-            continue;
+            .map(|(_, n)| n.as_str())
+            .chain([name.as_str()])
+            .collect::<Vec<_>>()
+            .join(" > ");
+        if lines.peek().is_some_and(|(_, next)| next.trim() == "---") {
+            open.push(found.len());
         }
+        let failure = (status == "failed").then(|| json!({"cursor": cursor}));
+        let test = json!({"id": id, "name": name, "status": status, "failure": failure});
+        found.push((test, vec![]));
+    }
+    found.retain(|(_, block)| !block.iter().any(|row| row == "type: 'suite'"));
+    for (test, block) in &mut found {
         let field = |key: &str| {
             block
                 .iter()
@@ -162,7 +193,8 @@ fn tap_tests(recs: &[(String, Record)]) -> Vec<Value> {
         let ms = field("duration_ms: ")
             .and_then(|value| value.parse::<f64>().ok())
             .and_then(round_u64);
-        let failure = (status == "failed").then(|| {
+        *test.at_mut("duration_ms") = json!(ms);
+        if !test.at("failure").is_null() {
             let at = field("location: ").and_then(place);
             // `error: |-` (an assertion's message) starts a block: its first line.
             let message = field("error: ").map(|value| {
@@ -171,30 +203,18 @@ fn tap_tests(recs: &[(String, Record)]) -> Vec<Value> {
                         .iter()
                         .skip_while(|row| !row.starts_with("error: "))
                         .nth(1)
-                        .copied()
-                        .unwrap_or_default()
+                        .map_or("", String::as_str)
                 } else {
                     value
                 }
             });
-            json!({
-                "message": message,
-                "file": at.map(|(file, ..)| file),
-                "line": at.map(|(_, line_no, ..)| line_no),
-                "cursor": cursor
-            })
-        });
-        let id = path
-            .iter()
-            .map(|(_, n)| n.as_str())
-            .chain([name.as_str()])
-            .collect::<Vec<_>>()
-            .join(" > ");
-        tests.push(json!({
-            "id": id, "name": name, "status": status, "duration_ms": ms, "failure": failure
-        }));
+            let failure = test.at_mut("failure");
+            *failure.at_mut("message") = json!(message);
+            *failure.at_mut("file") = json!(at.map(|(file, ..)| file));
+            *failure.at_mut("line") = json!(at.map(|(_, line_no, ..)| line_no));
+        }
     }
-    tests
+    found.into_iter().map(|(test, _)| test).collect()
 }
 
 /// Tasks declared in `collie.toml` (`[tasks.<name>] cmd = "…"`, kind `task`), and `exec`'s ad hoc
@@ -279,11 +299,11 @@ impl Ecosystem for Task {
     // ponytail: one `sep` per run, so in an exec that runs two of them the others' ids group by the
     // first's; a `sep` per test needs `save_results`' paths and the Tests tree (tui `level`) to
     // read it.
-    fn results(&self, _: &Target, _: &Ctx, recs: &[(String, Record)]) -> Option<Value> {
+    fn results(&self, _: &Target, ctx: &Ctx) -> Option<Value> {
         let runs = [
-            ("::", cargo_tests(recs)),
-            ("/", console_xctests(recs)),
-            (" > ", tap_tests(recs)),
+            ("::", cargo_tests(logs::records(&ctx.log))),
+            ("/", console_xctests(&ctx.log)),
+            (" > ", tap_tests(logs::records(&ctx.log))),
         ];
         let sep = runs.iter().find(|(_, tests)| !tests.is_empty())?.0;
         Some(json!({
@@ -406,24 +426,16 @@ mod tests {
         }
     }
 
-    fn exec_records(text: &str) -> Vec<(String, Record)> {
+    fn exec_records(text: &str) -> Vec<Record> {
         let lines: Vec<&str> = text.lines().collect();
         let grouped = group(&lines, |holder, line| Task.continues(holder, line));
         grouped
             .into_iter()
-            .enumerate()
-            .map(|(i, line)| {
-                (
-                    format!("p@{i}"),
-                    Record {
-                        ts: 0,
-                        source: Source::Stdout,
-                        level: Task
-                            .classify(Source::Stdout, line.lines().next().unwrap_or_default())
-                            .0,
-                        line,
-                    },
-                )
+            .map(|line| Record {
+                ts: 0,
+                source: Source::Stdout,
+                level: Task.classify(Source::Stdout, line.lines().next().unwrap_or_default()).0,
+                line,
             })
             .collect()
     }
@@ -461,13 +473,14 @@ mod tests {
         (id.to_owned(), status.to_owned())
     }
 
-    fn exec_results(recs: &[(String, Record)]) -> Value {
-        Task.results(&exec_target(), &Ctx::default(), recs).unwrap()
+    fn exec_results(name: &str, recs: Vec<Record>) -> Option<Value> {
+        let log = log_of(name, recs);
+        Task.results(&exec_target(), &Ctx { log, ..Default::default() })
     }
 
     fn assert_xcodebuild_results() {
         let xcode = exec_records(&fs::read_to_string(fixture("xcodebuild-test-fail.txt")).unwrap());
-        let results = exec_results(&xcode);
+        let results = exec_results("exec-xcodebuild", xcode).unwrap();
         let want = [
             ("SumTests/SumXCTests/testAdds()", "passed"),
             ("SumTests/SumXCTests/testFails()", "failed"),
@@ -521,24 +534,15 @@ mod tests {
 
     #[test]
     fn an_execs_results_come_from_its_runners_lines_and_a_panic_keeps_its_message() {
-        let recs = exec_records;
-        let exec = exec_target();
-        let results =
-            |records: &[(String, Record)]| Task.results(&exec, &Ctx::default(), records).unwrap();
-
         let cargo = include_str!("../../tests/fixtures/exec-cargo-test.txt");
-        let cargo_recs = recs(cargo);
-        let panic = cargo_recs
-            .iter()
-            .find(|(_, record)| record.line.starts_with("thread "))
-            .map(|(_, record)| record)
-            .unwrap();
+        let cargo_recs = exec_records(cargo);
+        let panic = cargo_recs.iter().find(|record| record.line.starts_with("thread ")).unwrap();
         assert_eq!(
             (panic.level, panic.line.lines().count()),
             (Level::Error, 4),
             "the header with its message, not the note: {cargo_recs:#?}"
         );
-        let parsed = results(&cargo_recs);
+        let parsed = exec_results("exec-cargo", cargo_recs).unwrap();
         assert_eq!(
             (&parsed["sep"], ids(&parsed)),
             (
@@ -559,7 +563,7 @@ mod tests {
         assert_xcodebuild_results();
 
         let tap = include_str!("../../tests/fixtures/exec-node-tap.txt");
-        let tap_results = results(&recs(tap));
+        let tap_results = exec_results("exec-tap", exec_records(tap)).unwrap();
         assert_eq!(
             (&tap_results["sep"], ids(&tap_results)),
             (
@@ -588,7 +592,7 @@ mod tests {
             )
         );
         let swift = include_str!("../../tests/fixtures/exec-swift-testing.txt");
-        let swift_results = results(&recs(swift));
+        let swift_results = exec_results("exec-swift", exec_records(swift)).unwrap();
         assert_eq!(
             ids(&swift_results),
             vec![
@@ -598,9 +602,66 @@ mod tests {
             ]
         );
         assert_eq!(
-            Task.results(&exec, &Ctx::default(), &recs("hello\nworld")),
+            exec_results("exec-none", exec_records("hello\nworld")),
             None,
             "no test lines: no results, the counts stand"
+        );
+    }
+
+    #[test]
+    fn a_failure_is_found_wherever_the_log_names_it() {
+        let rec = |level, line: &str| Record {
+            ts: 0,
+            source: Source::Stdout,
+            level,
+            line: line.into(),
+        };
+        let recs = vec![
+            rec(Level::Error, "/w/T.swift:3: error: -[Mod.Class testEarly] : too early"),
+            rec(Level::Error, "Test Case '-[Mod.Class testEarly]' failed (0.1 seconds)."),
+            rec(Level::Error, "Test Case '-[Mod.Class testLate]' failed (0.1 seconds)."),
+            rec(Level::Error, "Test Case '-[Mod.Class testSilent]' failed (0.1 seconds)."),
+            rec(Level::Info, "/w/T.swift:5: error: -[Mod.Class testLate] : not an error record"),
+            rec(Level::Error, "/w/T.swift:9: error: -[Mod.Class testLate] : too late"),
+            rec(Level::Error, "/w/T.swift:10: error: -[Mod.Class testLate] : a second one"),
+            // A block that holds another test's, and one that never ends.
+            rec(Level::Info, "not ok 1 - outer"),
+            rec(Level::Info, "  ---\n  error: |-\n    error: its first line\n    more"),
+            rec(Level::Error, "not ok 2 - inner"),
+            rec(Level::Info, "  ---\n  error: 'of both'\n  duration_ms: 2\n  ..."),
+            rec(Level::Info, "  error: 'of none'"),
+            rec(Level::Error, "not ok 3 - open"),
+            rec(Level::Info, "  ---\n  location: '/w/x.js:5:3'\n  error: >-"),
+        ];
+        let results = exec_results("exec-failures", recs).unwrap();
+        let cursors: Vec<String> = logs::records(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp/eco-logs/exec-failures.log"),
+        )
+        .map(|(cursor, _)| cursor)
+        .collect();
+        let found: Vec<_> = results["tests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|test| {
+                (test["name"].clone(), test["duration_ms"].clone(), test["failure"].clone())
+            })
+            .collect();
+        let failure = |message: &str, file: Option<&str>, line: Option<u64>, at: usize| {
+            let cursor = &cursors[at];
+            json!({"message": message, "file": file, "line": line, "cursor": cursor})
+        };
+        let swift = Some("/w/T.swift");
+        assert_eq!(
+            found,
+            [
+                (json!("testEarly()"), json!(100_i32), failure("too early", swift, Some(3), 0)),
+                (json!("testLate()"), json!(100_i32), failure("too late", swift, Some(9), 5)),
+                (json!("testSilent()"), json!(100_i32), Value::Null),
+                (json!("outer"), json!(2_i32), failure("error: its first line", None, None, 7)),
+                (json!("inner"), json!(2_i32), failure("of both", None, None, 9)),
+                (json!("open"), Value::Null, failure("", Some("/w/x.js"), Some(5), 12)),
+            ]
         );
     }
 }

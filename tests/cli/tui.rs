@@ -59,6 +59,11 @@ impl Pane {
         let (rows, cols) = (NonZero::new(34).unwrap(), NonZero::new(400).unwrap());
         self.terminal.lock().unwrap().screen_mut().set_size(rows, cols);
         self.pty.resize(Size::new(rows.get(), cols.get())).unwrap();
+        // A key read together with a resize is lost until the next key comes (crossterm 0.29).
+        until("the pane is drawn at its new width", || {
+            let terminal = self.terminal.lock().unwrap();
+            terminal.screen().rows(120, 280).any(|row| row.ends_with("? keys"))
+        });
     }
 
     pub(crate) fn press(&self, keys: &str) {

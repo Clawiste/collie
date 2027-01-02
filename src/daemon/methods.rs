@@ -17,6 +17,7 @@ use super::{
 };
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
+use std::fmt::Display;
 use std::future::poll_fn;
 use std::io;
 use std::io::Write as _;
@@ -30,6 +31,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Interest, Lines};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task;
 use tokio::time;
@@ -62,12 +64,13 @@ fn fill(w: &OwnedWriteHalf, rest: &mut &[u8]) -> io::Result<()> {
 pub(super) async fn tell(
     daemon: &Shared,
     w: &mut OwnedWriteHalf,
-    msg: &Value,
+    msg: &(impl Display + Sync),
     answered: Option<&Working>,
 ) -> Result<()> {
     const SOL_SOCKET: i32 = if cfg!(target_os = "macos") { 0xffff } else { 1 };
     const SO_SNDBUF: i32 = if cfg!(target_os = "macos") { 0x1001 } else { 7 };
-    let line = format!("{msg}\n");
+    let text = || format!("{msg}\n");
+    let line = if answered.is_some() { aside(text) } else { text() };
     let mut rest = line.as_bytes();
     let mut taken = Instant::now();
     loop {
@@ -165,7 +168,12 @@ pub(super) async fn call(daemon: &Shared, method: &str, params: &Value) -> Resul
         }
         "status" => Ok(daemon.snapshot()),
         "events" => events(daemon, params).await,
-        "logs" => read_logs(daemon, params, &cwd, here.as_deref(), holder),
+        "logs" => {
+            let (owned, asked, dir, who) =
+                (Arc::clone(daemon), params.clone(), cwd.clone(), holder.to_owned());
+            let read = move || read_logs(&owned, &asked, &dir, here.as_deref(), &who);
+            task::spawn_blocking(read).await?
+        }
         "problems" => {
             let (owned, dir, rescan, new) =
                 (Arc::clone(daemon), cwd.clone(), params["rescan"] == true, params["new"] == true);
@@ -221,10 +229,14 @@ pub(super) async fn call(daemon: &Shared, method: &str, params: &Value) -> Resul
 
 /// The frame that answers request `id`. `built` lets a client tell it talks to an older daemon than
 /// itself; `version`, another daemon that it runs another commit.
-pub(super) fn answer(daemon: &Daemon, id: &Value, res: Result<Value>) -> Value {
+pub(super) fn frame(daemon: &Daemon, id: &Value, res: Result<Value>) -> Value {
     match res {
         Ok(result) => {
-            json!({"id": id, "result": result, "built": daemon.built, "version": VERSION})
+            let mut frame =
+                json!({"id": id, "result": null, "built": daemon.built, "version": VERSION});
+            // `json!` would copy it, and a whole log is big.
+            *frame.at_mut("result") = result;
+            frame
         }
         Err(err) => {
             let moving = err.downcast_ref::<Moving>();
@@ -242,6 +254,21 @@ pub(super) fn answer(daemon: &Daemon, id: &Value, res: Result<Value>) -> Value {
             frame
         }
     }
+}
+
+/// Runs `work`, which takes long on a big answer, while another thread serves this one's other
+/// clients.
+pub(super) fn aside<T>(work: impl FnOnce() -> T) -> T {
+    // `block_in_place` panics in a runtime of one thread, as most tests have (tokio 1.54).
+    if Handle::try_current().is_ok_and(|rt| rt.runtime_flavor() == RuntimeFlavor::MultiThread) {
+        task::block_in_place(work)
+    } else {
+        work()
+    }
+}
+
+pub(super) fn answer(daemon: &Daemon, id: &Value, res: Result<Value>) -> String {
+    aside(|| frame(daemon, id, res).to_string())
 }
 
 /// Ends once the client closed its side, also behind another request it sent, which waits its turn.
@@ -341,12 +368,17 @@ mod tests {
     use crate::builds::Slots;
     use crate::daemon::State;
     use crate::daemon::feed::Feed;
-    use crate::daemon::leases::Leases;
+    use crate::daemon::leases::{Lease, Leases};
     use crate::daemon::testkit::*;
     use crate::daemon::update::Swap;
     use std::collections::HashSet;
-    use std::fs;
-    use std::sync::Mutex;
+    use std::fs::{self, File};
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, mpsc as std_mpsc};
+    use std::thread;
+    use tokio::runtime::Builder;
     use tokio::sync::Notify;
 
     #[tokio::test]
@@ -364,6 +396,118 @@ mod tests {
             let gone = time::timeout(Duration::from_secs(20), left(&mut lines)).await;
             assert!(gone.is_ok(), "it left, with {more:?} unread");
         }
+    }
+
+    /// A daemon with a live process `app`.
+    fn with_app() -> Shared {
+        let daemon: Shared = Arc::new(Daemon {
+            st: Mutex::new(state(Leases::default())),
+            tx: broadcast::channel(16).0,
+            dir: scratch(),
+            logs: scratch(),
+            built: 0,
+            wake: Notify::default(),
+            feed: Feed::default(),
+        });
+        daemon.lock().procs.push(my_app("app", vec![], &Lease::default(), false));
+        daemon
+    }
+
+    #[test]
+    fn other_clients_are_answered_while_a_log_is_read() {
+        const O_NONBLOCK: i32 = if cfg!(target_os = "macos") { 0x4 } else { 0o4000 };
+        let at = json!({"target": "MyApp", "cwd": "/r", "holder": "w1:p1"});
+        for (method, asked) in [
+            ("logs", json!({})),
+            ("logs", json!({"all": true})),
+            ("logs", json!({"mark": true})),
+            ("follow", json!({})),
+            ("wait", json!({"until": "exited", "timeout_ms": 0_i32})),
+        ] {
+            let daemon = with_app();
+            let mut params = at.clone();
+            params.as_object_mut().unwrap().extend(asked.as_object().unwrap().clone());
+            // Opening a pipe to read it takes until someone opens it to write.
+            let log = daemon.log_path("app");
+            let made = Command::new("mkfifo").arg(&log).status();
+            assert!(made.expect("this test needs mkfifo").success());
+            let late = AtomicBool::new(false);
+            let (ended, end) = std_mpsc::channel::<()>();
+            let rt = Builder::new_current_thread().enable_all().build().unwrap();
+            let answered = thread::scope(|scope| {
+                // Ends a read that holds up the only thread of `rt`.
+                let (gave_up, held) = (&late, &log);
+                drop(scope.spawn(move || {
+                    if end.recv_timeout(Duration::from_secs(10)).is_err() {
+                        gave_up.store(true, Ordering::SeqCst);
+                        drop(File::options().read(true).write(true).open(held).unwrap());
+                    }
+                }));
+                let answered = rt.block_on(async {
+                    let (_client, stream) = UnixStream::pair().unwrap();
+                    let (_reader, mut w) = stream.into_split();
+                    let read = async {
+                        if method == "follow" {
+                            follow(&daemon, &params, Path::new("/r"), "w1:p1", &mut w).await
+                        } else {
+                            call(&daemon, method, &params).await
+                        }
+                    };
+                    let other = async {
+                        loop {
+                            drop(call(&daemon, "status", &json!({})).await.unwrap());
+                            // Works only while the log is being opened to read.
+                            let mut pipe = File::options();
+                            _ = pipe.write(true).custom_flags(O_NONBLOCK);
+                            if late.load(Ordering::SeqCst) || pipe.open(&log).is_ok() {
+                                return !late.load(Ordering::SeqCst);
+                            }
+                            time::sleep(Duration::from_millis(20)).await;
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        res = read => panic!("{method} {asked} ended first: {res:?}"),
+                        answered = other => answered,
+                    }
+                });
+                ended.send(()).unwrap_or_default();
+                answered
+            });
+            rt.shutdown_background();
+            assert!(answered, "{method} {asked} held up another client's status");
+        }
+    }
+
+    #[test]
+    fn other_clients_are_served_while_a_big_answer_is_put_together() {
+        let daemon = with_app();
+        let rt = Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let (writing, seen) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (now, saw) = (Arc::clone(&writing), Arc::clone(&seen));
+        drop(rt.spawn(async move {
+            loop {
+                if now.load(Ordering::SeqCst) {
+                    saw.store(true, Ordering::SeqCst);
+                }
+                task::yield_now().await;
+            }
+        }));
+        let served = Arc::clone(&seen);
+        let answering = rt.spawn(async move {
+            let started = Instant::now();
+            while !served.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(20) {
+                let lines = vec![json!({"line": "x"}); 50_000];
+                writing.store(true, Ordering::SeqCst);
+                let text = answer(&daemon, &json!(1_i32), Ok(json!({"records": lines})));
+                writing.store(false, Ordering::SeqCst);
+                drop(text);
+                task::yield_now().await;
+            }
+        });
+        rt.block_on(answering).unwrap();
+        rt.shutdown_background();
+        assert!(seen.load(Ordering::SeqCst), "the other task of the one worker never ran");
     }
 
     #[tokio::test]
